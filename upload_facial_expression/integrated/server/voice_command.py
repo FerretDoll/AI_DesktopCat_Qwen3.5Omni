@@ -1,135 +1,167 @@
-# voice_command.py
 # -*- coding: utf-8 -*-
-"""
-语音指令模糊匹配 - 从自然语言中识别预设动作指令
-
-在用户与小马对话时，自动检测语句中是否包含动作指令关键词，
-若匹配则发送对应的步态命令到ESP32，同时仍然继续AI对话。
-"""
-
-from typing import Optional, Tuple
+from typing import List, Optional, Tuple
 
 
-# ====================================================================
-# 关键词 → 舵机动作命令映射（非步态类指令）
-# (关键词列表, 动作命令字符串, 仅短文本触发)
-# 动作命令格式: "SERVO:通道,角度"
-# ====================================================================
+SHORT_TEXT_THRESHOLD = 12
+
+
+VOICE_TRANSLATE_START_MAP: List[Tuple[List[str], str]] = [
+    (
+        [
+            # 中文触发
+            "中英互译", "中英翻译", "英中翻译", "中英同传", "中英同声传译",
+            "帮我中英", "中英对照", "把中文翻译成英文", "把英文翻译成中文",
+            "翻译成英文", "翻译成英语", "翻译成中文", "中文翻译英文", "英文翻译中文",
+            "中文英文翻译", "英文中文翻译",
+            # 英文触发
+            "chinese english", "english chinese",
+            "translate between english and chinese", "translate between chinese and english",
+            "translate english to chinese", "translate chinese to english",
+            "translate to english", "translate to chinese",
+            "english to chinese", "chinese to english",
+        ],
+        "zh-en",
+    ),
+]
+
+
+# 长词：任何句子里出现都直接停止（这些词组本身意图非常明确）
+VOICE_TRANSLATE_STOP_KEYWORDS: List[str] = [
+    "退出翻译", "结束翻译", "关闭翻译", "停止翻译", "退出同传", "结束同传",
+    "不用翻译", "结束翻译模式", "退出翻译模式", "不用翻译了", "不要翻译了",
+    "stop translation", "stop translating", "exit translation", "exit translator",
+]
+
+# 短词：只有在用户说的整句话很短（口令式）时才触发退出，
+# 避免用户要翻译的原文里含这些词被误退出。例如：
+# "退出"     —— 短，触发
+# "我想退出这个群聊" —— 长，不触发（让 LLM 翻译原文）
+VOICE_TRANSLATE_STOP_SHORT_KEYWORDS: List[str] = [
+    "退出", "退一下", "退出吧", "退出一下", "退回去", "回去", "回到主界面",
+    "回主界面", "回主页", "结束", "结束吧", "结束了", "停一下",
+    "不翻了", "不翻译了", "不用了", "算了",
+    "exit", "quit", "never mind", "nevermind",
+]
+# 汉字/英文字符数上限：高于这个长度的整句话里即使出现短词也不算退出，
+# 避免"今天下午要取消会议"这种长句里的关键字被误触发。
+VOICE_TRANSLATE_STOP_SHORT_MAX_LEN = 8
+
+
+def match_voice_translation_start(text: str) -> Optional[Tuple[str, str]]:
+    text = (text or "").strip()
+    if not text:
+        return None
+    lowered = text.lower()
+    for keywords, pair in VOICE_TRANSLATE_START_MAP:
+        for keyword in keywords:
+            if keyword.lower() in lowered:
+                return pair, keyword
+    return None
+
+
+def match_voice_translation_stop(text: str) -> Optional[str]:
+    text = (text or "").strip()
+    if not text:
+        return None
+    lowered = text.lower()
+    # 1) 长词优先：句子里出现就触发
+    for keyword in VOICE_TRANSLATE_STOP_KEYWORDS:
+        if keyword.lower() in lowered:
+            return keyword
+    # 2) 短词：只在口令式短句里触发，避免和"要翻译的内容"冲突
+    if len(text) <= VOICE_TRANSLATE_STOP_SHORT_MAX_LEN:
+        for keyword in VOICE_TRANSLATE_STOP_SHORT_KEYWORDS:
+            if keyword.lower() in lowered:
+                return keyword
+    return None
+
+
 VOICE_ACTION_MAP = [
-    # 充电：尾巴(CH13)转到0度露出充电口
-    (["充电", "充电模式", "打开充电", "开始充电", "我要充电", "给你充电"], "SERVO:13,0", False),
-    # 结束充电：尾巴(CH13)恢复到90度
-    (["结束充电", "充电完成", "充好了", "关闭充电", "停止充电", "充完了"], "SERVO:13,90", False),
+    (["点头", "点一点头"], ["CATPOSE:CLEAR", "CATPOSE:90,72,90,180", "CATPOSE:90,110,90,220", "CATPOSE:90,90,90,180"], False),
+    (["摇头", "摇一摇头"], ["CATPOSE:CLEAR", "CATPOSE:58,90,90,180", "CATPOSE:122,90,90,220", "CATPOSE:90,90,90,180"], False),
+    (["歪头", "歪一下头", "侧着头"], ["CATPOSE:CLEAR", "CATPOSE:62,98,72,280", "CATPOSE:90,90,90,220"], False),
+    (["竖耳朵", "把耳朵竖起来", "认真听"], ["CATPOSE:CLEAR", "CATPOSE:90,84,34,260", "CATPOSE:90,90,90,220"], False),
+    (["耷拉耳朵", "耳朵垂下来"], ["CATPOSE:CLEAR", "CATPOSE:90,108,132,340", "CATPOSE:90,90,90,240"], False),
+    (["看左边", "向左看"], ["CATPOSE:CLEAR", "CATPOSE:50,92,80,320", "CATPOSE:90,90,90,220"], False),
+    (["看右边", "向右看"], ["CATPOSE:CLEAR", "CATPOSE:130,92,80,320", "CATPOSE:90,90,90,220"], False),
+]
+
+VOICE_EXPRESSION_MAP = [
+    (["开心", "高兴", "笑一个"], "happy", False),
+    (["难过", "委屈", "可怜"], "sad", False),
+    (["生气", "凶一点"], "angry", False),
+    (["害羞", "脸红"], "shy", False),
+    (["害怕", "紧张"], "fear", False),
+    (["听我说", "认真听", "注意听"], "listening", False),
 ]
 
 
-# ====================================================================
-# 关键词 → 步态命令映射
-# 按优先级排列：长关键词优先匹配，避免短关键词误匹配
-# (关键词列表, GAIT命令, 仅短文本触发)
-# ====================================================================
-VOICE_COMMAND_MAP = [
-    # ---- 多字关键词：无论文本长短都匹配 ----
-    # 快走/直线走（优先于普通"走"）
-    (["向前走", "直线走", "快走", "走直线", "往前走", "快点走", "走快点", "直着走"], "TROT", False),
-    # 跑步（多字优先）
-    (["向前跑", "快点跑", "跑快点", "跑步", "快跑", "奔跑", "跑起来", "飞奔"], "RUN", False),
-    # 后退
-    (["后退", "退后", "往后走", "向后走", "向后退", "倒退", "往后退", "退一步", "往后"], "BACKWARD", False),
-    # 效率走（交替对角、无反向力）
-    (["效率走", "高效走", "省力走", "省力前进"], "EFFICIENT_WALK", False),
-    # 小跑
-    (["小跑", "慢跑", "跑跑", "小步跑"], "TROT", False),
-    # 慢走
-    (["慢走", "走路", "散步", "慢慢走", "走慢点", "溜达"], "WALK", False),
-    # 坐下
-    (["坐下", "蹲下", "坐好", "请坐", "坐下来", "坐着"], "SIT", False),
-    # 倒下
-    (["倒下", "躺下", "趴下", "卧倒", "躺倒", "倒下去", "摔倒", "趴着"], "LAYDOWN", False),
-    # 跳跃
-    (["跳跃", "跳起来", "蹦一下", "跳一下", "蹦跳", "跳一跳", "起跳"], "JUMP", False),
-    # 往复
-    (["往复", "摆动", "摆摆腿", "晃腿", "动动腿"], "WAVE", False),
-    # 待机
-    (["站好", "站着", "待机", "休息", "歇一歇", "歇一下", "歇会", "别动了"], "IDLE", False),
-    # 停止
-    (["停下", "停止", "站住", "别走了", "别跑了", "别动", "不要动"], "STOP", False),
-    # 复位
-    (["复位", "归位", "站正", "回中"], "CENTER", False),
+def _is_short(text: str) -> bool:
+    return len(text.strip()) <= SHORT_TEXT_THRESHOLD
 
-    # ---- 短关键词：仅在文本较短时触发（避免长句误匹配） ----
-    (["跑"], "RUN", True),
-    (["走"], "TROT", True),
-    (["坐"], "SIT", True),
-    (["跳"], "JUMP", True),
-    (["蹦"], "JUMP", True),
-    (["停"], "STOP", True),
-    (["退"], "BACKWARD", True),
+
+def match_voice_action(text: str) -> Optional[Tuple[List[str], str]]:
+    text = (text or "").strip()
+    if not text:
+        return None
+    short = _is_short(text)
+    for keywords, commands, short_only in VOICE_ACTION_MAP:
+        if short_only and not short:
+            continue
+        for keyword in keywords:
+            if keyword in text:
+                return commands, keyword
+    return None
+
+
+VOICE_VISUAL_REQUEST_KEYWORDS: List[str] = [
+    # 中文
+    "帮我看一下",
+    "帮我看下",
+    "帮我看看",
+    "你看一下",
+    "你看下",
+    "你看看",
+    "看一下这个",
+    "看下这个",
+    "看看这个",
+    "看看这里",
+    "看一下这里",
+    "帮我瞅瞅",
+    "帮我瞧瞧",
+    "帮我观察一下",
+    # 英文
+    "look at",
+    "take a look at",
+    "can you look at",
+    "could you look at",
+    "please look at",
+    "what do you see",
+    "what can you see",
 ]
 
-# 短文本阈值（字符数）：文本 <= 此值时允许短关键词匹配
-SHORT_TEXT_THRESHOLD = 10
 
-
-def match_voice_command(text: str) -> Optional[Tuple[str, str]]:
-    """
-    从用户语音文本中匹配预设动作指令。
-
-    参数:
-        text: 用户语音识别文本
-
-    返回:
-        (gait_command, matched_keyword) 如果匹配成功
-        None 如果没有匹配
-    """
-    text = text.strip()
+def match_voice_visual_request(text: str) -> Optional[str]:
+    text = (text or "").strip()
     if not text:
         return None
-
-    is_short = len(text) <= SHORT_TEXT_THRESHOLD
-
-    for keywords, gait_cmd, short_only in VOICE_COMMAND_MAP:
-        # 标记为"仅短文本"的规则，长文本时跳过
-        if short_only and not is_short:
-            continue
-        for kw in keywords:
-            if kw in text:
-                return (gait_cmd, kw)
-
+    lowered = text.lower()
+    for keyword in VOICE_VISUAL_REQUEST_KEYWORDS:
+        needle = keyword.lower()
+        if needle in lowered:
+            return keyword
     return None
 
 
-def match_voice_action(text: str) -> Optional[Tuple[str, str]]:
-    """
-    从用户语音文本中匹配非步态类动作指令（如充电）。
-
-    参数:
-        text: 用户语音识别文本
-
-    返回:
-        (action_command, matched_keyword) 如果匹配成功
-        None 如果没有匹配
-    """
-    text = text.strip()
+def match_voice_expression(text: str) -> Optional[Tuple[str, str]]:
+    text = (text or "").strip()
     if not text:
         return None
-
-    is_short = len(text) <= SHORT_TEXT_THRESHOLD
-
-    for keywords, action_cmd, short_only in VOICE_ACTION_MAP:
-        if short_only and not is_short:
+    short = _is_short(text)
+    for keywords, expression, short_only in VOICE_EXPRESSION_MAP:
+        if short_only and not short:
             continue
-        for kw in keywords:
-            if kw in text:
-                return (action_cmd, kw)
-
+        for keyword in keywords:
+            if keyword in text:
+                return expression, keyword
     return None
-
-
-
-
-
-
-
-
-
