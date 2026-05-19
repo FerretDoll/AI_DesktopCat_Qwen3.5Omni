@@ -28,7 +28,7 @@
 
 #include <LittleFS.h>
 
-#define BATCH_NUMBER 2
+#define BATCH_NUMBER 4
 
 #if BATCH_NUMBER == 1
   #include "mouth_batch_1.h"
@@ -38,20 +38,8 @@
   #include "mouth_batch_3.h"
 #elif BATCH_NUMBER == 4
   #include "mouth_batch_4.h"
-#elif BATCH_NUMBER == 5
-  #include "mouth_batch_5.h"
-#elif BATCH_NUMBER == 6
-  #include "mouth_batch_6.h"
-#elif BATCH_NUMBER == 7
-  #include "mouth_batch_7.h"
-#elif BATCH_NUMBER == 8
-  #include "mouth_batch_8.h"
-#elif BATCH_NUMBER == 9
-  #include "mouth_batch_9.h"
-#elif BATCH_NUMBER == 10
-  #include "mouth_batch_10.h"
 #else
-  #error "BATCH_NUMBER 超出 mouth_batch 范围，请先生成对应头文件"
+  #error "BATCH_NUMBER 必须是 1-4"
 #endif
 
 void showStatus();

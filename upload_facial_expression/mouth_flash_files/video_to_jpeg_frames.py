@@ -1,5 +1,6 @@
 import cv2
 import os
+import shutil
 from pathlib import Path
 
 # ==================== 配置区域 ====================
@@ -8,7 +9,7 @@ BASE_DIR = Path(__file__).resolve().parent
 # 批量模式：把 anime 目录里的 4 个嘴型视频抽帧到 datamouth
 BATCH_MODE = True
 INPUT_DIR = BASE_DIR / "anime"
-OUTPUT_ROOT = BASE_DIR / "datamouth"
+OUTPUT_ROOT = BASE_DIR / "data"
 
 MOUTH_VIDEO_MAP = {
     "small.mp4": "mouth_small_open",
@@ -21,8 +22,8 @@ MOUTH_VIDEO_MAP = {
 VIDEO_PATH = str(INPUT_DIR / "small.mp4")
 OUTPUT_DIR = str(OUTPUT_ROOT / "mouth_small_open")
 
-TARGET_SIZE = (284, 240)              # 目标尺寸 (宽, 高)
-TARGET_FRAME_COUNT = 15               # 每个嘴型输出 15 帧
+TARGET_SIZE = (284, 240)              # 横屏目标尺寸 (宽, 高)，适配 240x284 屏幕横向显示
+TARGET_FRAME_COUNT = 40               # 每个嘴型输出 40 帧
 JPEG_QUALITY = 60                     # JPEG质量 (0-100)
 CROP_OFFSET = 25                      # 四周裁剪像素数（去除边缘黑边/噪点）
 # =================================================
@@ -45,8 +46,9 @@ def video_to_jpeg_frames(video_path, output_dir, target_size=(240, 240), target_
         print(f"错误：视频文件不存在: {video_path}")
         return
 
-    # 创建输出目录
     output_path = Path(output_dir)
+    if output_path.exists():
+        shutil.rmtree(output_path)
     output_path.mkdir(parents=True, exist_ok=True)
 
     # 打开视频

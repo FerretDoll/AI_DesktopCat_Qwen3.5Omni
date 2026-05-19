@@ -28,7 +28,7 @@
 // ============================================
 // 修改这个数字切换批次 (1, 2, 3, 4, 5...)
 // ============================================
-#define BATCH_NUMBER 13
+#define BATCH_NUMBER 7
 // ============================================
 
 // 根据批次号包含对应的头文件
@@ -46,22 +46,8 @@
   #include "batch_6.h"
 #elif BATCH_NUMBER == 7
   #include "batch_7.h"
-#elif BATCH_NUMBER == 8
-  #include "batch_8.h"
-#elif BATCH_NUMBER == 9
-  #include "batch_9.h"
-#elif BATCH_NUMBER == 10
-  #include "batch_10.h"
-#elif BATCH_NUMBER == 11
-  #include "batch_11.h"
-#elif BATCH_NUMBER == 12
-  #include "batch_12.h"
-#elif BATCH_NUMBER == 13
-  #include "batch_13.h"
-
-  
 #else
-  #error "BATCH_NUMBER 必须是 1-8"
+  #error "BATCH_NUMBER 必须是 1-7"
 #endif
 
 bool fsReady = false;

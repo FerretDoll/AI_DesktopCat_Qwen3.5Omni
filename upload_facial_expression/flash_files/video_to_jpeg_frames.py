@@ -1,12 +1,20 @@
 import cv2
 import os
+import shutil
 from pathlib import Path
 
 # ==================== 配置区域 ====================
-VIDEO_PATH = r"E:\沙粒云\自媒体\2026视频制作\20260422googlecloudnest\servo_control\reference\表情\8.mp4"              # 输入视频路径
-OUTPUT_DIR = r"E:\沙粒云\自媒体\2026视频制作\20260422googlecloudnest\servo_control\reference\data\anim8"                  # 输出文件夹名称
-TARGET_SIZE = (284, 240)              # 目标尺寸 (宽, 高)
-TARGET_FRAME_COUNT = 80               # 目标输出帧数（无论视频长短，均匀截取这么多帧）
+BASE_DIR = Path(__file__).resolve().parent
+SOURCE_DIR = BASE_DIR.parent / "表情"
+OUTPUT_ROOT = BASE_DIR.parent / "data"
+
+BATCH_MODE = True
+VIDEO_MAP = {f"{idx}.mp4": f"anim{idx}" for idx in range(1, 9)}
+
+VIDEO_PATH = str(SOURCE_DIR / "8.mp4")              # 输入视频路径
+OUTPUT_DIR = str(OUTPUT_ROOT / "anim8")             # 输出文件夹名称
+TARGET_SIZE = (284, 240)              # 横屏目标尺寸 (宽, 高)，适配 240x284 屏幕横向显示
+TARGET_FRAME_COUNT = 40               # 目标输出帧数（无论视频长短，均匀截取这么多帧）
 JPEG_QUALITY = 60                     # JPEG质量 (0-100)
 CROP_OFFSET = 25                      # 四周裁剪像素数（去除边缘黑边/噪点）
 # =================================================
@@ -29,8 +37,9 @@ def video_to_jpeg_frames(video_path, output_dir, target_size=(240, 240), target_
         print(f"错误：视频文件不存在: {video_path}")
         return
 
-    # 创建输出目录
     output_path = Path(output_dir)
+    if output_path.exists():
+        shutil.rmtree(output_path)
     output_path.mkdir(parents=True, exist_ok=True)
 
     # 打开视频
@@ -138,8 +147,6 @@ def main():
     print("视频转JPEG帧 - 均匀采样版 (固定帧数)")
     print("=" * 60)
     print(f"\n当前配置:")
-    print(f"  输入视频: {VIDEO_PATH}")
-    print(f"  输出目录: {OUTPUT_DIR}")
     print(f"  目标尺寸: {TARGET_SIZE[0]}x{TARGET_SIZE[1]}")
     print(f"  目标帧数: {TARGET_FRAME_COUNT} 帧 (均匀采样)")
     print(f"  JPEG质量: {JPEG_QUALITY}")
@@ -147,13 +154,28 @@ def main():
     print("=" * 60)
     print()
 
-    video_to_jpeg_frames(
-        video_path=VIDEO_PATH,
-        output_dir=OUTPUT_DIR,
-        target_size=TARGET_SIZE,
-        target_frame_count=TARGET_FRAME_COUNT,
-        quality=JPEG_QUALITY
-    )
+    if BATCH_MODE:
+        print(f"批量输入目录: {SOURCE_DIR}")
+        print(f"批量输出目录: {OUTPUT_ROOT}")
+        for video_name, output_name in VIDEO_MAP.items():
+            print(f"\n--- 处理 {video_name} -> {output_name} ---")
+            video_to_jpeg_frames(
+                video_path=str(SOURCE_DIR / video_name),
+                output_dir=str(OUTPUT_ROOT / output_name),
+                target_size=TARGET_SIZE,
+                target_frame_count=TARGET_FRAME_COUNT,
+                quality=JPEG_QUALITY
+            )
+    else:
+        print(f"  输入视频: {VIDEO_PATH}")
+        print(f"  输出目录: {OUTPUT_DIR}")
+        video_to_jpeg_frames(
+            video_path=VIDEO_PATH,
+            output_dir=OUTPUT_DIR,
+            target_size=TARGET_SIZE,
+            target_frame_count=TARGET_FRAME_COUNT,
+            quality=JPEG_QUALITY
+        )
 
 
 if __name__ == '__main__':
