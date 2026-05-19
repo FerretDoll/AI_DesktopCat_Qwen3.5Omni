@@ -2,7 +2,6 @@
 #include <Adafruit_ST7789.h>
 #include <ArduinoWebsockets.h>
 #include <ESP_I2S.h>
-#include <ESP32Servo.h>
 #include <HTTPClient.h>
 #include <JPEGDEC.h>
 #include <LittleFS.h>
@@ -10,12 +9,13 @@
 #include <WiFi.h>
 #include <cstring>
 #include <esp_camera.h>
+#include <driver/ledc.h>
 
 // 串口日志总开关。播放 TTS 期间，Serial.print 在 USB-CDC / UART 上是同步写入，
 // 即便是 115200 波特率下一行几十字节也可能阻塞 task 1-5ms，足以让 I2S 的 DMA
 // buffer 出现 underrun，表现为"语音被其它事件冲着播卡顿"。默认直接关成 no-op；
 // 需要本地调试时把 0 改回 1 即可恢复所有日志。
-#define SERIAL_LOG_ENABLED 0
+#define SERIAL_LOG_ENABLED 1
 #if SERIAL_LOG_ENABLED
   #define LOGF(fmt, ...)  Serial.printf(fmt, ##__VA_ARGS__)
   #define LOGLN(...)      Serial.println(__VA_ARGS__)
@@ -32,7 +32,7 @@ using namespace websockets;
 namespace {
 const char* WIFI_SSID   = "黄立天的iPhone";
 const char* WIFI_PASS   = "hlt8643490";
-const char* SERVER_HOST = "172.20.10.5";
+const char* SERVER_HOST = "172.20.10.2";
 constexpr uint16_t SERVER_PORT = 8081;
 constexpr const char* CAM_WS_PATH = "/ws/camera";
 constexpr const char* AUD_WS_PATH = "/ws_audio";
@@ -40,19 +40,34 @@ constexpr const char* AUD_WS_PATH = "/ws_audio";
 constexpr int SERVO_COUNT = 4;
 constexpr int SERVO_PINS[SERVO_COUNT] = {8, 43, 44, 4};
 constexpr int SERVO_TRIM[SERVO_COUNT] = {0, 0, 0, 0};
-constexpr bool SERVO_INVERT[SERVO_COUNT] = {false, false, false, false};
+// 机械校准：方向反了就把对应通道改成 true；左右耳装反了可交换 LEFT/RIGHT 的 index
+constexpr bool SERVO_INVERT[SERVO_COUNT] = {false, false, true, false};
 constexpr int SERVO_MIN_US = 500;
 constexpr int SERVO_MAX_US = 2500;
+constexpr int SERVO_PWM_FREQ_HZ = 50;
+constexpr int SERVO_PWM_RESOLUTION_BITS = 14;
+constexpr ledc_mode_t SERVO_PWM_MODE = LEDC_LOW_SPEED_MODE;
+constexpr ledc_timer_t SERVO_PWM_TIMER = LEDC_TIMER_1;
+constexpr ledc_channel_t SERVO_PWM_CHANNELS[SERVO_COUNT] = {
+  LEDC_CHANNEL_1,
+  LEDC_CHANNEL_2,
+  LEDC_CHANNEL_3,
+  LEDC_CHANNEL_4,
+};
 
-// 舵机逻辑映射按 pre/旧版固件接线保持一致：
-//   servo1 / CH0 -> 头部俯仰
-//   servo2 / CH1 -> 左耳
-//   servo3 / CH2 -> 右耳
-//   servo4 / CH3 -> 头部左右
-constexpr int HEAD_PITCH_INDEX = 0;  // servo1 / CH0
-constexpr int LEFT_EAR_INDEX = 1;    // servo2 / CH1
-constexpr int RIGHT_EAR_INDEX = 2;   // servo3 / CH2
-constexpr int HEAD_YAW_INDEX = 3;    // servo4 / CH3
+// 四路 PWM 舵机引脚（XIAO ESP32S3）：SERVO_PINS[] = { D9, D6, D7, D3 }
+// 用户接线：小舵机 D6/D9，大舵机 D3/D7
+//   CH0 / D9 / GPIO8  -> 左耳（小）
+//   CH1 / D6 / GPIO43 -> 右耳（小）
+//   CH2 / D7 / GPIO44 -> 头部左右 / 转头（大）
+//   CH3 / D3 / GPIO4  -> 头部俯仰 / 点头（大）
+constexpr int LEFT_EAR_INDEX = 0;    // CH0 / D9
+constexpr int RIGHT_EAR_INDEX = 1;   // CH1 / D6
+constexpr int HEAD_YAW_INDEX = 2;    // CH2 / D7
+constexpr int HEAD_PITCH_INDEX = 3;  // CH3 / D3
+// 双耳镜像：默认左耳跟滑杆同向，右耳取 180-angle；若镜像反了把下面两个 bool 对调
+constexpr bool EAR_MIRROR_LEFT = false;
+constexpr bool EAR_MIRROR_RIGHT = true;
 constexpr int HEAD_PITCH_MIN = 70;
 constexpr int HEAD_PITCH_MAX = 96;
 constexpr int HEAD_YAW_MIN = 50;
@@ -225,10 +240,11 @@ enum ScreenPageMode {
   SCREEN_PAGE_VISION_DIALOG = 4
 };
 
-Servo servos[SERVO_COUNT];
 int currentServoAngles[SERVO_COUNT] = {90, 90, 90, 90};
 int logicalEarAngle = 90;
 bool rawPwmTestMode = false;
+bool servoPwmAttached[SERVO_COUNT] = {false, false, false, false};
+bool servoPwmTimerConfigured = false;
 
 WaveshareST7789 tft(TFT_CS, TFT_DC, TFT_RST);
 JPEGDEC jpeg;
@@ -368,18 +384,77 @@ int logicalToPhysicalAngle(int index, int logicalAngle) {
   return angle;
 }
 
+uint32_t servoAngleToDuty(int angle) {
+  const int safeAngle = constrain(angle, 0, 180);
+  const int pulseUs = map(safeAngle, 0, 180, SERVO_MIN_US, SERVO_MAX_US);
+  const uint32_t maxDuty = (1UL << SERVO_PWM_RESOLUTION_BITS) - 1UL;
+  return static_cast<uint32_t>((static_cast<uint64_t>(pulseUs) * maxDuty) / 20000ULL);
+}
+
+void ensureServoAttached(int index) {
+  if (index < 0 || index >= SERVO_COUNT) return;
+  if (!servoPwmTimerConfigured) {
+    ledc_timer_config_t timerConfig = {};
+    timerConfig.speed_mode = SERVO_PWM_MODE;
+    timerConfig.duty_resolution = static_cast<ledc_timer_bit_t>(SERVO_PWM_RESOLUTION_BITS);
+    timerConfig.timer_num = SERVO_PWM_TIMER;
+    timerConfig.freq_hz = SERVO_PWM_FREQ_HZ;
+    timerConfig.clk_cfg = LEDC_AUTO_CLK;
+    ledc_timer_config(&timerConfig);
+    servoPwmTimerConfigured = true;
+  }
+  if (!servoPwmAttached[index]) {
+    ledc_channel_config_t channelConfig = {};
+    channelConfig.gpio_num = SERVO_PINS[index];
+    channelConfig.speed_mode = SERVO_PWM_MODE;
+    channelConfig.channel = SERVO_PWM_CHANNELS[index];
+    channelConfig.intr_type = LEDC_INTR_DISABLE;
+    channelConfig.timer_sel = SERVO_PWM_TIMER;
+    channelConfig.duty = servoAngleToDuty(90);
+    channelConfig.hpoint = 0;
+    ledc_channel_config(&channelConfig);
+    servoPwmAttached[index] = true;
+  }
+}
+
+void ensureAllServosAttached() {
+  for (int i = 0; i < SERVO_COUNT; ++i) {
+    ensureServoAttached(i);
+  }
+}
+
+void writeServoPhysical(int index, int physicalAngle) {
+  if (index < 0 || index >= SERVO_COUNT) return;
+  ensureServoAttached(index);
+  const uint32_t duty = servoAngleToDuty(physicalAngle);
+  ledc_set_duty(SERVO_PWM_MODE, SERVO_PWM_CHANNELS[index], duty);
+  ledc_update_duty(SERVO_PWM_MODE, SERVO_PWM_CHANNELS[index]);
+}
+
 void writeServoLogical(int index, int logicalAngle) {
+  if (index < 0 || index >= SERVO_COUNT) return;
   logicalAngle = clampServoLogicalAngle(index, logicalAngle);
-  servos[index].write(logicalToPhysicalAngle(index, logicalAngle));
+  writeServoPhysical(index, logicalToPhysicalAngle(index, logicalAngle));
   currentServoAngles[index] = logicalAngle;
+}
+
+int earLogicalToAngle(int index, int logicalAngle) {
+  int angle = clampEarLogicalAngle(logicalAngle);
+  if (index == LEFT_EAR_INDEX && EAR_MIRROR_LEFT) {
+    angle = 180 - angle;
+  }
+  if (index == RIGHT_EAR_INDEX && EAR_MIRROR_RIGHT) {
+    angle = 180 - angle;
+  }
+  return angle;
 }
 
 void writeMirroredEars(int logicalAngle) {
   logicalEarAngle = clampEarLogicalAngle(logicalAngle);
-  writeServoLogical(LEFT_EAR_INDEX, logicalEarAngle);
+  writeServoLogical(LEFT_EAR_INDEX, earLogicalToAngle(LEFT_EAR_INDEX, logicalEarAngle));
   // 左右耳之间加微秒级错峰，避免两只耳朵舵机同一刻启动产生叠加峰值电流
   delayMicroseconds(SERVO_STAGGER_US);
-  writeServoLogical(RIGHT_EAR_INDEX, 180 - logicalEarAngle);
+  writeServoLogical(RIGHT_EAR_INDEX, earLogicalToAngle(RIGHT_EAR_INDEX, logicalEarAngle));
 }
 
 int clampRawServoAngle(int angle) {
@@ -389,11 +464,16 @@ int clampRawServoAngle(int angle) {
 void writeServoRawPhysical(int index, int angle) {
   if (index < 0 || index >= SERVO_COUNT) return;
   int safeAngle = clampRawServoAngle(angle);
-  servos[index].write(safeAngle);
+  writeServoPhysical(index, safeAngle);
   currentServoAngles[index] = safeAngle;
   if (index == LEFT_EAR_INDEX || index == RIGHT_EAR_INDEX) {
     logicalEarAngle = safeAngle;
   }
+}
+
+void initServoOutputs() {
+  ensureAllServosAttached();
+  for (int i = 0; i < SERVO_COUNT; ++i) currentServoAngles[i] = 90;
 }
 
 void setRawPwmTestMode(bool enabled, bool recenterPose = false) {
@@ -402,6 +482,8 @@ void setRawPwmTestMode(bool enabled, bool recenterPose = false) {
   directPoseActive = false;
   poseAbortRequested = false;
   if (enabled) {
+    // 勿在此 detach/reattach 全部舵机，否则一进测试或首次拖 CH1/CH2 会四路齐动
+    directPoseActive = false;
     noteInteraction();
     expressionDirty = true;
     return;
@@ -413,12 +495,16 @@ void setRawPwmTestMode(bool enabled, bool recenterPose = false) {
   expressionDirty = true;
 }
 
-void applyCatPose(int yaw, int pitch, int ear) {
-  // 四路舵机错峰写角度：每路之间 ~140μs，总体仅多出 ~420μs，肉眼/听觉完全感知不到，
-  // 但能显著降低四路同时启动导致的瞬态电流叠加，从而缓解电池带载欠压重启。
+void applyHeadPose(int yaw, int pitch) {
   writeServoLogical(HEAD_YAW_INDEX, yaw);
   delayMicroseconds(SERVO_STAGGER_US);
   writeServoLogical(HEAD_PITCH_INDEX, pitch);
+}
+
+void applyCatPose(int yaw, int pitch, int ear) {
+  // 四路舵机错峰写角度：每路之间 ~140μs，总体仅多出 ~420μs，肉眼/听觉完全感知不到，
+  // 但能显著降低四路同时启动导致的瞬态电流叠加，从而缓解电池带载欠压重启。
+  applyHeadPose(yaw, pitch);
   delayMicroseconds(SERVO_STAGGER_US);
   writeMirroredEars(ear);
 }
@@ -1942,13 +2028,14 @@ void moveCatPoseSmooth(int yaw, int pitch, int ear, int durationMs) {
   if (stepDelay < 20) stepDelay = 20;
 
   for (int i = 1; i <= steps; ++i) {
-    if (poseAbortRequested || audioPriorityModeActive()) return;
+    if (rawPwmTestMode || poseAbortRequested || audioPriorityModeActive()) return;
     float t = static_cast<float>(i) / static_cast<float>(steps);
     float eased = easeServoProgress(t);
     applyCatPose(interpInt(startYaw, yaw, eased), interpInt(startPitch, pitch, eased), interpInt(startEar, ear, eased));
     expressionDirty = true;
     vTaskDelay(pdMS_TO_TICKS(stepDelay));
   }
+  if (rawPwmTestMode || poseAbortRequested || audioPriorityModeActive()) return;
   applyCatPose(yaw, pitch, ear);
   expressionDirty = true;
 }
@@ -1969,7 +2056,7 @@ void activateDirectPoseControl() {
 }
 
 void serviceDirectPoseControl() {
-  if (!directPoseActive || poseMotionActive || audioPriorityModeActive()) return;
+  if (rawPwmTestMode || !directPoseActive || poseMotionActive || audioPriorityModeActive()) return;
   uint32_t now = millis();
   if (now - lastDirectServoUpdateMs < DIRECT_SERVO_UPDATE_INTERVAL_MS) return;
   lastDirectServoUpdateMs = now;
@@ -1980,23 +2067,36 @@ void serviceDirectPoseControl() {
   int nextPitch = stepTowardInt(currentServoAngles[HEAD_PITCH_INDEX],
                                 clampServoLogicalAngle(HEAD_PITCH_INDEX, directTargetPitch),
                                 DIRECT_SERVO_MAX_STEP_DEG);
-  int nextEar = stepTowardInt(logicalEarAngle, clampEarLogicalAngle(directTargetEar), DIRECT_EAR_MAX_STEP_DEG);
 
+  // 手势/网页俯仰·左右跟随时只动头部两路，不要顺带改耳朵（否则调「双耳镜像」时像四路都在动）
   if (nextYaw == currentServoAngles[HEAD_YAW_INDEX] &&
-      nextPitch == currentServoAngles[HEAD_PITCH_INDEX] &&
-      nextEar == logicalEarAngle) {
+      nextPitch == currentServoAngles[HEAD_PITCH_INDEX]) {
     return;
   }
 
-  applyCatPose(nextYaw, nextPitch, nextEar);
+  applyHeadPose(nextYaw, nextPitch);
   expressionDirty = true;
 }
 
 void taskCatPoseDriver(void*) {
   LOGLN("[POSE] task ready");
   for (;;) {
+    if (rawPwmTestMode) {
+      if (qCatPoses != nullptr) {
+        xQueueReset(qCatPoses);
+      }
+      poseMotionActive = false;
+      poseAbortRequested = false;
+      vTaskDelay(pdMS_TO_TICKS(50));
+      continue;
+    }
     CatPoseFrame frame;
     if (xQueueReceive(qCatPoses, &frame, pdMS_TO_TICKS(100)) == pdPASS) {
+      if (rawPwmTestMode) {
+        poseMotionActive = false;
+        poseAbortRequested = false;
+        continue;
+      }
       poseMotionActive = true;
       moveCatPoseSmooth(frame.yaw, frame.pitch, frame.ear, frame.durationMs);
       poseMotionActive = false;
@@ -2416,30 +2516,6 @@ void setupWebSocketCallbacks() {
          s.startsWith("EXPRSEQ:") || s.startsWith("EXPR:") || s.startsWith("ANIM:"))) {
       return;
     }
-    if (s.startsWith("SERVO:")) {
-      String params = s.substring(6);
-      int comma = params.indexOf(',');
-      if (comma > 0) {
-        int ch = params.substring(0, comma).toInt();
-        int angle = params.substring(comma + 1).toInt();
-        if (ch >= 0 && ch < SERVO_COUNT) {
-          clearPoseQueue(true);
-          if (ch == HEAD_YAW_INDEX || ch == HEAD_PITCH_INDEX) {
-            activateDirectPoseControl();
-            if (ch == HEAD_YAW_INDEX) {
-              directTargetYaw = clampServoLogicalAngle(HEAD_YAW_INDEX, angle);
-            } else {
-              directTargetPitch = clampServoLogicalAngle(HEAD_PITCH_INDEX, angle);
-            }
-          } else {
-            writeServoLogical(ch, angle);
-          }
-          expressionDirty = true;
-          noteInteraction();
-        }
-      }
-      return;
-    }
     if (s == "PWMTEST:ON") {
       setRawPwmTestMode(true, false);
       return;
@@ -2465,13 +2541,50 @@ void setupWebSocketCallbacks() {
       }
       return;
     }
+    if (rawPwmTestMode &&
+        (s.startsWith("SERVO:") || s.startsWith("EARS:") || s.startsWith("CATPOSE:") ||
+         s.startsWith("ACTION:"))) {
+      setRawPwmTestMode(false, false);
+    }
+    if (rawPwmTestMode &&
+        (s.startsWith("EXPRSEQ:") || s.startsWith("EXPR:") || s.startsWith("ANIM:") || s.startsWith("EMO:"))) {
+      return;
+    }
+    if (s.startsWith("SERVO:")) {
+      String params = s.substring(6);
+      int comma = params.indexOf(',');
+      if (comma > 0) {
+        int ch = params.substring(0, comma).toInt();
+        int angle = params.substring(comma + 1).toInt();
+        if (ch >= 0 && ch < SERVO_COUNT) {
+          clearPoseQueue(true);
+          if (ch == HEAD_YAW_INDEX || ch == HEAD_PITCH_INDEX) {
+            activateDirectPoseControl();
+            if (ch == HEAD_YAW_INDEX) {
+              directTargetYaw = clampServoLogicalAngle(HEAD_YAW_INDEX, angle);
+              writeServoLogical(HEAD_YAW_INDEX, directTargetYaw);
+            } else {
+              directTargetPitch = clampServoLogicalAngle(HEAD_PITCH_INDEX, angle);
+              writeServoLogical(HEAD_PITCH_INDEX, directTargetPitch);
+            }
+          } else {
+            writeServoLogical(ch, angle);
+          }
+          expressionDirty = true;
+          noteInteraction();
+        }
+      }
+      return;
+    }
     if (s.startsWith("EARS:")) {
       clearPoseQueue(true);
       int angle = s.substring(5).toInt();
-      // 双耳滑杆保持独立控制，避免复用 directPose 追目标逻辑时把当前头部姿态也一起带入，
-      // 造成“调耳朵时像在带着脖子左右动”的体感。
+      // 双耳滑杆只动 CH0/CH1；关闭头部跟手，并同步头部目标，避免下一步 SERVO 又把耳朵拉回旧值
       directPoseActive = false;
       writeMirroredEars(angle);
+      directTargetEar = logicalEarAngle;
+      directTargetYaw = currentServoAngles[HEAD_YAW_INDEX];
+      directTargetPitch = currentServoAngles[HEAD_PITCH_INDEX];
       expressionDirty = true;
       noteInteraction();
       return;
@@ -2722,10 +2835,7 @@ void setup() {
   qAudio = xQueueCreate(10, sizeof(AudioChunk));
   qCatPoses = xQueueCreate(CATPOSE_QUEUE_SIZE, sizeof(CatPoseFrame));
 
-  for (int i = 0; i < SERVO_COUNT; ++i) {
-    servos[i].setPeriodHertz(50);
-    servos[i].attach(SERVO_PINS[i], SERVO_MIN_US, SERVO_MAX_US);
-  }
+  initServoOutputs();
   centerCatPose();
 
   initScreen();

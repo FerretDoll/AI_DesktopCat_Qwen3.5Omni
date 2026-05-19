@@ -116,6 +116,10 @@ class OmniRealtimeSession:
                 connect_kwargs["extra_headers"] = headers
             else:
                 connect_kwargs["extra_headers"] = headers
+            # 本机若开了 Clash/Surge 等，环境变量会带 SOCKS 代理；websockets 走 SOCKS
+            # 需要 python-socks，且访问 dashscope 通常应直连。显式禁用代理。
+            if "proxy" in sig.parameters:
+                connect_kwargs["proxy"] = None
             try:
                 self._ws = await websockets.connect(url, **connect_kwargs)
             except TypeError as exc:

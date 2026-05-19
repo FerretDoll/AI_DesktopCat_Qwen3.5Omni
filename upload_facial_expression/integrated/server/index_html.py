@@ -893,10 +893,10 @@ INDEX_HTML = r"""<!DOCTYPE html>
           </div>
           <div class="card-body">
             <div class="section-title">四路 PWM 舵机测试</div>
-            <div class="slider-row"><label>CH0 / Servo1</label><input id="rawServo0" type="range" min="0" max="180" value="90" oninput="updateRawServo(0,this.value)"><span class="val" id="rawServo0Val">90</span></div>
-            <div class="slider-row"><label>CH1 / Servo2</label><input id="rawServo1" type="range" min="0" max="180" value="90" oninput="updateRawServo(1,this.value)"><span class="val" id="rawServo1Val">90</span></div>
-            <div class="slider-row"><label>CH2 / Servo3</label><input id="rawServo2" type="range" min="0" max="180" value="90" oninput="updateRawServo(2,this.value)"><span class="val" id="rawServo2Val">90</span></div>
-            <div class="slider-row"><label>CH3 / Servo4</label><input id="rawServo3" type="range" min="0" max="180" value="90" oninput="updateRawServo(3,this.value)"><span class="val" id="rawServo3Val">90</span></div>
+            <div class="slider-row"><label>CH0 左耳 D9</label><input id="rawServo0" type="range" min="0" max="180" value="90" oninput="updateRawServo(0,this.value)"><span class="val" id="rawServo0Val">90</span></div>
+            <div class="slider-row"><label>CH1 右耳 D6</label><input id="rawServo1" type="range" min="0" max="180" value="90" oninput="updateRawServo(1,this.value)"><span class="val" id="rawServo1Val">90</span></div>
+            <div class="slider-row"><label>CH2 转头 D7</label><input id="rawServo2" type="range" min="0" max="180" value="90" oninput="updateRawServo(2,this.value)"><span class="val" id="rawServo2Val">90</span></div>
+            <div class="slider-row"><label>CH3 俯仰 D3</label><input id="rawServo3" type="range" min="0" max="180" value="90" oninput="updateRawServo(3,this.value)"><span class="val" id="rawServo3Val">90</span></div>
             <div class="btn-row" style="margin-top:12px">
               <button class="btn sm" onclick="enableRawPwmTest()"><svg><use href="#i-servo"/></svg>进入测试</button>
               <button class="btn sm primary" onclick="centerRawPwmServos()"><svg><use href="#i-reset"/></svg>四路回中</button>
@@ -904,8 +904,8 @@ INDEX_HTML = r"""<!DOCTYPE html>
             </div>
             <div class="hint">这里走最基础的 <code>50Hz PWM + 0-180°</code> 原始控制，不做头部限位、耳朵镜像，也不走表情动作队列，专门单测四个 <code>MG90S</code>。</div>
             <div class="section-title">姿态</div>
-            <div class="slider-row"><label>俯仰 CH0</label><input id="pitch" type="range" min="70" max="96" value="90" oninput="updateServo('pitch',0,this.value)"><span class="val" id="pitchVal">90</span></div>
-            <div class="slider-row"><label>左右 CH3</label><input id="yaw" type="range" min="50" max="130" value="90" oninput="updateServo('yaw',3,this.value)"><span class="val" id="yawVal">90</span></div>
+            <div class="slider-row"><label>俯仰 CH3 / D3</label><input id="pitch" type="range" min="70" max="96" value="90" oninput="updateServo('pitch',3,this.value)"><span class="val" id="pitchVal">90</span></div>
+            <div class="slider-row"><label>左右 CH2 / D7</label><input id="yaw" type="range" min="50" max="130" value="90" oninput="updateServo('yaw',2,this.value)"><span class="val" id="yawVal">90</span></div>
             <div class="slider-row"><label>双耳镜像</label><input id="ear" type="range" min="0" max="180" value="90" oninput="updateEars(this.value)"><span class="val" id="earVal">90</span></div>
             <div class="btn-row" style="margin-top:12px">
               <button class="btn sm" onclick="sendRaw('CATPOSE:CLEAR')"><svg><use href="#i-clear"/></svg>清空姿态</button>
@@ -915,7 +915,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
             <div class="section-title">硬件</div>
             <div class="slider-row"><label><svg style="width:13px;height:13px;vertical-align:-2px;margin-right:4px"><use href="#i-volume"/></svg>音量</label><input id="audioVolume" type="range" min="0" max="100" value="78" oninput="updateAudioVolume(this.value)"><span class="val" id="audioVolumeVal">78</span></div>
             <div class="slider-row"><label><svg style="width:13px;height:13px;vertical-align:-2px;margin-right:4px"><use href="#i-brightness"/></svg>亮度</label><input id="screenBrightness" type="range" min="0" max="255" value="255" oninput="updateScreenBrightness(this.value)"><span class="val" id="screenBrightnessVal">255</span></div>
-            <div class="hint">俯仰范围 <code>70 – 96</code>，左右走 <code>CH3</code>；双耳镜像使用 <code>CH1 / CH2</code>。</div>
+            <div class="hint">俯仰 <code>CH3 / D3</code>（70–96），左右 <code>CH2 / D7</code>（50–130）；双耳镜像走 <code>CH0 / CH1</code>（D9 / D6）。</div>
           </div>
         </div>
 
@@ -1300,11 +1300,23 @@ function updateServo(prefix, channel, value){
   const safe = Math.max(min, Math.min(max, Number(value)));
   input.value = safe;
   document.getElementById(prefix + 'Val').textContent = safe;
+  if(rawPwmTestMode){
+    rawPwmTestMode = false;
+  }
   sendRaw('SERVO:' + channel + ',' + safe);
 }
-function updateEars(value){ document.getElementById('earVal').textContent = value; sendRaw('EARS:' + value); }
+function updateEars(value){
+  document.getElementById('earVal').textContent = value;
+  if(rawPwmTestMode){
+    rawPwmTestMode = false;
+  }
+  sendRaw('EARS:' + value);
+}
 function resetPose(){
   ['yaw','pitch','ear'].forEach(k=>{ document.getElementById(k).value = 90; document.getElementById(k+'Val').textContent = 90; });
+  if(rawPwmTestMode){
+    rawPwmTestMode = false;
+  }
   sendRaw('CATPOSE:CLEAR'); sendRaw('CATPOSE:90,90,90,160');
 }
 function setScreenMode(mode){ sendRaw('SCRMODE:' + mode); }
@@ -1613,7 +1625,7 @@ document.querySelectorAll('.nav-links a').forEach(a=>{
 renderTranslatePairs();
 applyTranslationState({active:false, pair:selectedTranslatePair, current:'', source:'', finalized:false});
 
-setTimeout(()=>{ connectUI(); fetchInitialRecordState(); }, 400);
+setTimeout(()=>{ connectUI(); connectCamera(); fetchInitialRecordState(); }, 400);
 </script>
 </body>
 </html>"""

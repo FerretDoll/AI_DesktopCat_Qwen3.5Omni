@@ -77,19 +77,14 @@ function bindValueLabels() {
       if (servoTimer) {
         clearTimeout(servoTimer);
       }
-      servoTimer = setTimeout(sendServoAngles, 20);
+      servoTimer = setTimeout(() => sendServoAngle(idx, Number(slider.value)), 20);
     });
   });
 }
 
-async function sendServoAngles() {
+async function sendServoAngle(channel, angle) {
   servoTimer = null;
-  await api("/api/servo/set", {
-    method: "POST",
-    body: JSON.stringify({
-      angles: servoSliders.map((slider) => Number(slider.value)),
-    }),
-  });
+  await api(`/servo_raw?ch=${channel}&angle=${angle}`);
 }
 
 async function connectDevice() {

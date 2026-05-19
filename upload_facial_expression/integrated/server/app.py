@@ -166,7 +166,9 @@ HAND_TRACKING_ENABLED = os.getenv("HAND_TRACKING_ENABLED", "1") != "0"
 HAND_TRACKING_INTERVAL_SEC = float(os.getenv("HAND_TRACKING_INTERVAL_SEC", "0.14"))
 HAND_TRACKING_LOST_TIMEOUT_SEC = float(os.getenv("HAND_TRACKING_LOST_TIMEOUT_SEC", "1.0"))
 HAND_TRACKING_BORED_TIMEOUT_SEC = float(os.getenv("HAND_TRACKING_BORED_TIMEOUT_SEC", "9.0"))
-HAND_TRACKING_EXPRESSION_INTERVAL_SEC = float(os.getenv("HAND_TRACKING_EXPRESSION_INTERVAL_SEC", "0.0"))
+# 手势跟随时随机换表情的最小间隔；原默认 0 会每帧(~0.14s)狂切表情
+HAND_TRACKING_EXPRESSION_INTERVAL_SEC = float(os.getenv("HAND_TRACKING_EXPRESSION_INTERVAL_SEC", "4.5"))
+HAND_TRACKING_EXPRESSION_MOVE_THRESHOLD = float(os.getenv("HAND_TRACKING_EXPRESSION_MOVE_THRESHOLD", "0.10"))
 HAND_TRACKING_SERVO_INTERVAL_SEC = float(os.getenv("HAND_TRACKING_SERVO_INTERVAL_SEC", "0.18"))
 HAND_TRACKING_CENTER_DEADZONE = float(os.getenv("HAND_TRACKING_CENTER_DEADZONE", "0.06"))
 HAND_TRACKING_MAX_FRAME_AGE_SEC = float(os.getenv("HAND_TRACKING_MAX_FRAME_AGE_SEC", "1.2"))
@@ -179,8 +181,8 @@ HAND_TRACKING_PITCH_MAX = 96
 HAND_TRACKING_RANDOM_EMOTIONS = ["happy", "excited", "love", "surprised", "shy"]
 HAND_TRACKING_BORED_EMOTION = "speechless"
 HAND_TRACKING_NEW_HAND_EMOTION = "happy"
-HEAD_PITCH_CHANNEL = 0
-HEAD_YAW_CHANNEL = 3
+HEAD_PITCH_CHANNEL = 3  # CH3 / D3
+HEAD_YAW_CHANNEL = 2    # CH2 / D7
 RAW_PWM_SERVO_COUNT = 4
 COVER_INTERACTION_ENABLED = os.getenv("COVER_INTERACTION_ENABLED", "1") != "0"
 COVER_CHECK_INTERVAL_SEC = float(os.getenv("COVER_CHECK_INTERVAL_SEC", "0.28"))
@@ -230,7 +232,8 @@ esp32_audio_priority_active: bool = False
 # 摄像头 FPS 提升到极限，把网络和算力全留给摄像头画面。
 PERFORMANCE_MODE_FPS = int(os.getenv("PERFORMANCE_MODE_FPS", "30"))
 performance_mode_active: bool = False
-CAMERA_IDLE_FPS = max(0, int(os.getenv("CAMERA_IDLE_FPS", "0")))
+# 无浏览器观看时也保留极低帧率，便于 ESP32 维持 camera WS 心跳；主画面仍靠 viewer 连接触发 PREVIEW_FPS
+CAMERA_IDLE_FPS = max(0, int(os.getenv("CAMERA_IDLE_FPS", "1")))
 CAMERA_PREVIEW_FPS = max(1, int(os.getenv("CAMERA_PREVIEW_FPS", "2")))
 CAMERA_ON_DEMAND_FPS = max(1, int(os.getenv("CAMERA_ON_DEMAND_FPS", "2")))
 CAMERA_ON_DEMAND_TIMEOUT_SEC = float(os.getenv("CAMERA_ON_DEMAND_TIMEOUT_SEC", "1.6"))
@@ -262,6 +265,10 @@ hand_tracking_last_yaw = 90
 hand_tracking_last_pitch = 90
 hand_tracking_expr_seq = 0
 hand_tracking_waiting_token: Optional[str] = None
+hand_tracking_last_emotion_center: Tuple[float, float] = (0.5, 0.5)
+ui_manual_servo_pause_until: float = 0.0
+ui_raw_pwm_test_active: bool = False
+UI_MANUAL_SERVO_PAUSE_SEC = float(os.getenv("UI_MANUAL_SERVO_PAUSE_SEC", "2.0"))
 camera_cover_active = False
 camera_cover_escalated = False
 camera_cover_detect_hits = 0
@@ -278,6 +285,8 @@ translation_last_update_at: float = 0.0
 translation_finalized: bool = False
 translation_reveal_cursor: int = 0
 current_realtime_session: Optional["OmniRealtimeSession"] = None
+realtime_throttle_until: float = 0.0
+realtime_throttle_failures: int = 0
 vision_dialogue_active: bool = False
 vision_dialogue_prompt: str = ""
 vision_dialogue_response: str = ""
@@ -285,6 +294,40 @@ vision_dialogue_status: str = "idle"
 vision_screen_pinned: bool = False
 vision_reference_frame: Optional[Tuple[float, bytes]] = None
 camera_on_demand_requests: int = 0
+REALTIME_THROTTLE_BASE_SEC = float(os.getenv("REALTIME_THROTTLE_BASE_SEC", "45"))
+REALTIME_THROTTLE_MAX_SEC = float(os.getenv("REALTIME_THROTTLE_MAX_SEC", "180"))
+
+
+def is_realtime_capacity_throttle(message: object) -> bool:
+    text = str(message or "").lower()
+    return (
+        "too many requests" in text
+        or "throttl" in text
+        or "system capacity" in text
+        or "code=1011" in text
+    )
+
+
+def realtime_throttle_remaining() -> int:
+    return max(0, int(math.ceil(realtime_throttle_until - time.monotonic())))
+
+
+def note_realtime_start_success() -> None:
+    global realtime_throttle_until, realtime_throttle_failures
+    realtime_throttle_until = 0.0
+    realtime_throttle_failures = 0
+
+
+def note_realtime_throttle(message: object) -> int:
+    global realtime_throttle_until, realtime_throttle_failures
+    if not is_realtime_capacity_throttle(message):
+        return 0
+    realtime_throttle_failures += 1
+    delay = min(REALTIME_THROTTLE_MAX_SEC, REALTIME_THROTTLE_BASE_SEC * (2 ** (realtime_throttle_failures - 1)))
+    delay *= random.uniform(0.9, 1.15)
+    delay = min(REALTIME_THROTTLE_MAX_SEC, delay)
+    realtime_throttle_until = time.monotonic() + delay
+    return max(1, int(math.ceil(delay)))
 
 
 def _load_font(size: int, bold: bool = False):
@@ -1221,10 +1264,19 @@ def is_motion_command(message: str) -> bool:
 
 
 async def send_esp32_command(message: str, *, allow_during_audio_priority: bool = False) -> bool:
+    global ui_manual_servo_pause_until, ui_raw_pwm_test_active
     if not esp32_audio_ws or esp32_audio_ws.client_state != WebSocketState.CONNECTED:
         return False
     if not allow_during_audio_priority and audio_priority_mode_active() and is_motion_command(message):
         return False
+    msg = (message or "").strip().upper()
+    if msg == "PWMTEST:ON":
+        ui_raw_pwm_test_active = True
+        ui_manual_servo_pause_until = time.monotonic() + 300.0
+    elif msg == "PWMTEST:OFF":
+        ui_raw_pwm_test_active = False
+    elif msg.startswith("EARS:") or msg.startswith("SERVO:") or msg.startswith("PWMRAW:"):
+        ui_manual_servo_pause_until = time.monotonic() + UI_MANUAL_SERVO_PAUSE_SEC
     await esp32_audio_ws.send_text(message)
     return True
 
@@ -1295,8 +1347,8 @@ async def set_performance_mode(active: bool, reason: str = "") -> bool:
     return True
 
 
-async def _send_hand_tracking_expression(emotion: str):
-    global hand_tracking_expr_seq, hand_tracking_waiting_token
+async def _send_hand_tracking_expression(emotion: str, *, force: bool = False):
+    global hand_tracking_expr_seq, hand_tracking_waiting_token, current_emotion
     if not esp32_audio_ws or esp32_audio_ws.client_state != WebSocketState.CONNECTED:
         return None
     # 手势跟随模式下不要再触发 EXPRSEQ。
@@ -1305,7 +1357,10 @@ async def _send_hand_tracking_expression(emotion: str):
     # 不再下发会驱动舵机动作队列的表情序列。
     if audio_priority_mode_active():
         return None
+    if not force and emotion == current_emotion:
+        return None
     hand_tracking_waiting_token = None
+    current_emotion = emotion
     await send_esp32_command(f"EMO:{emotion}", allow_during_audio_priority=False)
     return None
 
@@ -1852,11 +1907,21 @@ def hand_to_servo_angles(center_x: float, center_y: float) -> Tuple[int, int]:
     return yaw, pitch
 
 
+def _pick_hand_tracking_emotion() -> str:
+    pool = HAND_TRACKING_RANDOM_EMOTIONS
+    if not pool:
+        return "happy"
+    if len(pool) == 1:
+        return pool[0]
+    choices = [item for item in pool if item != current_emotion]
+    return random.choice(choices or pool)
+
+
 async def reset_hand_tracking_state(send_idle: bool = True):
     global hand_tracking_active, hand_tracking_bored, hand_tracking_hand_seen_at
     global hand_tracking_started_at, hand_tracking_last_expression_at, hand_tracking_last_servo_at
     global hand_tracking_last_yaw, hand_tracking_last_pitch
-    global hand_tracking_waiting_token
+    global hand_tracking_waiting_token, hand_tracking_last_emotion_center
     was_active = hand_tracking_active
     hand_tracking_active = False
     hand_tracking_bored = False
@@ -1867,6 +1932,7 @@ async def reset_hand_tracking_state(send_idle: bool = True):
     hand_tracking_last_yaw = 90
     hand_tracking_last_pitch = 90
     hand_tracking_waiting_token = None
+    hand_tracking_last_emotion_center = (0.5, 0.5)
     if not send_idle or not was_active:
         return
     try:
@@ -1882,6 +1948,7 @@ async def handle_hand_tracking_detection(hand_info: Dict[str, float], now: float
     global hand_tracking_active, hand_tracking_bored, hand_tracking_hand_seen_at
     global hand_tracking_started_at, hand_tracking_last_expression_at, hand_tracking_last_servo_at
     global hand_tracking_last_yaw, hand_tracking_last_pitch, current_emotion, hand_tracking_waiting_token
+    global hand_tracking_last_emotion_center
 
     center_x = hand_info["center_x"]
     center_y = hand_info["center_y"]
@@ -1892,26 +1959,31 @@ async def handle_hand_tracking_detection(hand_info: Dict[str, float], now: float
         hand_tracking_bored = False
         hand_tracking_started_at = now
         hand_tracking_last_expression_at = now
+        hand_tracking_last_emotion_center = (center_x, center_y)
         print(f"[HAND] detected hand center=({center_x:.2f},{center_y:.2f}) -> happy", flush=True)
-        current_emotion = HAND_TRACKING_NEW_HAND_EMOTION
-        await _send_hand_tracking_expression(HAND_TRACKING_NEW_HAND_EMOTION)
+        await _send_hand_tracking_expression(HAND_TRACKING_NEW_HAND_EMOTION, force=True)
 
     elapsed = now - hand_tracking_started_at
     expression_unlocked = hand_tracking_waiting_token is None
+    last_cx, last_cy = hand_tracking_last_emotion_center
+    hand_moved = (
+        abs(center_x - last_cx) + abs(center_y - last_cy)
+    ) >= HAND_TRACKING_EXPRESSION_MOVE_THRESHOLD
     if not hand_tracking_bored and elapsed >= HAND_TRACKING_BORED_TIMEOUT_SEC and expression_unlocked:
         hand_tracking_bored = True
         hand_tracking_last_expression_at = now
+        hand_tracking_last_emotion_center = (center_x, center_y)
         print("[HAND] bored -> speechless", flush=True)
-        current_emotion = HAND_TRACKING_BORED_EMOTION
-        await _send_hand_tracking_expression(HAND_TRACKING_BORED_EMOTION)
+        await _send_hand_tracking_expression(HAND_TRACKING_BORED_EMOTION, force=True)
     elif (
         not hand_tracking_bored
         and expression_unlocked
+        and hand_moved
         and (now - hand_tracking_last_expression_at) >= HAND_TRACKING_EXPRESSION_INTERVAL_SEC
     ):
-        emotion = random.choice(HAND_TRACKING_RANDOM_EMOTIONS)
+        emotion = _pick_hand_tracking_emotion()
         hand_tracking_last_expression_at = now
-        current_emotion = emotion
+        hand_tracking_last_emotion_center = (center_x, center_y)
         print(f"[HAND] next emotion -> {emotion}", flush=True)
         await _send_hand_tracking_expression(emotion)
 
@@ -1930,7 +2002,7 @@ async def handle_hand_tracking_detection(hand_info: Dict[str, float], now: float
         or abs(smoothed_yaw - hand_tracking_last_yaw) >= 2
         or abs(smoothed_pitch - hand_tracking_last_pitch) >= 2
     )
-    if should_send_servo:
+    if should_send_servo and not ui_raw_pwm_test_active and now >= ui_manual_servo_pause_until:
         hand_tracking_last_yaw = smoothed_yaw
         hand_tracking_last_pitch = smoothed_pitch
         hand_tracking_last_servo_at = now
@@ -2564,6 +2636,9 @@ async def ws_audio(ws: WebSocket):
 
     async def on_realtime_error(message: str):
         print(f"[REALTIME] error={message}", flush=True)
+        wait_sec = note_realtime_throttle(message)
+        if wait_sec > 0:
+            await ui_broadcast_partial(f"（Realtime 服务繁忙，已暂停重连约 {wait_sec} 秒）")
         if vision_dialogue_active:
             await update_visual_dialogue_response(f"出错了：{message}", "done", force=True)
         current_session = session
@@ -2607,6 +2682,11 @@ async def ws_audio(ws: WebSocket):
                         await ui_broadcast_partial("（极速画面模式开启中，已暂停语音会话）")
                         await ws.send_text("OK:STARTED")
                         continue
+                    throttle_wait = realtime_throttle_remaining()
+                    if throttle_wait > 0:
+                        await ui_broadcast_partial(f"（Realtime 服务繁忙，{throttle_wait} 秒后再试）")
+                        await ws.send_text("OK:STARTED")
+                        continue
                     if API_KEY:
                         try:
                             init_prompt = (
@@ -2630,6 +2710,7 @@ async def ws_audio(ws: WebSocket):
                             global current_realtime_session
                             current_realtime_session = session
                             await session.ensure_connected()
+                            note_realtime_start_success()
                             streaming = True
                             print("[WS_AUDIO] realtime session connected", flush=True)
                             if translation_active:
@@ -2640,7 +2721,13 @@ async def ws_audio(ws: WebSocket):
                             session = None
                             current_realtime_session = None
                             print(f"[WS_AUDIO] realtime startup failed: {exc}", flush=True)
-                            await ui_broadcast_partial(f"（Realtime启动失败：{exc}）")
+                            wait_sec = note_realtime_throttle(exc)
+                            if wait_sec > 0:
+                                await ui_broadcast_partial(
+                                    f"（Realtime 服务繁忙，已暂停重连约 {wait_sec} 秒。稍后会更容易连上。）"
+                                )
+                            else:
+                                await ui_broadcast_partial(f"（Realtime启动失败：{exc}）")
                     else:
                         await ui_broadcast_partial("（未设置 DASHSCOPE_API_KEY）")
                     await ws.send_text("OK:STARTED")
