@@ -4,7 +4,9 @@ from typing import Dict
 
 from openai import OpenAI
 
-API_KEY = os.getenv("DASHSCOPE_API_KEY", "")
+from local_config import get_api_key
+
+API_KEY = get_api_key()
 
 EMOTIONS = {
     "happy",

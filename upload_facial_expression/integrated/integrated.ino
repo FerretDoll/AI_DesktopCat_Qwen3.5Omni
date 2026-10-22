@@ -30,9 +30,16 @@
 using namespace websockets;
 
 namespace {
-const char* WIFI_SSID   = "黄立天的iPhone";
-const char* WIFI_PASS   = "hlt8643490";
-const char* SERVER_HOST = "172.20.10.2";
+#if __has_include("wifi_config.local.h")
+#include "wifi_config.local.h"
+#else
+#define CAT_WIFI_SSID ""
+#define CAT_WIFI_PASS ""
+#define CAT_SERVER_HOST ""
+#endif
+const char* WIFI_SSID = CAT_WIFI_SSID;
+const char* WIFI_PASS = CAT_WIFI_PASS;
+const char* SERVER_HOST = CAT_SERVER_HOST;
 constexpr uint16_t SERVER_PORT = 8081;
 constexpr const char* CAM_WS_PATH = "/ws/camera";
 constexpr const char* AUD_WS_PATH = "/ws_audio";

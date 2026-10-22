@@ -10,18 +10,28 @@ from typing import Any, AsyncGenerator, Dict, List, Optional
 
 from openai import OpenAI
 
-API_KEY = os.getenv("DASHSCOPE_API_KEY", "")
-if not API_KEY:
-    raise RuntimeError("未设置 DASHSCOPE_API_KEY")
+from local_config import get_api_key
+
+API_KEY = get_api_key()
 
 QWEN_MODEL = os.getenv("QWEN_OMNI_MODEL", "qwen3-omni-flash")
 QWEN_VISION_MODEL = os.getenv("QWEN_VISION_MODEL", "qwen-vl-plus")
 QWEN_TEXT_MODEL = os.getenv("QWEN_TEXT_MODEL", "qwen-plus")
 
-oai_client = OpenAI(
-    api_key=API_KEY,
-    base_url=os.getenv("DASHSCOPE_COMPAT_BASE", "https://dashscope.aliyuncs.com/compatible-mode/v1"),
-)
+oai_client = None
+
+
+def _get_client():
+    global oai_client
+    if not API_KEY:
+        raise RuntimeError("未设置 DASHSCOPE_API_KEY，请运行 configure_local.py 配置本地密钥后重启服务")
+    if oai_client is None:
+        oai_client = OpenAI(
+            api_key=API_KEY,
+            base_url=os.getenv("DASHSCOPE_COMPAT_BASE", "https://dashscope.aliyuncs.com/compatible-mode/v1"),
+        )
+    return oai_client
+
 
 _executor = ThreadPoolExecutor(max_workers=2)
 
@@ -84,7 +94,7 @@ async def stream_chat(
     audio_format: str = "wav",
     system_prompt: Optional[str] = None,
 ) -> AsyncGenerator[OmniStreamPiece, None]:
-    completion = oai_client.chat.completions.create(
+    completion = _get_client().chat.completions.create(
         model=QWEN_MODEL,
         messages=[
             {"role": "system", "content": system_prompt if system_prompt is not None else SYSTEM_PROMPT},
@@ -117,7 +127,7 @@ async def stream_chat(
 
 def _sync_describe_image(jpeg_bytes: bytes) -> str:
     b64 = base64.b64encode(jpeg_bytes).decode("ascii")
-    completion = oai_client.chat.completions.create(
+    completion = _get_client().chat.completions.create(
         model=QWEN_VISION_MODEL,
         messages=[
             {
@@ -157,7 +167,7 @@ async def describe_image_async(jpeg_bytes: bytes) -> str:
 
 
 def _sync_plain_text(system_prompt: str, user_text: str, model: Optional[str] = None) -> str:
-    completion = oai_client.chat.completions.create(
+    completion = _get_client().chat.completions.create(
         model=model or QWEN_TEXT_MODEL,
         messages=[
             {"role": "system", "content": system_prompt},

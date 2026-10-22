@@ -1,3 +1,5 @@
+> **本地密钥配置**：不再提供默认 API Key。运行 `python upload_facial_expression/integrated/server/configure_local.py` 手动设置，密钥仅保存在 Git 忽略的本地文件中；Wi-Fi 配置也改用本地头文件。详见 [LOCAL_CONFIG.md](LOCAL_CONFIG.md)。
+
 # AICat 复刻教程
 
 AICat 是一个基于 `Seeed XIAO ESP32S3 Sense` 的桌面机器猫项目。它把屏幕表情、摄像头、麦克风、扬声器、舵机动作和网页控制整合在一起，适合硬件爱好者按步骤复刻、改造和继续扩展，3D打印的模型和软硬件代码都在项目中。
@@ -237,16 +239,15 @@ ipconfig getifaddr en0
 upload_facial_expression/integrated/integrated.ino
 ```
 
-先修改 Wi-Fi 和电脑后端地址：
+Wi-Fi 模式下，将同目录 `wifi_config.example.h` 复制为 `wifi_config.local.h`，在本地文件中填写（USB 测试不需要）：
 
 ```cpp
-const char* WIFI_SSID   = "YOUR_WIFI_SSID";
-const char* WIFI_PASS   = "YOUR_WIFI_PASSWORD";
-const char* SERVER_HOST = "192.168.2.7";
-const uint16_t SERVER_PORT = 8081;
+#define CAT_WIFI_SSID "YOUR_WIFI_SSID"
+#define CAT_WIFI_PASS "YOUR_WIFI_PASSWORD"
+#define CAT_SERVER_HOST "192.168.2.7"
 ```
 
-把 `YOUR_WIFI_SSID`、`YOUR_WIFI_PASSWORD` 换成你的 Wi-Fi，把 `SERVER_HOST` 换成运行 Python 后端那台电脑的局域网 IP。
+填写你自己的 Wi-Fi 和电脑后端地址。`wifi_config.local.h` 已被 Git 忽略，不要把密码写回主程序；端口仍为 8081。
 
 Arduino IDE 推荐设置：
 

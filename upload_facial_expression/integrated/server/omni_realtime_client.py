@@ -19,7 +19,9 @@ REALTIME_PREFIX_PADDING_MS = int(os.getenv("QWEN_REALTIME_PREFIX_PADDING_MS", "5
 REALTIME_INPUT_TRANSCRIPTION_MODEL = os.getenv("QWEN_REALTIME_TRANSCRIPTION_MODEL", "gummy-realtime-v1")
 REALTIME_WS_URL = os.getenv("QWEN_REALTIME_WS_URL", "wss://dashscope.aliyuncs.com/api-ws/v1/realtime")
 REALTIME_READY_TIMEOUT_S = float(os.getenv("QWEN_REALTIME_READY_TIMEOUT", "10"))
-API_KEY = os.getenv("DASHSCOPE_API_KEY", "")
+from local_config import get_api_key
+
+API_KEY = get_api_key()
 
 
 class OmniRealtimeSession:

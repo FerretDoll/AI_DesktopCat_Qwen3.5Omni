@@ -28,14 +28,9 @@ if sys.platform.startswith("win"):
     except Exception:
         pass
 
-try:
-    from dotenv import load_dotenv
+from local_config import load_local_env
 
-    load_dotenv()
-except Exception:
-    pass
-
-os.environ.setdefault("DASHSCOPE_API_KEY", "sk-fake-placeholder")
+load_local_env()
 
 try:
     import cv2  # type: ignore

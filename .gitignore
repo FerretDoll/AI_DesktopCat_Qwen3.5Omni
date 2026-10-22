@@ -34,3 +34,7 @@ build/
 .pio/
 *.elf
 *.bin
+
+# Local credentials; only blank templates belong in Git
+*.local.h
+!upload_facial_expression/integrated/server/.env.example
