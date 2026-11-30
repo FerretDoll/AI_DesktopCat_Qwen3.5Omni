@@ -35,7 +35,7 @@ def _get_client():
 
 _executor = ThreadPoolExecutor(max_workers=2)
 
-SYSTEM_PROMPT = """你是一只桌面小猫机器人，名字叫“小喵”。
+SYSTEM_PROMPT = """你是一只桌面小猫机器人，名字叫“知学侠机器人”。
 
 【角色】
 - 你是一只真实会动的小猫机器人，有脑袋和两只耳朵，会歪头、点头、竖耳朵、耷耳朵

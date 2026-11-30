@@ -1,86 +1,309 @@
-<!doctype html>
+<!DOCTYPE html>
 <html lang="zh-CN">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>ESP32 组件测试台</title>
-  <link rel="stylesheet" href="/static/styles.css">
-</head>
-<body>
-  <main class="layout">
-    <section class="card">
-      <h1>ESP32 组件测试台</h1>
-      <div class="grid two">
-        <label>本机 IP<input id="localIp" value="192.168.2.7"></label>
-        <label>ESP32 IP<input id="esp32Ip" value="192.168.2.88"></label>
-        <label>控制端口<input id="controlPort" type="number" value="4210"></label>
-        <label>回传端口<input id="statusPort" type="number" value="4211"></label>
+ <head>
+  <meta charset="utf-8"/>
+  <meta content="width=device-width,initial-scale=1" name="viewport"/>
+  <link href="data:," rel="icon"/>
+  <title>
+   知学侠机器人 USB 硬件测试
+  </title>
+  <link href="/static/styles.css" rel="stylesheet"/>
+ </head>
+ <body>
+  <header>
+   <div class="brand">
+    <h1>
+     知学侠机器人 USB 硬件测试
+    </h1>
+   </div>
+   <span class="badge">
+    USB 有线 · 本地测试
+   </span>
+  </header>
+  <main>
+   <section class="intro">
+    <div class="connection">
+     <div class="section-label">
+      连接设备
+     </div>
+     <label for="port">
+      USB 串口
+     </label>
+     <div class="row">
+      <select id="port">
+       <option value="">
+        正在查找设备…
+       </option>
+      </select>
+      <button id="refresh">
+       刷新
+      </button>
+     </div>
+     <div class="row">
+      <button class="primary" id="connect">
+       连接设备
+      </button>
+      <button disabled="" id="disconnect">
+       断开
+      </button>
+     </div>
+     <p aria-live="polite" id="connection" role="status">
+      未连接 · 先烧录 integrated USB 测试固件
+     </p>
+     <small>
+      连接前关闭 Arduino 串口监视器。无需设置 Wi-Fi。
+     </small>
+    </div>
+   </section>
+   <div class="toolbar">
+    <div>
+     <strong id="progress">
+      0 / 6 项已通过
+     </strong>
+     <span id="deviceInfo">
+      等待设备握手
+     </span>
+    </div>
+    <button class="danger" disabled="" id="stop">
+     停止所有测试
+    </button>
+   </div>
+   <div class="health" id="health">
+    连接后显示主板与外设初始化状态。屏幕、扬声器和舵机的实际表现需要你观察确认。
+   </div>
+   <section class="modules">
+    <article class="card camera" data-module="camera">
+     <div class="card-head">
+      <div>
+       <h2>
+        摄像头
+       </h2>
       </div>
-      <div class="row">
-        <button id="connectBtn">连接设备</button>
-        <span id="statusText">未连接</span>
+      <span class="result">
+       未测试
+      </span>
+     </div>
+     <div class="viewport">
+      <img alt="ESP32 摄像头实时画面" hidden="" id="preview"/>
+      <canvas id="overlay">
+      </canvas>
+      <span id="cameraEmpty">
+       摄像头未启动
+      </span>
+     </div>
+     <p class="hint" id="cameraMeta">
+      启动预览，检查清晰度、方向和画面刷新。
+     </p>
+     <div class="row">
+      <button data-device="" id="cameraStart">
+       开始预览
+      </button>
+      <button data-device="" id="snapshot">
+       保存当前画面
+      </button>
+     </div>
+     <div class="review">
+     </div>
+    </article>
+    <article class="card" data-module="mic">
+     <div class="card-head">
+      <div>
+       <h2>
+        麦克风
+       </h2>
       </div>
-    </section>
-
-    <section class="grid two">
-      <div class="card">
-        <h2>舵机</h2>
-        <div class="servo-group">
-          <label>CH0 / D9 <input id="servo1" type="range" min="0" max="180" value="90"><span id="servo1Value">90°</span></label>
-          <label>CH1 / D6 <input id="servo2" type="range" min="0" max="180" value="90"><span id="servo2Value">90°</span></label>
-          <label>CH2 / D7 <input id="servo3" type="range" min="0" max="180" value="90"><span id="servo3Value">90°</span></label>
-          <label>CH3 / D3 <input id="servo4" type="range" min="0" max="180" value="90"><span id="servo4Value">90°</span></label>
-        </div>
-        <div class="row">
-          <button id="centerBtn">一键回中位</button>
-          <button id="refreshServoBtn">读取舵机状态</button>
-        </div>
+      <span class="result">
+       未测试
+      </span>
+     </div>
+     <div class="meter">
+      <span id="level">
+      </span>
+     </div>
+     <p class="hint" id="micMeta">
+      对板载麦克风说话，观察音量条，再录音回听。
+     </p>
+     <div class="row">
+      <button data-device="" id="micStart">
+       开始测音量
+      </button>
+      <button data-device="" id="record">
+       录制 3 秒音频
+      </button>
+     </div>
+     <audio controls="" hidden="" id="recording">
+     </audio>
+     <p class="hint">
+      此播放器通过电脑回听；可在扬声器卡片播放到知学侠机器人。
+     </p>
+     <div class="review">
+     </div>
+    </article>
+    <article class="card" data-module="speaker">
+     <div class="card-head">
+      <div>
+       <h2>
+        扬声器
+       </h2>
       </div>
-
-      <div class="card">
-        <h2>扬声器</h2>
-        <label>频率 <input id="toneFreq" type="range" min="100" max="2000" value="440"><span id="toneFreqValue">440 Hz</span></label>
-        <label>音量 <input id="toneVolume" type="range" min="5" max="100" value="30"><span id="toneVolumeValue">30%</span></label>
-        <div class="row">
-          <button id="toneBtn">开始持续音</button>
-          <button id="beepBtn">测试蜂鸣 500ms</button>
-          <button id="stopToneBtn">停止声音</button>
-        </div>
+      <span class="result">
+       未测试
+      </span>
+     </div>
+     <label>
+      测试音量
+      <output id="volumeValue">
+       15%
+      </output>
+      <input data-device="" id="volume" max="50" min="1" type="range" value="15"/>
+     </label>
+     <div class="row">
+      <button data-device="" id="tone">
+       播放短提示音
+      </button>
+      <button data-device="" id="replay">
+       播放刚才的录音
+      </button>
+     </div>
+     <p class="hint">
+      提示音约 0.3 秒。录音回放使用固定低增益，检查声音是否清楚、是否有杂音。
+     </p>
+     <div class="review">
+     </div>
+    </article>
+    <article class="card" data-module="screen">
+     <div class="card-head">
+      <div>
+       <h2>
+        屏幕与表情
+       </h2>
       </div>
-
-      <div class="card">
-        <h2>屏幕</h2>
-        <div class="row wrap">
-          <button data-screen-command="SCREEN INFO">显示信息页</button>
-          <button data-screen-command="SCREEN TEST">RGB 测试</button>
-          <button data-screen-command="SCREEN COLOR RED">红色</button>
-          <button data-screen-command="SCREEN COLOR GREEN">绿色</button>
-          <button data-screen-command="SCREEN COLOR BLUE">蓝色</button>
-          <button data-screen-command="SCREEN COLOR WHITE">白色</button>
-          <button data-screen-command="SCREEN COLOR BLACK">黑色</button>
-        </div>
-        <label>屏幕文字<input id="screenText" value="你好，屏幕测试"></label>
-        <div class="row">
-          <button id="sendScreenTextBtn">发送到屏幕</button>
-          <button id="screenChineseBtn">测试中文</button>
-        </div>
+      <span class="result">
+       未测试
+      </span>
+     </div>
+     <div class="swatches">
+      <button aria-label="红色" data-color="0" data-device="" style="--swatch:#e65e50">
+      </button>
+      <button aria-label="绿色" data-color="1" data-device="" style="--swatch:#69b980">
+      </button>
+      <button aria-label="蓝色" data-color="2" data-device="" style="--swatch:#6095d9">
+      </button>
+      <button aria-label="白色" data-color="3" data-device="" style="--swatch:white">
+      </button>
+      <button aria-label="黑色" data-color="4" data-device="" style="--swatch:#1b2928">
+      </button>
+     </div>
+     <label for="screenText">
+      文字测试
+     </label>
+     <div class="row">
+      <input data-device="" id="screenText" maxlength="48" value="你好，知学侠机器人！屏幕测试"/>
+      <button data-device="" id="sendText">
+       显示文字
+      </button>
+     </div>
+     <label for="animation">
+      已写入的表情素材
+     </label>
+     <div class="row">
+      <select data-device="" id="animation">
+       <option value="">
+        连接后读取素材
+       </option>
+      </select>
+      <button data-device="" id="animate">
+       播放表情
+      </button>
+     </div>
+     <p class="hint">
+      检查颜色、中文和动画。缺少素材时需单独写入表情文件。
+     </p>
+     <div class="review">
+     </div>
+    </article>
+    <article class="card wide" data-module="servo">
+     <div class="card-head">
+      <div>
+       <h2>
+        舵机
+       </h2>
       </div>
-
-      <div class="card">
-        <h2>摄像头</h2>
-        <div class="camera-meta">
-          <span id="cameraState">摄像头未连接</span>
-          <button id="snapshotBtn">截图保存</button>
-        </div>
-        <img id="cameraPreview" alt="camera preview">
+      <span class="result">
+       未测试
+      </span>
+     </div>
+     <div class="servo-grid" id="servos">
+     </div>
+     <div class="row">
+      <button data-device="" id="center">
+       四路回中位
+      </button>
+      <button data-device="" id="status">
+       读取目标角度
+      </button>
+     </div>
+     <p class="hint">
+      拖动结束后发送；± 按钮每次移动 2°。显示的是固件目标角度，不是位置传感器读数。已暂停自动动作；舵机仍需合适的外部供电并共地。
+     </p>
+     <div class="review">
+     </div>
+    </article>
+    <article class="card wide" data-module="tracking">
+     <div class="card-head">
+      <div>
+       <h2>
+        手部识别与跟随
+       </h2>
       </div>
-    </section>
-
-    <section class="card">
-      <h2>设备日志</h2>
-      <pre id="logPanel"></pre>
-    </section>
+      <span class="result">
+       未测试
+      </span>
+     </div>
+     <div class="row">
+      <button data-device="" id="detect">
+       仅识别手部
+      </button>
+      <button data-device="" id="follow">
+       开启头部跟随
+      </button>
+      <button data-device="" id="trackingStop">
+       停止跟随
+      </button>
+     </div>
+     <p class="hint" id="trackingMeta">
+      先在摄像头画面中确认关键点，再开启跟随。使用电脑上的 MediaPipe，需安装可选依赖。
+     </p>
+     <div class="review">
+     </div>
+    </article>
+   </section>
+   <details class="advanced">
+    <summary>
+     进阶 AI 功能 · 当前 USB 测试固件不支持
+    </summary>
+    <p>
+     语音对话、视觉问答与翻译仍在原 Wi-Fi 服务中。本测试台只验证本地硬件和手部跟随，不会调用云端 AI；这些项目不计入硬件测试通过数。
+    </p>
+   </details>
+   <section class="logs">
+    <div class="card-head">
+     <h2>
+      测试记录
+     </h2>
+     <div class="row">
+      <button id="export">
+       导出报告
+      </button>
+      <button id="clear">
+       清空日志
+      </button>
+     </div>
+    </div>
+    <pre aria-live="polite" id="log">等待连接…</pre>
+   </section>
   </main>
-  <script src="/static/app.js"></script>
-</body>
+  <script src="/static/app.js">
+  </script>
+ </body>
 </html>

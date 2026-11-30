@@ -11,7 +11,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Meow · Cat Robot Console</title>
+  <title>知学侠机器人 · 控制台</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&family=Playfair+Display:wght@500;600&display=swap" rel="stylesheet">
@@ -670,7 +670,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
   <nav class="nav">
     <div class="brand">
       <div class="brand-logo"></div>
-      <div class="brand-name">Meow <em>/ 赛博小喵</em></div>
+      <div class="brand-name">知学侠机器人</div>
     </div>
     <div class="nav-links">
       <a href="#vision" class="active">画面</a>
@@ -704,8 +704,8 @@ INDEX_HTML = r"""<!DOCTYPE html>
   <section class="hero">
     <div class="hero-inner">
       <div class="eyebrow"><span class="badge">NEW</span><span>记录分析 · 由大模型逐帧描述你的活动</span></div>
-      <h1 class="display"><span class="zh">赛博<em>小喵</em></span><span class="en">Cyber Miao</span></h1>
-      <p class="lede">小喵是一台桌面 ESP32 小猫机器人：实时图像、全双工语音、手势追随、表情舵机，并内置 Qwen 系列多模态模型的记录与事后分析能力。</p>
+      <h1 class="display"><span class="zh">知学侠<em>机器人</em></span><span class="en">Zhixuexia Robot</span></h1>
+      <p class="lede">知学侠机器人是一台桌面 ESP32 小猫机器人：实时图像、全双工语音、手势追随、表情舵机，并内置 Qwen 系列多模态模型的记录与事后分析能力。</p>
       <div class="hero-stats">
         <div class="stat">
           <div class="label">Records</div>

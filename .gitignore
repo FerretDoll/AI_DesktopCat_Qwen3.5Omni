@@ -24,16 +24,24 @@ env/
 snapshots/
 *.log
 
-# Large local/reference assets and generated firmware headers
-data/
-upload_facial_expression/flash_files/batch_*.h
-upload_facial_expression/mouth_flash_files/mouth_batch_*.h
+# Frames and firmware headers generated from the tracked MP4 sources
+/upload_facial_expression/data/anim[1-8]/*.jpg
+/upload_facial_expression/mouth_flash_files/data/mouth_*/*.jpg
+/upload_facial_expression/flash_files/batch_*.h
+/upload_facial_expression/mouth_flash_files/mouth_batch_*.h
+
+# Local deployment bundles and unpacked release copies
+/dist/
 
 # Arduino/PlatformIO build outputs
 build/
 .pio/
 *.elf
 *.bin
+
+# Browser verification artifacts
+.playwright-cli/
+output/playwright/
 
 # Local credentials; only blank templates belong in Git
 *.local.h

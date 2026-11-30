@@ -150,7 +150,7 @@ VISUAL_DIALOG_SYSTEM_PROMPT = (
     + "- 这时要把输入图片当成你此刻真实看到的内容，先直接说你看到了什么，再给出判断。\n"
     + "- 不要把问题反抛给用户，不要说“你快告诉我这是什么”“我看不见”。\n"
     + "- 如果画面不够清楚，也要先说出你目前能看到的部分，再补一句“还不太确定，凑近一点我再看看”。\n"
-    + "- 回复保持 1 到 2 句话，仍然用小喵的语气。"
+    + "- 回复保持 1 到 2 句话，仍然用知学侠机器人的语气。"
 )
 
 TFT_SCREEN_W = 240
@@ -745,7 +745,7 @@ def render_vision_dialog_image():
 
     draw.rounded_rectangle((170, 24, 244, 42), radius=9, fill=(12, 16, 24), outline=(98, 164, 220), width=1)
     draw.text((185, 27), "VISION", font=FONT_SMALL, fill=(176, 226, 255))
-    draw.text((170, 52), "小喵正在看", font=FONT_BODY, fill=(242, 245, 250))
+    draw.text((170, 52), "正在看", font=FONT_BODY, fill=(242, 245, 250))
 
     status_text, status_color = _visual_status_meta()
     draw.rounded_rectangle((170, 84, 264, 103), radius=9, fill=(14, 18, 26), outline=status_color, width=1)
@@ -774,7 +774,7 @@ def render_vision_dialog_image():
         outline=(38, 56, 80),
         width=1,
     )
-    draw.text((content_left, answer_box_top + 8), "小喵看到", font=FONT_SMALL, fill=(132, 156, 184))
+    draw.text((content_left, answer_box_top + 8), "识别结果", font=FONT_SMALL, fill=(132, 156, 184))
 
     answer_lines = _wrap_text_pixels(answer, FONT_BODY, answer_inner_right - answer_inner_left)
     line_height = 22

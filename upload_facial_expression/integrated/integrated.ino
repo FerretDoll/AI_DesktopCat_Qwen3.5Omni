@@ -15,6 +15,9 @@
 // 即便是 115200 波特率下一行几十字节也可能阻塞 task 1-5ms，足以让 I2S 的 DMA
 // buffer 出现 underrun，表现为"语音被其它事件冲着播卡顿"。默认直接关成 no-op；
 // 需要本地调试时把 0 改回 1 即可恢复所有日志。
+#ifndef USB_TEST_MODE
+#define USB_TEST_MODE 1  // USB 测试台；改为 0 恢复原 Wi-Fi 模式
+#endif
 #define SERIAL_LOG_ENABLED 1
 #if SERIAL_LOG_ENABLED
   #define LOGF(fmt, ...)  Serial.printf(fmt, ##__VA_ARGS__)
@@ -62,12 +65,12 @@ constexpr ledc_channel_t SERVO_PWM_CHANNELS[SERVO_COUNT] = {
   LEDC_CHANNEL_4,
 };
 
-// 四路 PWM 舵机引脚（XIAO ESP32S3）：SERVO_PINS[] = { D9, D6, D7, D3 }
-// 用户接线：小舵机 D6/D9，大舵机 D3/D7
-//   CH0 / D9 / GPIO8  -> 左耳（小）
-//   CH1 / D6 / GPIO43 -> 右耳（小）
-//   CH2 / D7 / GPIO44 -> 头部左右 / 转头（大）
-//   CH3 / D3 / GPIO4  -> 头部俯仰 / 点头（大）
+// 四路 PWM 舵机引脚（XIAO ESP32S3）：SERVO_PINS[] = { GPIO8, GPIO43, GPIO44, GPIO4 }
+// 用户接线：小舵机 GPIO8/GPIO43，大舵机 GPIO44/GPIO4
+//   CH0 / GPIO8  -> 左耳（小）
+//   CH1 / GPIO43 -> 右耳（小）
+//   CH2 / GPIO44 -> 头部左右 / 转头（大）
+//   CH3 / GPIO4  -> 头部俯仰 / 点头（大）
 constexpr int LEFT_EAR_INDEX = 0;    // CH0 / D9
 constexpr int RIGHT_EAR_INDEX = 1;   // CH1 / D6
 constexpr int HEAD_YAW_INDEX = 2;    // CH2 / D7
@@ -91,7 +94,9 @@ constexpr int TFT_W = 240;
 constexpr int TFT_H = 284;
 constexpr int TFT_COL_OFFSET = 0;
 constexpr int TFT_ROW_OFFSET = 36;
-constexpr uint32_t TFT_SPI_SPEED = 80000000;
+// 80MHz 在杜邦线/面包板上容易被舵机电流尖峰和长线寄生影响，表现为屏幕闪烁或花屏。
+// 40MHz 对 ST7789 仍然足够快，但信号裕量明显更大。
+constexpr uint32_t TFT_SPI_SPEED = 40000000;
 // Server 端图文排版页先按 284x240 横屏排版，再整体 CCW 90° 旋到 240x284。
 // 横屏预览框是 (24,24,132,92)，旋转后落在 TFT 坐标 (24,128,92,132)。
 constexpr int VISION_LOCAL_PREVIEW_X = 24;
@@ -136,7 +141,7 @@ constexpr int CATPOSE_QUEUE_SIZE = 16;
 constexpr int MAX_ANIMS = 8;
 constexpr int MAX_MOUTH_ANIMS = 4;
 constexpr int MAX_MOUTH_FRAMES = 15;
-constexpr int FRAME_DELAY_MS = 20;
+constexpr int FRAME_DELAY_MS = 40;
 constexpr uint32_t CROSSFADE_DURATION_MS = 500;
 constexpr bool LOCAL_EXPRESSION_ANIMATION_ENABLED = true;
 constexpr bool LOCAL_ANIM_ROTATE_CCW_90 = true;
@@ -1720,11 +1725,17 @@ void initScreen() {
   drawStatusBanner("BOOT", "init screen");
 }
 
+bool usbMicReady = false;
+bool usbSpeakerReady = false;
+bool usbCameraReady = false;
+bool usbFsReady = false;
+
 void initI2SIn() {
   i2sIn.setPinsPdmRx(I2S_MIC_CLOCK_PIN, I2S_MIC_DATA_PIN);
   if (!i2sIn.begin(I2S_MODE_PDM_RX, SAMPLE_RATE, I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_MONO)) {
     LOGLN("[I2S IN] init failed");
   } else {
+    usbMicReady = true;
     LOGLN("[I2S IN] ready");
   }
 }
@@ -1735,6 +1746,7 @@ void initI2SOut(int sampleRate = TTS_RATE) {
   if (!i2sOut.begin(I2S_MODE_STD, sampleRate, I2S_DATA_BIT_WIDTH_32BIT, I2S_SLOT_MODE_STEREO)) {
     LOGLN("[I2S OUT] init failed");
   } else {
+    usbSpeakerReady = true;
     LOGF("[I2S OUT] ready @%d\n", sampleRate);
   }
 }
@@ -2812,6 +2824,8 @@ void refreshExpressionScreenIfNeeded() {
   }
 }
 
+#include "usb_test.h"
+
 void setup() {
   Serial.begin(115200);
   delay(300);
@@ -2846,7 +2860,8 @@ void setup() {
   centerCatPose();
 
   initScreen();
-  if (LittleFS.begin(true)) {
+  if (LittleFS.begin(false)) {
+    usbFsReady = true;
     LOGLN("[FS] LittleFS ready");
     scanAnimationFolders();
     scanMouthAssets();
@@ -2855,7 +2870,19 @@ void setup() {
   }
   initI2SIn();
   initI2SOut();
-  initCamera();
+  usbCameraReady = initCamera();
+#if USB_TEST_MODE
+  WiFi.mode(WIFI_OFF);
+  screenPageMode = SCREEN_PAGE_DASHBOARD;
+  tft.fillScreen(ST77XX_BLACK);
+  tft.setCursor(16, 40);
+  tft.setTextColor(ST77XX_WHITE);
+  tft.setTextSize(2);
+  tft.print("USB TEST READY");
+  Serial.setTimeout(1500);
+  LOGLN("[USB] test firmware ready; open http://127.0.0.1:8081");
+  return;
+#endif
   setupWebSocketCallbacks();
   setScreenPageMode(SCREEN_PAGE_EXPRESSION);
   noteInteraction();
@@ -2876,6 +2903,12 @@ void setup() {
 }
 
 void loop() {
+#if USB_TEST_MODE
+  serviceUsbTest();
+  if (usbAnimate) refreshExpressionScreenIfNeeded();
+  delay(1);
+  return;
+#endif
   maintainWiFi();
   maintainSockets();
   serviceDirectPoseControl();
