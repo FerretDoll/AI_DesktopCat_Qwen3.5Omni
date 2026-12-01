@@ -1,28 +1,21 @@
-# 情绪 → 表情动画映射
+# 互动固件的情绪、屏幕与舵机
 
-## 动画编号与含义
+互动固件收到 `EXPR` 或 `EXPRSEQ` 后，用 `expressionToAnim` 选择屏幕素材，用 `emotionToBuiltinActionId` 选择关节动作。下面是八组表情均已写入时的映射。[固件实现](integrated.ino)
 
-| anim | 名称 | 用途 |
-|------|------|------|
-| 1 | idle1 | 待机1 |
-| 2 | idle2 | 待机2 |
-| 3 | idle3 | 待机3 |
-| 4 | cry | 哭 |
-| 5 | angry | 生气 |
-| 6 | happy | 开心 |
-| 7 | sad | 难过 |
-| 8 | shy | 害羞 |
+| 情绪 | 屏幕素材 | 内置动作 |
+| --- | --- | --- |
+| happy / excited / love | 5 开心 | 1 开心弹动 |
+| sad / cry | 6 哭泣 | 2 难过低垂 |
+| angry | 7 无语 | 3 生气凝视 |
+| shy | 7 无语 | 4 害羞躲避 |
+| fear | 6 哭泣 | 5 受惊后缩 |
+| thinking | 待机候选 | 6 思考环顾 |
+| confused | 7 无语 | 6 思考环顾 |
+| listening | 待机候选 | 7 专注倾听 |
+| surprised / surprise | 4 惊讶 | 8 惊讶抬头 |
+| sleepy / boring | 8 无聊 | 9 无聊低垂 |
+| speechless | 7 无语 | 10 无语停顿 |
 
-## 情绪 → 表情 映射（server + ESP32）
+表情 1、2、3 是三组待机画面。`pickIdleLikeAnim` 在 1、2、3、8 中按权重选择。单次情绪表情播完后，屏幕回到 `pickRandomAnim` 的加权轮播。内置动作 11 至 20 用于待机，调度和屏幕选帧各自运行。
 
-| 情绪 | anim | 说明 |
-|------|------|------|
-| happy | 6 | 开心 → 开心 |
-| sad | 7 | 难过 → 难过 |
-| angry | 5 | 生气 → 生气 |
-| fear | 4 | 害怕 → 哭 |
-| love, shy | 8 | 喜爱、害羞 → 害羞 |
-| surprised, excited | 6 | 惊讶、兴奋 → 开心 |
-| thinking, sleepy, confused, neutral | 1~3 随机 | 思考/困倦/困惑/中性 → 随机待机 |
-
-映射逻辑合理：强情绪有明确对应，中性/模糊情绪用待机。
+USB 测试固件收到 `ANIM n` 只播放已写入的第 n 组屏幕素材。手动调节关节使用 `SERVO` 或 `CENTER`，USB 模式不会调度互动固件的待机动作。[USB 命令实现](usb_test.h)

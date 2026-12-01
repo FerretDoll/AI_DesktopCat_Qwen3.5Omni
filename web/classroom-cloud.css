@@ -1,0 +1,5 @@
+#cloudPane { display: grid; align-content: center; gap: 16px; flex: 1; }
+#cloudPane h2, #cloudPane p { margin: 0; }
+#cloudPane label { display: block; }
+#cloudPane button { justify-self: start; }
+#cloudPane a { justify-self: start; color: var(--teal); font-size: 15px; }

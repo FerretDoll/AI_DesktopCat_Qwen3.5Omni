@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>大模型设置 · 知学侠</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/static/ai-settings.css">
+</head>
+<body>
+  <header class="mast"><div class="bar">
+    <a class="brand" href="/"><img src="/static/expressions/smile.webp" alt="">知学侠的发现小屋</a>
+    <nav aria-label="项目导航"><a href="/">互动课堂</a><a href="/hardware">机器人调试</a></nav>
+  </div></header>
+  <main>
+    <h1>大模型设置</h1>
+    <div class="book">
+      <nav id="index" aria-label="设置分类"></nav>
+      <form id="form" autocomplete="off">
+        <div id="panels"></div>
+        <footer>
+          <p id="feedback" role="status" aria-live="polite">正在读取本机配置…</p>
+          <button type="button" id="reload" hidden>重新载入</button>
+          <button type="submit" id="save" disabled>保存设置</button>
+        </footer>
+      </form>
+    </div>
+  </main>
+  <script type="module" src="/static/ai-settings.js"></script>
+</body>
+</html>

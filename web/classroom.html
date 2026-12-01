@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>知学侠的发现小屋</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/static/classroom.css">
+  <link rel="stylesheet" href="/static/classroom-cloud.css">
+</head>
+<body>
+  <div class="sheet">
+    <header class="top">
+      <h1>知学侠的发现小屋</h1>
+      <div class="modes" role="radiogroup" aria-label="上课设备">
+        <button type="button" id="modeLaptop" role="radio" aria-checked="true">使用笔记本</button>
+        <button type="button" id="modeRobot" role="radio" aria-checked="false">连接机器人</button>
+      </div>
+      <details class="page-switch" id="pageSwitch">
+        <summary>切换页面</summary>
+        <nav aria-label="切换页面">
+          <a href="/hardware">数字孪生调试台</a>
+          <a href="/settings">大模型设置</a>
+          <a href="/teacher-realtime">成人云端联调</a>
+          <small>离开课堂会结束本次体验。</small>
+        </nav>
+      </details>
+    </header>
+    <main class="book">
+      <section class="page left" aria-label="知学侠">
+        <div class="stage-heading">
+          <h2>知学侠</h2>
+          <button type="button" id="resetCatView">恢复视角</button>
+        </div>
+        <div class="cat-stage" id="catStage">
+          <canvas id="classTwin" aria-label="知学侠的三维模型，可拖动环视"></canvas>
+          <canvas id="twinDisplay" width="240" height="284" aria-label="小猫的屏幕表情" hidden></canvas>
+          <span id="catStatus" class="cat-status">小猫在这里</span>
+        </div>
+        <div class="speech">
+          <p id="ribbon" class="ribbon" hidden></p>
+          <p id="prompt" class="prompt" aria-live="polite">把有颜色的小物品放在右边，我们一起看一看。</p>
+        </div>
+      </section>
+      <section class="page right" aria-label="互动活动">
+        <div class="activities" role="group" aria-label="选择活动">
+          <button type="button" data-activity="game" aria-pressed="true">颜色侦探</button>
+          <button type="button" data-activity="chat" aria-pressed="false">小猫聊天</button>
+          <button type="button" data-activity="cloud" aria-pressed="false">千问演示</button>
+        </div>
+        <section id="cloudPane" aria-label="千问语音演示" hidden></section>
+        <div id="robotPane" class="robot-wait" hidden>
+          <p class="wait-title">等待连接机器人</p>
+          <div class="badges" aria-label="机器人状态">
+            <span id="waitHandshake">等待连接机器人</span>
+            <span id="waitLesson">尚未可上课</span>
+          </div>
+          <label for="port">串口</label>
+          <div class="port-row">
+            <select id="port">
+              <option value="">选择串口</option>
+            </select>
+            <button type="button" id="portRefresh">刷新</button>
+          </div>
+          <p id="portHint" class="port-hint"></p>
+          <div class="port-row">
+            <button type="button" id="handshake" class="primary slim">握手</button>
+            <button type="button" id="backLaptop">回到笔记本</button>
+          </div>
+        </div>
+        <div id="stagePane" class="stage">
+          <div id="linkedPane" class="linked" hidden>
+            <div class="badges" aria-label="机器人状态">
+              <span id="linkHandshake">等待连接机器人</span>
+              <span id="linkLesson">尚未可上课</span>
+            </div>
+            <p>知学侠用自己的眼睛看，用自己的耳朵听。</p>
+          </div>
+          <div id="chatPane" class="chat-pane" hidden>
+            <h2>和小猫聊什么？</h2>
+            <p>跟它打个招呼、请它做个动作，或一起猜个谜语。</p>
+            <div id="chatIdeas" class="chat-ideas">
+              <button type="button">唱儿歌</button>
+              <button type="button">背唐诗</button>
+              <button type="button">成语接龙</button>
+              <button type="button">动动耳朵</button>
+              <button type="button">猜个谜语</button>
+            </div>
+
+          </div>
+          <div id="laptopPane" class="finder">
+            <div class="frame">
+              <div id="imageBounds" class="image-bounds">
+              <video id="video" autoplay muted playsinline></video>
+              <img id="freeze" alt="这一眼看到的物品" hidden>
+              <div class="guide" aria-hidden="true"></div>
+              </div>
+              <span class="corners" aria-hidden="true"></span>
+              <p id="frameEmpty">摄像头关着。可以打开，也可以点下面的色卡。</p>
+            </div>
+          </div>
+          <div class="tools" id="visualTools">
+            <button type="button" id="cameraToggle">打开摄像头</button>
+            <span id="meter" class="meter" hidden aria-hidden="true"><i></i></span>
+          </div>
+          <div id="cards" class="cards" role="group" aria-label="色卡">
+            <button type="button" data-card="红色" aria-pressed="false">红色</button>
+            <button type="button" data-card="蓝色" aria-pressed="false">蓝色</button>
+            <button type="button" data-card="黄色" aria-pressed="false">黄色</button>
+            <button type="button" data-card="绿色" aria-pressed="false">绿色</button>
+          </div>
+        </div>
+      </section>
+    </main>
+    <footer class="dock">
+      <section id="dialogueLog" class="dialogue-log" aria-label="对话字幕" hidden></section>
+      <div class="actions">
+        <button type="button" id="dialogueMic" class="quiet" aria-pressed="false"><i class="mic-icon" aria-hidden="true"></i><span>麦克风对话</span></button>
+        <button type="button" id="primary" class="primary">开始体验</button>
+        <button type="button" id="end" class="quiet" disabled>结束体验</button>
+        <button type="button" id="dictate" class="quiet" aria-controls="compose">代录</button>
+        <button type="button" id="teacherOpen" class="quiet teacher-tab" aria-expanded="false" aria-controls="teacher">教师</button>
+      </div>
+      <p id="status" class="status" aria-live="polite"></p>
+      <div id="compose" class="compose" hidden>
+        <label id="composeLabel" for="teacherText">老师代录</label>
+        <input id="teacherText" maxlength="240" placeholder="写下孩子说的话" autocomplete="off" enterkeyhint="send">
+        <button type="button" id="teacherSend" class="primary slim">录入</button>
+      </div>
+    </footer>
+  </div>
+  <aside id="teacher" aria-label="教师面板" hidden>
+    <div class="teacher-head">
+      <h2>教师面板</h2>
+      <button type="button" id="teacherClose" class="quiet">收起</button>
+    </div>
+    <p id="teacherAlert" class="teacher-alert" role="status"></p>
+    <p id="voiceNote" class="voice-note"></p>
+    <dl class="facts">
+      <div><dt>当前任务</dt><dd id="nowTask">还没有开始</dd></div>
+      <div><dt>首次作答</dt><dd id="nowFirst">还没有独立作答</dd></div>
+      <div><dt>提示次数</dt><dd id="nowHints">—</dd></div>
+      <div><dt>来源</dt><dd id="nowSource">—</dd></div>
+      <div><dt>结果</dt><dd id="nowOutcome">—</dd></div>
+      <div><dt>掌握估计</dt><dd id="nowMastery">还需观察</dd></div>
+      <div><dt>下一题与理由</dt><dd id="nowWhy">还需观察</dd></div>
+      <div><dt>参考颜色</dt><dd id="reference">还没有</dd></div>
+      <div><dt>本机取样</dt><dd id="localColor">还没有</dd></div>
+      <div><dt>语音识别</dt><dd id="asr">尚未回报</dd></div>
+      <div><dt>说明</dt><dd id="notice">没有额外说明</dd></div>
+      <div><dt>串口</dt><dd id="robotPort">未连接</dd></div>
+    </dl>
+    <button type="button" id="whyToggle" class="quiet">为什么推荐</button>
+    <p id="whyMore" hidden></p>
+    <div class="teacher-actions">
+      <button type="button" id="pauseBtn" disabled>接管</button>
+      <button type="button" id="resumeBtn" disabled>恢复</button>
+    </div>
+    <h3>本节记录</h3>
+    <ol id="events"></ol>
+    <h3>已审字幕</h3>
+    <ol id="transcript"></ol>
+    <nav class="teacher-links" aria-label="教师工具">
+      <a href="/settings" target="_blank" rel="noopener">大模型设置</a>
+      <a href="/hardware" target="_blank" rel="noopener">机器人调试</a>
+      <button type="button" class="quiet" id="openCloud">千问语音演示</button>
+    </nav>
+    <p class="fine">千问演示使用讲解员本人的声音，课堂成绩只记录颜色游戏。</p>
+  </aside>
+  <script type="module" src="/static/classroom.js"></script>
+</body>
+</html>

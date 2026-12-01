@@ -32,7 +32,9 @@ python usb_test_server.py
 
 Windows 激活命令为 `.venv\Scripts\activate`。
 
-打开 <http://127.0.0.1:8081>，选择 USB 串口并连接。不要同时运行占用 8081 端口的旧 Wi-Fi 服务。
+打开 <http://127.0.0.1:8081/hardware>，第一个标签是「连接设备」，默认进入「笔记本模拟」。点击「让小猫开心一下」可同时看到屏幕表情与四路关节动作。「舵机」提供互动固件的动作清单和自动待机开关，「表情屏幕」可选八组烧录素材，也能预演纯色和文字。摄像头与麦克风在操作对应控件时申请浏览器权限。
+
+连接实物时，在同一标签选择「连接机器人」，选择 USB 串口并连接。屏幕菜单会列出固件报告已写入的表情。切回笔记本会停止测试并释放串口。首页为早教课堂，两种页面共用本机 8081 端口。
 
 ## 3. 逐项测试
 
@@ -42,7 +44,7 @@ Windows 激活命令为 `.venv\Scripts\activate`。
 4. 扬声器：短提示音，再播放刚才的录音到知学侠机器人。回放按小块传输，当前用于验声，可能存在块间间隙。
 5. 屏幕：逐个点击五种纯色，显示中文文字，再播放已有表情素材。
 6. 舵机：分别小步移动左耳、右耳、转头、点头。目标范围为前三路 50–130°、点头 70–96°；显示的是指令目标而非实测角度。
-7. 每项观察后点击“我已确认正常”或“标记异常”；最后导出 JSON 报告。
+7. 每项观察后点击“我已确认正常”或“标记异常”，最后在「记录」标签内导出 JSON 报告。
 
 “停止所有测试”停止预览、录音、回放、跟随和表情刷新，保持舵机当前位置，不是断电。正在执行的小音频块或一次抓帧结束后处理停止命令。
 
@@ -56,7 +58,7 @@ python -m pip install -r requirements-usb-vision.txt
 
 ## 功能边界
 
-本版本提供 USB 硬件测试与本地 MediaPipe 跟随。语音对话、视觉问答、同传、云端记录分析尚未迁移到 USB；页面明确标记为不可用，不计入硬件测试数。
+调试页提供 USB 硬件测试、本地 MediaPipe 跟随和 3D 姿态预演。课堂页可独占串口，使用板载相机、麦克风和扬声器做颜色教学。请先从调试页断开再进课堂。翻译和云端历史分析沿用原 Wi-Fi 应用。
 
 如需恢复原 Wi-Fi 应用，把 `USB_TEST_MODE` 改为 `0`，重新烧录，按 `upload_facial_expression/integrated/server` 的原流程启动。不要同时运行两套服务。
 
@@ -74,7 +76,7 @@ python -m pip install -r requirements-usb-vision.txt
 
 ```sh
 python -m unittest discover -s tests -v
-node --check web/app.js
+node --test tests/test_firmware_motion.js tests/test_face_player.mjs tests/test_laptop_io.mjs
 ```
 
 USB 协议：请求为 `<id> <命令>\n`；应答为 `@USB <id> <类型> <字节数>\n` 加精确长度的二进制负载和一个换行。SCREEN 先等待 READY，再发送 240×284 的小端 RGB565；音频为 16 kHz、单声道、16-bit 小端 PCM。电脑端串行执行请求，避免图像、音频与日志混帧。

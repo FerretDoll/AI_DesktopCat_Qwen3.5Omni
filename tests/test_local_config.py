@@ -29,6 +29,14 @@ class LocalConfigTests(unittest.TestCase):
             with patch.object(local_config, 'ENV_PATH', Path(directory)/'.env'), patch.dict(os.environ, {}, clear=True):
                 self.assertEqual(local_config.get_api_key(), '')
 
+    def test_dedicated_compat_key_can_disable_a_custom_gateway(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / '.env'
+            path.write_text("DASHSCOPE_API_KEY=fixture-general\nQWEN_COMPAT_API_KEY=''\n")
+            with patch.object(local_config, 'ENV_PATH', path), patch.dict(os.environ, {}, clear=True):
+                self.assertEqual(local_config.get_api_key('QWEN_COMPAT_API_KEY'), '')
+                self.assertEqual(local_config.get_api_key('QWEN_REALTIME_API_KEY'), 'fixture-general')
+
     def test_manual_setup_preserves_other_settings_and_hides_key(self):
         with tempfile.TemporaryDirectory() as directory:
             env = Path(directory)/'.env'

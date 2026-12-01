@@ -1,4 +1,37 @@
-# 知学侠机器人：从安装到 USB 硬件测试
+# 知学侠的发现小屋
+
+## 启动学院展示
+
+双击 `start_usb_test.command`，打开[互动课堂与 3D 小猫](http://127.0.0.1:8081/)。未组装机器人时选择「使用笔记本」。课堂右上角的「切换页面」可以前往数字孪生调试台、大模型设置或成人云端联调。
+
+- **麦克风对话**。点一次开启连续收音。试着说「动动耳朵」「唱儿歌」「背唐诗」或「成语接龙」。小猫说话时可以插话。下方按轮显示双方字幕，再点麦克风即可关闭。也可以点击活动或打字。
+- **颜色侦探**。准备一块红积木，用镜头取色或选择色卡。先答蓝色，再按提示答红色，教师面板会记录首次作答、提示次数和下一题的依据。
+- **千问演示**。讲解员在同一页确认使用本人的声音，再打开双工麦克风即可和千问 3.8 Omni 实时对话。小猫用 Tina 音色回应。输入转写和小猫回复随语音更新，摄像头保持关闭。
+- **连接机器人**。本机活动可以使用 USB 板载采集和播放。固件按次收音，网页上的小猫按固件动作配方预演。需要查看实机确认角度时打开机器人调试台。
+
+| 页面 | 用途 |
+| --- | --- |
+| [课堂](http://127.0.0.1:8081/) | 3D 模型、双工麦克风、字幕、颜色教学和本地小游戏在同一页。结束体验会清空本场记录。 |
+| [大模型设置](http://127.0.0.1:8081/settings) | 管理通用和服务专用 API Key、业务空间、模型、接口地址和音色。教师面板和数字孪生调试台均有入口。 |
+| [数字孪生调试台](http://127.0.0.1:8081/hardware) | 从「连接设备」选择笔记本模拟或机器人。可以预演固件动作和八组表情，调试摄像头、麦克风及扬声器，查看调试记录。 |
+| [成人千问联调](http://127.0.0.1:8081/teacher-realtime) | 讲解员用自己的声音与道具联调千问。默认 3.8 使用北京业务空间和密钥，页面也可选择 3.5 旧接口。 |
+
+调试台的机身、头壳、双耳、前爪、尾巴和颈架来自项目的 [3D 打印原件](3Dprint.3mf)。网页加载[离线装配模型](web/twin/printed.glb)。已对照爆炸图装入 10 个打印件，另一个内支架 `c.obj` 的位置待实物核对。四个关节在本地即可预演，方向与中位可在装机后校准。模型可用 `python3 scripts/export_twin.py` 重新生成。课堂与三维屏幕使用[项目自带的小猫表情](upload_facial_expression/表情)。
+
+项目随附 47 段千问 Qwen-Audio 3.1 TTS Plus 配音，使用「龙安灵心」演绎问候、颜色游戏、成语接龙、儿歌和唐诗。网页和 USB 扬声器都能离线播放。[试听与重制方法](docs/小猫的本地语音.md)
+
+在新电脑上建议使用 Python 3.12。首次准备中文语音时，在项目根目录运行以下命令。约 44 MB 的模型仅需下载一次，准备完成后可以断网开课。缺少模型或麦克风时可由教师代录。
+
+```sh
+python3 -m venv .venv-classroom
+.venv-classroom/bin/python -m pip install -r requirements-classroom.txt
+.venv-classroom/bin/python scripts/prepare_speech.py
+.venv-classroom/bin/python usb_test_server.py
+```
+
+Windows 可用 `py -3.12 -m venv .venv-classroom`，再把上面命令中的解释器换成 `.venv-classroom\Scripts\python.exe`。语音模型也可以通过环境变量 `VOSK_MODEL_PATH` 指向已安装的中文 Vosk 模型目录。
+
+## USB 安装与硬件测试
 
 本教程适合第一次使用 Arduino 的用户。按顺序完成后，你可以在电脑网页中测试摄像头、麦克风、扬声器、屏幕、四路舵机和手部跟随。
 
@@ -41,7 +74,7 @@
 
 当前代码的舵机是 **4 路 GPIO 直接输出 PWM**，分别控制左耳、右耳、转头和点头。本教程不需要 PCA9685、STS3032 或四腿总线舵机。
 
-本测试台暂不提供 USB 语音对话、视觉问答和翻译。这些功能仍属于原 Wi-Fi 服务，不计入本次硬件测试。
+USB 课堂复用 `CAMERA`、`MIC` 和 `PLAY` 做本地颜色教学。硬件测试在独立页面运行。翻译、云端历史分析等原 Wi-Fi 应用仍按第 12 节启动。
 
 ## 2. 准备硬件并接线
 
@@ -121,6 +154,7 @@ git clone https://github.com/FerretDoll/AI_DesktopCat_Qwen3.5Omni.git
 ├── requirements.txt                  # USB 测试台基础依赖
 ├── requirements-usb-vision.txt       # 手部识别的可选依赖
 ├── usb_test_server.py                # 本教程启动的服务
+├── desktopcat/usb.py                 # 电脑端串口协议与设备驱动
 ├── start_usb_test.command            # macOS 双击启动入口
 ├── web/                             # 测试网页，不能删
 └── upload_facial_expression/
@@ -344,7 +378,7 @@ Running on http://127.0.0.1:8081
 
 保持终端窗口打开，在**同一台电脑**的浏览器中访问：
 
-**[http://127.0.0.1:8081](http://127.0.0.1:8081)**
+**[http://127.0.0.1:8081/hardware](http://127.0.0.1:8081/hardware)**
 
 应看到标题“USB 硬件测试”、串口选择框和测试卡片。网址属于当前电脑，不是公开网站，不能拿另一台手机访问。
 
@@ -356,7 +390,7 @@ Running on http://127.0.0.1:8081
 
 1. 确认 ESP32 仍通过 USB 连接，且已烧录第 6 节的固件。
 2. 确认 Arduino 串口监视器已关闭。
-3. 网页中点击“刷新”，选择设备串口，点击“连接设备”。
+3. 在调试页的「连接设备」标签中选择「连接机器人」，点击「刷新」，选择设备串口并连接。
 4. 等待出现“已连接 · 固件握手成功”。页面中的硬件控制会变为可用。
 5. 查看 PSRAM、摄像头、麦克风、音频输出和文件系统状态。
 
@@ -526,7 +560,7 @@ upload_facial_expression/mouth_flash_files/generate_mouth_headers.py
    .venv/bin/python usb_test_server.py
    ```
 
-4. 打开 [测试网页](http://127.0.0.1:8081)，刷新串口并连接。
+4. 打开 [测试网页](http://127.0.0.1:8081/hardware)，刷新串口并连接。
 5. 使用结束后，网页点击“停止所有测试”和“断开”，回到终端按 Ctrl+C 停止服务，再断电。
 
 ## 11. 常见问题
@@ -577,6 +611,7 @@ upload_facial_expression/mouth_flash_files/generate_mouth_headers.py
 
 ## 相关文件与参考
 
+- [项目代码架构与开发顺序](docs/项目代码架构.md)
 - [USB 测试简版说明](USB_TESTING.md)
 - [本地 API Key 与 Wi-Fi 配置](LOCAL_CONFIG.md)
 - [主固件](upload_facial_expression/integrated/integrated.ino)

@@ -28,7 +28,7 @@ if sys.platform.startswith("win"):
     except Exception:
         pass
 
-from local_config import load_local_env
+from local_config import get_api_key, load_local_env
 
 load_local_env()
 
@@ -97,7 +97,7 @@ from voice_command import (
     match_voice_visual_request,
 )
 
-API_KEY = os.getenv("DASHSCOPE_API_KEY", "")
+API_KEY = get_api_key('QWEN_REALTIME_API_KEY')
 
 SCREEN_MODE_EXPRESSION = 0
 SCREEN_MODE_DASHBOARD = 1
@@ -2120,7 +2120,6 @@ async def start_ai_with_text(user_text: str):
         try:
             async for piece in stream_chat(
                 content_list,
-                voice="Mochi",
                 audio_format="wav",
                 system_prompt=VISUAL_DIALOG_SYSTEM_PROMPT if visual_turn else None,
             ):

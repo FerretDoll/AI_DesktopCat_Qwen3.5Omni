@@ -12,7 +12,7 @@ from openai import OpenAI
 
 from local_config import get_api_key
 
-API_KEY = get_api_key()
+API_KEY = get_api_key('QWEN_COMPAT_API_KEY')
 
 QWEN_MODEL = os.getenv("QWEN_OMNI_MODEL", "qwen3-omni-flash")
 QWEN_VISION_MODEL = os.getenv("QWEN_VISION_MODEL", "qwen-vl-plus")
@@ -90,7 +90,7 @@ def _sync_iterate_completion(completion, result_queue: queue.Queue):
 
 async def stream_chat(
     content_list: List[Dict[str, Any]],
-    voice: str = "Mochi",
+    voice: Optional[str] = None,
     audio_format: str = "wav",
     system_prompt: Optional[str] = None,
 ) -> AsyncGenerator[OmniStreamPiece, None]:
@@ -101,7 +101,7 @@ async def stream_chat(
             {"role": "user", "content": content_list},
         ],
         modalities=["text", "audio"],
-        audio={"voice": voice, "format": audio_format},
+        audio={"voice": voice or os.getenv("QWEN_OMNI_VOICE", "Mochi"), "format": audio_format},
         stream=True,
         stream_options={"include_usage": True},
     )

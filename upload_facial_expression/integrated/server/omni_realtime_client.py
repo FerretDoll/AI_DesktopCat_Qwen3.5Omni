@@ -9,6 +9,9 @@ from typing import Awaitable, Callable, Optional
 
 import websockets
 from websockets.exceptions import ConnectionClosed
+from local_config import get_api_key
+
+API_KEY = get_api_key('QWEN_REALTIME_API_KEY')
 
 REALTIME_MODEL = os.getenv("QWEN_REALTIME_MODEL", "qwen3.5-omni-plus-realtime")
 REALTIME_VOICE = os.getenv("QWEN_REALTIME_VOICE", "Sunnybobi")
@@ -17,11 +20,9 @@ REALTIME_TURN_THRESHOLD = float(os.getenv("QWEN_REALTIME_TURN_THRESHOLD", "0.5")
 REALTIME_TURN_SILENCE_MS = int(os.getenv("QWEN_REALTIME_TURN_SILENCE_MS", "900"))
 REALTIME_PREFIX_PADDING_MS = int(os.getenv("QWEN_REALTIME_PREFIX_PADDING_MS", "500"))
 REALTIME_INPUT_TRANSCRIPTION_MODEL = os.getenv("QWEN_REALTIME_TRANSCRIPTION_MODEL", "gummy-realtime-v1")
-REALTIME_WS_URL = os.getenv("QWEN_REALTIME_WS_URL", "wss://dashscope.aliyuncs.com/api-ws/v1/realtime")
+REALTIME_WS_URL = os.getenv("QWEN_REALTIME_WS_URL", "wss://dashscope.aliyuncs.com/api-ws/v1/realtime").replace(
+    "{WorkspaceId}", os.getenv("DASHSCOPE_WORKSPACE_ID", ""))
 REALTIME_READY_TIMEOUT_S = float(os.getenv("QWEN_REALTIME_READY_TIMEOUT", "10"))
-from local_config import get_api_key
-
-API_KEY = get_api_key()
 
 
 class OmniRealtimeSession:

@@ -6,7 +6,7 @@ from openai import OpenAI
 
 from local_config import get_api_key
 
-API_KEY = get_api_key()
+API_KEY = get_api_key('QWEN_COMPAT_API_KEY')
 
 EMOTIONS = {
     "happy",

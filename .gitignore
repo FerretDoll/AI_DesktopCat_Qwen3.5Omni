@@ -4,6 +4,8 @@ __pycache__/
 *$py.class
 .python-version
 .venv/
+.venv-classroom/
+.models/
 venv/
 env/
 
@@ -24,8 +26,8 @@ env/
 snapshots/
 *.log
 
-# Frames and firmware headers generated from the tracked MP4 sources
-/upload_facial_expression/data/anim[1-8]/*.jpg
+# Mouth frames and flashing headers are build outputs. The ordinary expression
+# JPEGs also ship as the offline digital twin's screen assets.
 /upload_facial_expression/mouth_flash_files/data/mouth_*/*.jpg
 /upload_facial_expression/flash_files/batch_*.h
 /upload_facial_expression/mouth_flash_files/mouth_batch_*.h
