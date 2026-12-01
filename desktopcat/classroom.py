@@ -164,7 +164,7 @@ class ClassroomConnection:
         kind = data.get('type')
         lesson = self.lesson
         if kind == 'session.start':
-            activity = data.get('activity', 'game')
+            activity = data.get('activity', lesson.activity)
             if activity not in ('chat', 'game'):
                 raise ValueError('未知课堂活动。')
             self.claim()

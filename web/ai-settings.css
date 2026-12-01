@@ -10,13 +10,11 @@ body { margin: 0; }
 [hidden] { display: none !important; }
 .mast { background: var(--paper); border-bottom: 1px solid #dbd8c9; }
 .bar, main { width: min(1056px, calc(100% - 40px)); margin-inline: auto; }
-.bar, .brand, .bar nav, footer { display: flex; align-items: center; }
+.bar, .brand, footer { display: flex; align-items: center; }
 .bar { min-height: 68px; justify-content: space-between; gap: 18px; }
 a { color: var(--teal); text-underline-offset: .25em; }
 .brand { gap: 10px; text-decoration: none; color: var(--ink); font-weight: 700; }
 .brand img { width: 36px; height: 32px; object-fit: cover; border-radius: 9px; }
-.bar nav { gap: 20px; }
-.bar nav a { font-size: 14px; }
 h1, h2 { font-family: "Songti SC","STSong","Noto Serif CJK SC",serif; line-height: 1.18; }
 h1 { font-size: clamp(32px,4vw,46px); margin: 34px 0 20px; }
 h2 { font-size: 29px; margin: 0 0 10px; }
@@ -47,7 +45,7 @@ button:disabled { opacity: .55; cursor: default; }
 :focus-visible { outline: 3px solid #cf902a; outline-offset: 2px; }
 @media (max-width: 720px) {
   .bar,main { width: calc(100% - 24px); }
-  .bar nav { gap: 10px; } .brand img { display: none; }
+  .brand img { display: none; }
   .book { grid-template-columns: 1fr; }
   #index { flex-direction: row; overflow-x: auto; border-right: 0; border-bottom: 1px solid var(--line); padding: 8px; }
   #index a { flex: none; font-size: 14px; padding: 8px 10px; }

@@ -1,4 +1,4 @@
-"""State of one anonymous color lesson, independent of transport and hardware."""
+"""State of one classroom session, independent of transport and hardware."""
 
 from uuid import uuid4
 
@@ -17,12 +17,12 @@ class Lesson:
         self.generation = 1
         self.mode = 'laptop'
         self.phase = 'idle'
-        self.activity = 'game'
+        self.activity = 'chat'
         self.chat = companion.Companion()
         self.last_heard = ''
         self.reaction = 'neutral'
         self.progress = Progress(self.session_id)
-        self.recommendation = '先观察一件物品，试着独立说出颜色。'
+        self.recommendation = ''
         self.task_id = self.turn_id = ''
         self.reference = self.line = ''
         self.practice_color = ''
@@ -41,6 +41,8 @@ class Lesson:
             self.reference = self.notice = self.practice_color = ''
             return
         last_color = self.reference
+        if not self.recommendation:
+            self.recommendation = '先观察一件物品，试着独立说出颜色。'
         completed = self.progress.events.get(self.task_id) if self.phase == 'complete' else None
         self.practice_color = last_color if completed and completed['next_kind'] == '巩固' else ''
         self.task_id, self.turn_id = token(), ''
@@ -72,7 +74,7 @@ class Lesson:
         self.phase, self.line = 'paused', line
         self.generation += 1
         self.turn_id = ''
-        self.notice = '课堂已暂停，由教师恢复后开始新题。'
+        self.notice = '课堂已暂停，由教师恢复后继续。'
 
     def answer(self, text, source):
         if self.phase not in ('answer', 'chat'):
@@ -118,5 +120,6 @@ class Lesson:
                     gesture={'chat-ears': 14, 'chat-nod': 19}.get(self.line),
                     reference=self.reference, prompt=LINES.get(self.line) or companion.LINES.get(self.line, ''),
                     audio_url=f'/static/audio/{self.line}.wav' if self.line else '',
-                    events=list(self.progress.events.values()), recommendation=self.recommendation,
+                    events=list(self.progress.events.values()),
+                    recommendation=self.recommendation if self.activity == 'game' else '',
                     notice=self.notice)

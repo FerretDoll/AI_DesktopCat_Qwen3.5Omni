@@ -17,8 +17,8 @@ SETTINGS_FILE = web.AppKey('ai_settings_file', Path)
 REALTIME_MODEL = 'qwen3.8-omni-flash-realtime'
 REALTIME_PATH = '/api-ws/v1/realtime'
 TTS_PATH = '/api/v1/services/audio/tts/SpeechSynthesizer'
-TTS_MODEL = 'qwen-audio-3.1-tts-plus'
-TTS_VOICE = 'longanlingxin_v3.1'
+TTS_MODEL = 'qwen-audio-3.1-tts-flash'
+TTS_VOICE = 'longjielidou_v3.1'
 COMPAT_BASE = 'https://dashscope.aliyuncs.com/compatible-mode/v1'
 BEIJING_SUFFIX = '.cn-beijing.maas.aliyuncs.com'
 PUBLIC_HOSTS = {'dashscope.aliyuncs.com', 'dashscope-intl.aliyuncs.com'}
@@ -27,24 +27,24 @@ GROUPS = [
         ('DASHSCOPE_API_KEY', '百炼 API Key', ''),
         ('DASHSCOPE_WORKSPACE_ID', '北京业务空间 ID', '可选，填写后优先使用空间专属地址'),
     ]),
-    ('classroom', '课堂实时对话', '在课堂和数字孪生中打开双工麦克风时使用。保存后，下次开麦生效。', [
+    ('classroom', '课堂实时对话', '用于互动课堂里的视频对话。保存后，下次通话生效。', [
         ('CLASSROOM_REALTIME_MODEL', '实时模型', REALTIME_MODEL),
-        ('CLASSROOM_REALTIME_VOICE', '回复音色', 'Tina'),
+        ('CLASSROOM_REALTIME_VOICE', '回复音色', '默认龙杰力豆童声，也可填写 Omni 音色'),
         ('CLASSROOM_REALTIME_ASR', '语音转写模型', 'qwen3-asr-flash-realtime'),
         ('CLASSROOM_REALTIME_URL', '实时 WebSocket 地址', '留空沿用已配置的实时地址，默认百炼北京接口'),
         ('CLASSROOM_REALTIME_API_KEY', '课堂专用 API Key', ''),
     ]),
-    ('voice', '课件语音合成', '用于生成问候、唐诗、儿歌和游戏台词。重新制作课件后，网页与 USB 小猫会播放新配音。', [
+    ('voice', '语音合成', '密钥和接口用于视频对话的童声、课件配音。课件的模型与音色在重新生成时生效。', [
         ('QWEN_TTS_MODEL', '合成模型', TTS_MODEL),
         ('QWEN_TTS_VOICE', '配音音色', TTS_VOICE),
         ('QWEN_TTS_URL', '语音合成 HTTP 地址', '自动选择百炼北京接口'),
         ('QWEN_TTS_API_KEY', '配音专用 API Key', ''),
     ]),
-    ('realtime', '教师与机器人语音', '教师联调选择「按本机配置」后，新会话读取设置。原版 Wi-Fi 机器人需重启服务。', [
-        ('QWEN_REALTIME_MODEL', '实时模型', '教师默认千问 3.8，Wi-Fi 机器人默认千问 3.5 Omni Plus'),
-        ('QWEN_REALTIME_VOICE', '回复音色', '教师默认 Tina，Wi-Fi 机器人默认 Sunnybobi'),
-        ('QWEN_REALTIME_TRANSCRIPTION_MODEL', '语音转写模型', '教师 3.8 默认 qwen3-asr-flash-realtime，机器人默认 gummy-realtime-v1'),
-        ('QWEN_REALTIME_WS_URL', '实时 WebSocket 地址', '教师默认业务空间专属地址，机器人默认北京公共地址'),
+    ('realtime', 'Wi-Fi 机器人实时语音', '用于原版 Wi-Fi 机器人的语音对话。保存并重启 Wi-Fi 服务后生效。', [
+        ('QWEN_REALTIME_MODEL', '实时模型', 'qwen3.5-omni-plus-realtime'),
+        ('QWEN_REALTIME_VOICE', '回复音色', 'Sunnybobi'),
+        ('QWEN_REALTIME_TRANSCRIPTION_MODEL', '语音转写模型', 'gummy-realtime-v1'),
+        ('QWEN_REALTIME_WS_URL', '实时 WebSocket 地址', 'wss://dashscope.aliyuncs.com/api-ws/v1/realtime'),
         ('QWEN_REALTIME_API_KEY', '实时语音专用 API Key', ''),
     ]),
     ('robot', '机器人图文与情绪', '原版 Wi-Fi 机器人的多模态回复、图像理解、文字分析与情绪判断共用这个兼容接口。重启原版服务后生效。', [

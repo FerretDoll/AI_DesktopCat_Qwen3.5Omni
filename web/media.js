@@ -121,14 +121,14 @@ export function captureCameraImage(video) {
   return canvas;
 }
 
-export async function cameraJpeg(canvas) {
+export async function cameraJpeg(canvas, maxBytes = 256 * 1024) {
   let quality = 0.82;
   let blob = await canvasBlob(canvas, quality);
-  while (blob && blob.size > 256 * 1024 && quality > 0.46) {
+  while (blob && blob.size > maxBytes && quality > 0.46) {
     quality -= 0.12;
     blob = await canvasBlob(canvas, quality);
   }
-  if (!blob || blob.size > 256 * 1024) throw new Error('画面太大，请靠近一点再拍');
+  if (!blob || blob.size > maxBytes) throw new Error('画面太大，请靠近一点再拍');
   return blob;
 }
 

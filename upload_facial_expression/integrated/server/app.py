@@ -89,6 +89,7 @@ from omni_client import (
 )
 from index_html import INDEX_HTML
 from omni_realtime_client import OmniRealtimeSession
+from spoken_text import spoken_text
 from voice_command import (
     match_voice_action,
     match_voice_expression,
@@ -2202,6 +2203,10 @@ async def start_tts_repeat(user_text: str):
     global latest_repeat_wav, latest_repeat_token
     if performance_mode_active:
         await ui_broadcast_final("[极速模式] 已暂停：复述当前不可用")
+        return
+    user_text = spoken_text(user_text).strip()
+    if not user_text:
+        await ui_broadcast_final("[复述] 请输入要朗读的文字。")
         return
     await reset_hand_tracking_state(send_idle=False)
 

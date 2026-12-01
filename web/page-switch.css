@@ -1,0 +1,62 @@
+.page-switch {
+  position: relative;
+  z-index: 10;
+  flex: none;
+  justify-self: end;
+  color: #176457;
+  font: 16px/1.45 "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+}
+.page-switch summary {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  padding: 0 14px;
+  border: 1px solid currentColor;
+  border-radius: 999px;
+  background: #fffdf8;
+  font-weight: 700;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.page-switch summary::-webkit-details-marker { display: none; }
+.page-switch summary::after {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border: solid currentColor;
+  border-width: 0 2px 2px 0;
+  transform: translateY(-2px) rotate(45deg);
+}
+.page-switch[open] summary::after { transform: translateY(2px) rotate(225deg); }
+.page-switch nav {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 6px);
+  width: min(210px, calc(100vw - 24px));
+  padding: 6px;
+  border: 1px solid #d3dace;
+  border-radius: 14px;
+  background: #fffdf8;
+  box-shadow: 0 8px 24px #203a3226;
+}
+.page-switch a {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 44px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  color: inherit;
+  text-decoration: none;
+}
+.page-switch a:hover, .page-switch a:focus-visible { background: #faf3e4; }
+.page-switch a[aria-current="page"] { background: #e4efe4; font-weight: 700; }
+.page-switch a[aria-current="page"]::after {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+.page-switch :focus-visible { outline: 3px solid #cb8a28; outline-offset: 2px; }

@@ -40,7 +40,7 @@ h2 { font-size: 20px; }
 a { color: var(--wood); text-underline-offset: 3px; }
 
 button, input, select { font: inherit; color: inherit; }
-button, .back-class {
+button {
     border: 1px solid var(--line);
     border-radius: 7px;
     background: white;
@@ -49,8 +49,7 @@ button, .back-class {
     cursor: pointer;
 }
 
-.back-class { text-decoration: none; font-weight: 600; }
-button:hover:not(:disabled), .back-class:hover { background: #f0e9da; }
+button:hover:not(:disabled) { background: #f0e9da; }
 button:disabled, input:disabled, select:disabled { opacity: .5; cursor: not-allowed; }
 :focus-visible { outline: 2px solid var(--active); outline-offset: 2px; }
 .primary, .primary:hover:not(:disabled) { background: var(--active); color: white; }

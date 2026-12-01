@@ -6,14 +6,13 @@
   <link href="data:," rel="icon"/>
   <title>知学侠机器人 USB 硬件测试 · 数字孪生调试台</title>
   <link href="/static/styles.css" rel="stylesheet"/>
+  <link rel="stylesheet" href="/static/page-switch.css"/>
+  <script defer src="/static/page-switch.js"></script>
  </head>
  <body>
   <header>
    <h1>数字孪生调试台</h1>
-   <nav class="row" aria-label="教师工具">
-    <a class="back-class" href="/settings" target="_blank" rel="noopener">大模型设置</a>
-    <a class="back-class" href="/">返回课堂</a>
-   </nav>
+   <details class="page-switch" data-page="/hardware"><summary>切换页面</summary></details>
   </header>
   <main class="workspace" id="twin">
    <section class="twin-stage" aria-label="知学侠机器人三维模型">

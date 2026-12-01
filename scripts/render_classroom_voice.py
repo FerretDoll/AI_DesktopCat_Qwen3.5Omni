@@ -1,4 +1,4 @@
-"""Render the reviewed Mandarin classroom lines with Qwen-Audio 3.1 TTS Plus."""
+"""Render the reviewed Mandarin classroom lines with Qwen-Audio TTS."""
 
 import argparse
 import asyncio
@@ -6,14 +6,14 @@ import io
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
-from urllib.parse import urlsplit
 import wave
 
 import aiohttp
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from desktopcat import ai_settings, companion, safety
+from desktopcat import companion, safety
+from desktopcat.synthesis import synthesis_settings, synthesize
 
 SAMPLE_RATE = 16000
 STYLE = '你在为一只温柔好奇的小猫配音。用自然、轻快的普通话，像和面前一个小朋友说悄悄话，字音清楚，亲切带笑。'
@@ -53,47 +53,8 @@ def classroom_wav(data):
 
 
 async def render(http, endpoint, key, model, voice, name):
-    body = {'model': model, 'input': {
-        'text': LINES[name], 'voice': voice, 'instruction': direction(name),
-        'format': 'wav', 'sample_rate': SAMPLE_RATE, 'seed': 42,
-    }}
-    async with http.post(endpoint, json=body, headers={'Authorization': 'Bearer ' + key},
-                         allow_redirects=False) as response:
-        if response.status != 200:
-            raise RuntimeError(f'千问语音合成请求失败，HTTP {response.status}')
-        result = await response.json()
-    url = result.get('output', {}).get('audio', {}).get('url')
-    target = urlsplit(url or '')
-    if target.scheme not in ('https', 'http') or not target.hostname or not target.hostname.endswith('.aliyuncs.com'):
-        raise ValueError('服务没有返回有效的阿里云音频地址')
-    # Signed download links are temporary and require no API key.
-    async with http.get(target._replace(scheme='https').geturl(), allow_redirects=False) as response:
-        if response.status != 200:
-            raise RuntimeError(f'下载音频失败，HTTP {response.status}')
-        data = await response.read()
-    return classroom_wav(data)
-
-
-def synthesis_settings(path=None, environ=None):
-    cfg = ai_settings.read_values(path or ai_settings.ENV_PATH, environ)
-    key = cfg['QWEN_TTS_API_KEY'] or cfg['DASHSCOPE_API_KEY']
-    if not key:
-        raise ValueError('请在大模型设置中填写配音专用或通用 API Key')
-    space = cfg['DASHSCOPE_WORKSPACE_ID']
-    host = space + ai_settings.BEIJING_SUFFIX if space else 'dashscope.aliyuncs.com'
-    if not space:
-        previous = urlsplit(cfg['QWEN_REALTIME_WS_URL']).hostname or ''
-        if previous.endswith(ai_settings.BEIJING_SUFFIX) and ai_settings.trusted_host(previous):
-            host = previous
-    endpoint = cfg['QWEN_TTS_URL'] or f'https://{host}{ai_settings.TTS_PATH}'
-    if '{WorkspaceId}' in endpoint:
-        if not space:
-            raise ValueError('请填写配音接口使用的业务空间 ID')
-        endpoint = endpoint.replace('{WorkspaceId}', space)
-    ai_settings.validate('QWEN_TTS_URL', endpoint)
-    model = cfg['QWEN_TTS_MODEL'] or ai_settings.TTS_MODEL
-    voice = cfg['QWEN_TTS_VOICE'] or ai_settings.TTS_VOICE
-    return endpoint, key, model, voice
+    audio = await synthesize(http, endpoint, key, model, voice, LINES[name], direction(name))
+    return classroom_wav(audio)
 
 
 async def generate(output, names):

@@ -11,6 +11,7 @@ from typing import Any, AsyncGenerator, Dict, List, Optional
 from openai import OpenAI
 
 from local_config import get_api_key
+from spoken_text import VOICE_STYLE, SpokenText, spoken_text
 
 API_KEY = get_api_key('QWEN_COMPAT_API_KEY')
 
@@ -61,6 +62,7 @@ class OmniStreamPiece:
 
 
 def _sync_iterate_completion(completion, result_queue: queue.Queue):
+    captions = SpokenText()
     try:
         for chunk in completion:
             text_delta: Optional[str] = None
@@ -71,7 +73,7 @@ def _sync_iterate_completion(completion, result_queue: queue.Queue):
                 if delta and getattr(delta, "content", None):
                     piece = delta.content
                     if piece:
-                        text_delta = piece
+                        text_delta = captions.feed(piece)
                 if delta and getattr(delta, "audio", None):
                     audio = delta.audio
                     audio_b64 = audio.get("data") if isinstance(audio, dict) else getattr(audio, "data", None)
@@ -94,10 +96,11 @@ async def stream_chat(
     audio_format: str = "wav",
     system_prompt: Optional[str] = None,
 ) -> AsyncGenerator[OmniStreamPiece, None]:
+    instructions = system_prompt if system_prompt is not None else SYSTEM_PROMPT
     completion = _get_client().chat.completions.create(
         model=QWEN_MODEL,
         messages=[
-            {"role": "system", "content": system_prompt if system_prompt is not None else SYSTEM_PROMPT},
+            {"role": "system", "content": instructions + "\n" + VOICE_STYLE},
             {"role": "user", "content": content_list},
         ],
         modalities=["text", "audio"],
@@ -258,6 +261,7 @@ async def answer_with_record_context_async(entries: List[Dict[str, Any]], questi
     )
     user_text = f"观察记录：\n{joined}\n\n主人问：{question}"
     try:
-        return await plain_text_async(system_prompt, user_text, model=QWEN_TEXT_MODEL)
+        answer = await plain_text_async(system_prompt + "\n" + VOICE_STYLE, user_text, model=QWEN_TEXT_MODEL)
+        return spoken_text(answer)
     except Exception as exc:
         return f"（我刚刚分神了一下：{exc}）"

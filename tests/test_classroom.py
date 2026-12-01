@@ -36,6 +36,7 @@ class MediaTests(unittest.TestCase):
 
     def test_uncertain_answer_has_no_learning_evidence(self):
         lesson = Lesson()
+        lesson.activity = 'game'
         lesson.new_task()
         lesson.observe('红色')
         lesson.answer('不是红色，也可能是蓝色', '教师代录')
@@ -45,6 +46,7 @@ class MediaTests(unittest.TestCase):
 
     def test_previous_evidence_changes_the_followup_after_a_correct_answer(self):
         lesson = Lesson()
+        lesson.activity = 'game'
         lesson.new_task()
         lesson.observe('红色')
         lesson.answer('蓝色', '教师代录')
@@ -69,7 +71,7 @@ class ClassroomTests(unittest.IsolatedAsyncioTestCase):
         await self.client.start_server()
         self.ws = await self.client.ws_connect('/ws/classroom')
         self.state = {}
-        await self.send('session.start')
+        await self.send('session.start', activity='game')
 
     async def asyncTearDown(self):
         await self.ws.close()
@@ -109,6 +111,15 @@ class ClassroomTests(unittest.IsolatedAsyncioTestCase):
         await self.send('session.end')
         self.assertEqual(self.state['events'], [])
         self.assertEqual(self.state['phase'], 'idle')
+
+    async def test_new_classroom_defaults_to_conversation(self):
+        await self.send('session.end')
+        await self.send('session.start')
+        self.assertEqual(self.state['activity'], 'chat')
+        self.assertEqual(self.state['phase'], 'chat')
+        self.assertEqual(self.state['recommendation'], '')
+        await self.send('turn.submit', teacher_text='唱儿歌')
+        self.assertEqual(self.state['prompt'], companion.LINES['chat-song'])
 
     async def test_chat_games_share_captions_and_preserve_color_progress(self):
         await self.send('object.observe', card='红色')

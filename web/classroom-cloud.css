@@ -1,5 +1,70 @@
-#cloudPane { display: grid; align-content: center; gap: 16px; flex: 1; }
-#cloudPane h2, #cloudPane p { margin: 0; }
-#cloudPane label { display: block; }
-#cloudPane button { justify-self: start; }
-#cloudPane a { justify-self: start; color: var(--teal); font-size: 15px; }
+#videoPane {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.call-preview {
+  position: relative;
+  display: grid;
+  place-items: center;
+  flex: 1;
+  min-height: 140px;
+  overflow: hidden;
+  border-radius: 18px;
+  background: #24312d;
+  color: #fff7e8;
+}
+.call-preview video {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  transform: scaleX(-1);
+}
+#previewEmpty { position: relative; font-size: 16px; }
+#callControls { display: grid; gap: 9px; }
+.call-voice, .call-buttons { display: flex; align-items: center; gap: 8px; }
+.call-voice { color: var(--ink); font-weight: 700; }
+.sample-text { margin: 0; font-size: 15px; color: #456054; }
+.call-voice select {
+  flex: 1;
+  min-width: 0;
+  min-height: 44px;
+  padding: 0 10px;
+  color: var(--teal);
+  background: var(--page);
+  border: 1px solid #94ad9e;
+  border-radius: 10px;
+}
+.call-buttons button { flex: 1; min-height: 44px; white-space: nowrap; }
+#callMic[aria-pressed="true"] { background: #d3eadb; border-color: var(--teal); }
+#callButton[aria-pressed="true"] { background: #934535; }
+.call-status { margin: 0; font-size: 15px; color: #456054; }
+.captions-title { margin: 0; font-size: 16px; font-weight: 700; }
+.video-activity .right { gap: 10px; }
+.video-activity .dialogue-log { min-height: 2.3em; }
+
+@media (max-width: 900px) {
+  .video-activity .sheet { display: flex; flex-direction: column; }
+  .video-activity .book {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-areas: "activities activities" "heading heading" "cat camera" "controls controls";
+    gap: 8px;
+    padding: 12px;
+  }
+  .video-activity .book > .page, .video-activity #videoPane { display: contents; }
+  .video-activity .activities { grid-area: activities; }
+  .video-activity .stage-heading { grid-area: heading; }
+  .video-activity .cat-stage { grid-area: cat; height: clamp(160px, 29svh, 290px); }
+  .video-activity .call-preview { grid-area: camera; }
+  .video-activity #callControls { grid-area: controls; }
+  .video-activity .speech { display: none; }
+  .video-activity .cat-status { left: 5px; bottom: 5px; }
+}
+@media (max-width: 450px) {
+  .activities button { font-size: 15px; padding-inline: 2px; }
+}

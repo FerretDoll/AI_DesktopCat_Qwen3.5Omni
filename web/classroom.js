@@ -1,18 +1,16 @@
-import {Booth, COLORS, Player, SpeechTurns, captureFrame, pcmOk, permissionKind, toBase64} from './media.js';
+import {Booth, Player, SpeechTurns, pcmOk, permissionKind, toBase64} from './media.js';
 
 import {createClassroomTwin} from './classroom-twin.js';
-import {createCloudChat} from './classroom-cloud.js';
+import {createVideoChat} from './classroom-cloud.js';
 
-export {COLORS, pcmOk, toBase64};
+export {pcmOk, toBase64};
 
-const SPEAKS = new Set(['session.start', 'object.observe', 'turn.submit', 'session.pause', 'session.resume', 'activity.switch', 'task.next']);
+const SPEAKS = new Set(['session.start', 'turn.submit', 'session.pause', 'session.resume', 'activity.switch']);
 const INTERRUPT = new Set(['session.end', 'session.pause', 'playback.stop', 'device.switch', 'activity.switch']);
 const WAITING = {
   'session.start': '正在打开这一节课',
   'activity.switch': '正在更换活动',
-  'object.observe': '正在看这件物品',
   'turn.submit': '正在听你说',
-  'task.next': '正在准备下一题',
   'device.switch': '正在更换听和看的方式',
   'robot.connect': '正在和机器人握手',
   'session.pause': '正在暂停',
@@ -30,16 +28,6 @@ export function withIds(type, state, payload = {}) {
     message.turn_id = state.turn_id ?? '';
   }
   return message;
-}
-
-export function buildObserve({card = '', jpeg = '', fromBoard = false} = {}) {
-  if (card) {
-    if (!COLORS.includes(card)) throw new Error('请选择红、蓝、黄或绿');
-    return {card};
-  }
-  if (fromBoard) return {};
-  if (jpeg) return {jpeg_b64: jpeg};
-  throw new Error('请打开摄像头，或点一张色卡');
 }
 
 export function buildTurn(kind, value) {
@@ -67,18 +55,9 @@ export function playbackKey(state) {
   return [state.session_id, state.generation, state.task_id, state.turn_id, state.audio_url || '', state.prompt || ''].join('\n');
 }
 
-export function lineKind({pending = '', prompt = '', phase = ''} = {}) {
-  if (pending) return 'waiting';
-  if (phase !== 'answer' && phase !== 'observe') return 'line';
-  if (phase === 'answer' && /色卡|比一比|再看看|慢慢来|指一指/.test(prompt)) return 'hint';
-  if (/没听清|看不清|再说一次|框框/.test(prompt)) return 'retry';
-  return 'line';
-}
-
 export function childSafe(message) {
   const text = String(message || '');
   if (/代录|语音识别/.test(text)) return '这次请老师帮忙记下孩子说的话';
-  if (/摄像头|色卡|看不清|画面/.test(text)) return '可以换个位置，或点一张色卡';
   if (/机器人|USB|串口|握手/.test(text)) return '机器人先休息一下，可以重连或回到笔记本';
   if (/过期|另一页|尚在处理|慢/.test(text)) return '小猫慢了一下，再试一次就好';
   return '';
@@ -104,52 +83,10 @@ export function shouldApply(prev, message, gate = {}) {
   return {ok: true, state: message};
 }
 
-export function taskSummary(state) {
-  const events = Array.isArray(state?.events) ? state.events : [];
-  const current = events.find((item) => item && item.task_id === state?.task_id) || null;
-  const why = state?.recommendation || current?.reason || '';
-  if (!state || state.phase === 'idle') {
-    return {task: '还没有开始', first: '还没有独立作答', hints: '—', why: why || '还需观察', mastery: null, source: '', outcome: ''};
-  }
-  if (state.activity === 'chat') {
-    return {task: '小猫聊天', first: '—', hints: '—', why: '聊天不计入颜色练习成绩。', mastery: null, source: '', outcome: phaseName(state.phase)};
-  }
-  if (current) {
-    return {
-      task: current.skill || '颜色任务',
-      first: current.first_correct === true ? '首次独立答对' : current.first_correct === false ? '首次没有答对' : '还没有独立作答',
-      hints: String(current.hints ?? 0),
-      why: why || '还需观察',
-      mastery: typeof current.probability === 'number' ? current.probability : null,
-      source: current.source || '',
-      outcome: current.outcome || '',
-    };
-  }
-  return {
-    task: state.reference ? `辨认${state.reference}` : '颜色侦探',
-    first: '尚未结算',
-    hints: '尚未结算',
-    why: why || '还需观察',
-    mastery: null,
-    source: '',
-    outcome: phaseName(state.phase),
-  };
-}
-
-function phaseName(phase) {
-  return {chat: '正在聊天', observe: '正在观察', answer: '等待作答', complete: '本题已完成', paused: '已暂停', idle: '未开始'}[phase] || '进行中';
-}
-
-function ribbonText(kind, prompt) {
-  if (kind === 'hint') return '提示';
-  if (kind === 'retry') return /看不清|框/.test(prompt || '') ? '再看一次' : '再说一次';
-  return '';
-}
-
 let twin;
-let cloud;
+let videoChat;
 const ui = {
-  activity: 'game',
+  activity: 'chat',
   awaitActivity: '',
   localLines: [],
   cloudState: {},
@@ -169,17 +106,12 @@ const ui = {
   follow: null,
   recording: false,
   armed: null,
-  capturing: false,
   playing: false,
   blocked: false,
   robotTalk: false,
   mouthTimer: 0,
   playedKey: '',
   voiceMissing: false,
-  camera: false,
-  card: '',
-  localColor: '',
-  freezeUrl: '',
   holdPrompt: false,
   compose: false,
   focusCompose: false,
@@ -188,7 +120,6 @@ const ui = {
   alert: false,
   heard: [],
   sawRobot: false,
-  whyOpen: false,
   teacherOpen: false,
   portHint: '',
   backoff: 800,
@@ -206,37 +137,33 @@ const player = new Player((change) => {
   render();
 });
 
-const booth = new Booth((level) => {
-  document.querySelector('#meter')?.style.setProperty('--level', String(level || 0));
-});
+const booth = new Booth();
 
 function needsLink() {
   const phase = ui.state?.phase;
-  return ui.state?.mode === 'robot' && !ui.state.robot_connected && (['observe', 'answer', 'chat'].includes(phase));
+  return ui.state?.mode === 'robot' && !ui.state.robot_connected && phase === 'chat';
 }
 
 function childPrompt() {
-  if (ui.activity === 'cloud') return ui.cloudState.text || '打开麦克风，就可以和我聊天了。';
+  if (ui.activity === 'video') return ui.cloudState.text || '想和我聊什么？';
   if (ui.holdPrompt) return '正在换一种方式。';
-  if (ui.activity === 'chat' && (!ui.state || ui.state.phase === 'idle')) return '你好呀！想听首歌，还是和我玩成语接龙？';
-  if (ui.state?.prompt) return ui.state.prompt;
-  if (!ui.state || ui.state.phase === 'idle') return '把有颜色的小物品放在右边，我们一起看一看。';
-  return '……';
+  return ui.state?.prompt || '你好呀！想听首歌，还是和我玩成语接龙？';
 }
 
 function paintCat() {
   const state = ui.state || {};
-  const remote = ui.activity === 'cloud';
+  const remote = (ui.activity === 'video');
   const phase = remote ? ui.cloudState.phase : state.phase;
   const listen = remote ? phase === 'listening' : ui.speakingInput || ui.recording || (ui.pending === 'turn.submit' && state.mode === 'robot');
-  const think = remote ? phase === 'thinking' || phase === 'connecting' : ui.capturing || Boolean(ui.pending);
+  const think = remote ? phase === 'thinking' || phase === 'connecting' : Boolean(ui.pending);
   const speak = remote ? phase === 'speaking' : ui.robotTalk || ui.playing;
   let emotion = 'neutral', label = '小猫在这里';
   if (listen) { emotion = 'listening'; label = '在听你说'; }
-  else if (think) { emotion = 'thinking'; label = ui.capturing ? '在看道具' : '想一想'; }
+  else if (think) { emotion = 'thinking'; label = '想一想'; }
+  else if (phase === 'muted') { label = '麦克风已静音'; }
   else if (phase === 'paused') { label = '休息中'; }
   else if (phase && phase !== 'idle') {
-    emotion = state.reaction || (phase === 'complete' ? 'happy' : 'listening');
+    emotion = state.reaction || 'listening';
     if (remote) emotion = speak ? 'happy' : 'neutral';
     label = speak ? '小猫在说话' : ui.duplex ? '麦克风已开启' : '等你开口';
   }
@@ -251,7 +178,7 @@ function paintCat() {
 // exchanges in memory and leave the user's scroll position alone on updates.
 function paintDialogue() {
   const node = document.querySelector('#dialogueLog');
-  const lines = ui.activity === 'cloud' ? ui.cloudState.turns || [] : ui.localLines;
+  const lines = (ui.activity === 'video') ? ui.cloudState.turns || [] : ui.localLines;
   const key = JSON.stringify(lines);
   node.hidden = !lines.length;
   if (key === node.dataset.lines) return;
@@ -319,7 +246,6 @@ function armTimeout() {
     ui.pending = '';
     ui.awaitActivity = '';
     ui.follow = null;
-    if (ui.state?.activity && ui.activity !== 'cloud') ui.activity = ui.state.activity;
     ui.switching = false;
     ui.holdPrompt = false;
     ui.childStatus = '回应有点慢，可以再试一次';
@@ -412,9 +338,6 @@ function onMessage(event) {
   if (previous && next.session_id !== previous.session_id) {
     ui.heard = [];
     ui.localLines = [];
-    ui.localColor = '';
-    ui.card = '';
-    clearFreeze();
     player.stop();
     stopMouth();
     booth.stopMic();
@@ -424,15 +347,10 @@ function onMessage(event) {
   if (next.phase === 'idle') ui.localLines = [];
   if (next.phase === 'paused' || next.phase === 'idle') releaseCapture();
   if (next.phase === 'idle') {
-    ui.compose = ui.teacherOpen = ui.whyOpen = false;
+    ui.compose = ui.teacherOpen = false;
     document.querySelector('#teacherText').value = '';
   }
-  if (next.task_id !== previous?.task_id) {
-    ui.card = ui.localColor = '';
-    clearFreeze();
-  }
   ui.state = next;
-  if (ui.activity !== 'cloud' && next.phase !== 'idle' && next.activity) ui.activity = next.activity;
   if (next.mode === 'laptop' || next.mode === 'robot') ui.desiredMode = next.mode;
   if (next.prompt && ui.heard.at(-1) !== next.prompt) ui.heard.push(next.prompt);
   if (ui.heard.length > 40) ui.heard.shift();
@@ -441,9 +359,9 @@ function onMessage(event) {
     ui.sawRobot = !!(next.mode === 'robot' && next.robot_connected);
     ui.childStatus = dropped ? '机器人先休息一下，可以重连，也可以回到笔记本。' : '';
   } else ui.childStatus = '';
-  if (next.asr_available === false && ['chat', 'answer'].includes(next.phase)) ui.compose = true;
+  if (next.asr_available === false && next.phase === 'chat') ui.compose = true;
   rememberLine(next, kind);
-  if (ui.activity !== 'cloud' && !ui.skipAudio && !ui.speakingInput) presentAudio(next, kind);
+  if (ui.activity !== 'video' && !ui.skipAudio && !ui.speakingInput) presentAudio(next, kind);
   ui.skipAudio = false;
   if (ui.duplex && ui.queuedTurn && next.phase === 'chat') {
     const pcm = ui.queuedTurn;
@@ -460,7 +378,6 @@ function fail(message) {
   ui.awaitActivity = '';
   ui.queuedTurn = null;
   ui.skipAudio = false;
-  if (ui.activity !== 'cloud' && ui.state?.activity) ui.activity = ui.state.activity;
   ui.pending = '';
   ui.switching = false;
   ui.holdPrompt = false;
@@ -492,8 +409,6 @@ function dropClass(message) {
   ui.armed = null;
   ui.heard = [];
   ui.compose = ui.teacherOpen = false;
-  ui.card = '';
-  ui.localColor = '';
   ui.sawRobot = false;
   clearTimeout(ui.timer);
   player.stop();
@@ -504,40 +419,14 @@ function dropClass(message) {
   render();
 }
 
-function clearFreeze() {
-  if (ui.freezeUrl) URL.revokeObjectURL(ui.freezeUrl);
-  ui.freezeUrl = '';
-  const image = document.querySelector('#freeze');
-  if (image) {
-    image.removeAttribute('src');
-    image.hidden = true;
-  }
-}
-
 function releaseCapture() {
   ui.captureEpoch++;
   ui.duplex = ui.speakingInput = ui.skipAudio = false;
   ui.queuedTurn = null;
   ui.openingMic = false;
-  ui.capturing = ui.recording = ui.camera = false;
+  ui.recording = false;
   ui.armed = null;
   booth.abandonMic();
-  booth.closeCamera();
-  detachVideo();
-  clearFreeze();
-}
-
-function detachVideo() {
-  const video = document.querySelector('#video');
-  if (video) video.srcObject = null;
-}
-
-function showFreeze(url) {
-  clearFreeze();
-  ui.freezeUrl = url;
-  const image = document.querySelector('#freeze');
-  image.src = url;
-  image.hidden = false;
 }
 
 async function loadPorts() {
@@ -633,25 +522,33 @@ async function toggleDialogueMic() {
 function selectActivity(activity, afterReady) {
   if (ui.pending === 'session.start' || ui.switching || ui.awaitActivity) return;
   if (ui.state?.phase === 'paused' && activity !== ui.activity) return;
-  if (activity === 'cloud' && modeNow() !== 'laptop') return;
+  if (activity === 'video' && modeNow() !== 'laptop') return;
   ui.teacherOpen = false;
   if (activity !== ui.activity) {
     const previous = ui.activity;
     ui.activity = activity;
-    if (previous === 'cloud') cloud.close();
+    if (previous === 'video') videoChat.close();
+    const url = new URL(location.href);
+    if (activity === 'video') url.searchParams.set('activity', 'video');
+    else if (previous === 'video') url.searchParams.delete('activity');
+    if (url.href !== location.href) history.replaceState(history.state, '', url);
     player.stop();
     stopMouth();
     releaseCapture();
     ui.cloudState = {};
     ui.compose = false;
-    ui.localColor = ui.card = ui.childStatus = '';
+    ui.childStatus = '';
     document.querySelector('#teacherText').value = '';
     twin?.reset();
-    if (activity === 'cloud') {
-      cloud.open();
-      render();
-      return;
+    if (activity === 'video') {
+      ui.follow = null;
+      document.querySelector('#previewEmpty').hidden = false;
+      videoChat.open();
     }
+  }
+  if (activity === 'video') {
+    render();
+    return;
   }
   if (!ui.state || ui.state.phase === 'idle') {
     if (afterReady) {
@@ -670,15 +567,13 @@ function selectActivity(activity, afterReady) {
 
 function chooseMode(mode) {
   if (mode !== 'laptop' && mode !== 'robot') return;
-  if (ui.activity === 'cloud' && mode === 'robot') selectActivity(ui.state?.activity || 'game');
+  if (ui.activity === 'video' && mode === 'robot') selectActivity('chat');
   if (ui.switching && ui.desiredMode === mode) return;
   if (ui.desiredMode === mode && (!ui.state || ui.state.mode === mode || ui.state.phase === 'idle')) return;
   ui.desiredMode = mode;
   player.stop();
   stopMouth();
   releaseCapture();
-  ui.localColor = '';
-  ui.card = '';
   if (mode === 'robot') loadPorts();
   if (!ui.state || ui.state.phase === 'idle') {
     render();
@@ -714,45 +609,6 @@ function handshake() {
   connect();
 }
 
-async function look() {
-  if (needsLink()) return handshake();
-  if (ui.capturing || ui.pending) return;
-  const card = ui.card;
-  const fromBoard = ui.state.mode === 'robot' && ui.state.robot_connected && !card;
-  let jpeg = '';
-  if (!card && !fromBoard) {
-    if (!ui.camera) {
-      ui.childStatus = '请打开摄像头，或点一张色卡。';
-      render();
-      return;
-    }
-    const epoch = ui.captureEpoch;
-    ui.capturing = true;
-    render();
-    try {
-      const shot = await captureFrame(document.querySelector('#video'));
-      if (epoch !== ui.captureEpoch) { URL.revokeObjectURL(shot.url); return; }
-      jpeg = shot.b64;
-      ui.localColor = shot.color || '';
-      showFreeze(shot.url);
-    } catch (error) {
-      ui.childStatus = error.message || '没有拍到画面，可以改用色卡。';
-      ui.capturing = false;
-      render();
-      return;
-    }
-    ui.capturing = false;
-  }
-  try {
-    const payload = buildObserve({card, jpeg, fromBoard});
-    ui.card = '';
-    send('object.observe', payload);
-  } catch (error) {
-    ui.childStatus = error.message;
-    render();
-  }
-}
-
 async function beginTalk() {
   if (needsLink()) return handshake();
   if (ui.state.mode === 'robot') {
@@ -773,7 +629,7 @@ async function beginTalk() {
     await booth.startMic((pcm) => {
       ui.recording = false;
       ui.armed = pcm && pcmOk(pcm.byteLength) ? pcm : null;
-      ui.childStatus = ui.armed ? '录好了，点说好了发给小猫。' : '再多说一点点颜色。';
+      ui.childStatus = ui.armed ? '录好了，点说好了发给小猫。' : '刚才那句话有点短，再说一次吧。';
       render();
     });
     if (epoch !== ui.captureEpoch || !booth.recording) return;
@@ -799,7 +655,7 @@ function finishTalk(sendNow) {
   ui.recording = false;
   if (!pcm || !pcmOk(pcm.byteLength)) {
     ui.armed = null;
-    ui.childStatus = '再多说一点点颜色。';
+    ui.childStatus = '刚才那句话有点短，再说一次吧。';
     render();
     return;
   }
@@ -823,8 +679,8 @@ function submitArmed() {
 }
 
 function submitTeacher() {
-  if (!['answer', 'chat'].includes(ui.state?.phase)) {
-    ui.childStatus = '小猫问过颜色之后再录入。';
+  if (ui.state?.phase !== 'chat') {
+    ui.childStatus = '开始对话后就可以输入了。';
     render();
     return;
   }
@@ -858,35 +714,7 @@ function endClass() {
   player.stop();
   stopMouth();
   releaseCapture();
-  ui.localColor = '';
   send('session.end', {}, {force: true});
-}
-
-async function toggleCamera() {
-  if ((ui.switching ? ui.desiredMode : ui.state?.mode) === 'robot') return;
-  if (ui.camera) {
-    booth.closeCamera();
-    detachVideo();
-    ui.camera = false;
-    render();
-    return;
-  }
-  const epoch = ui.captureEpoch;
-  try {
-    const stream = await booth.openCamera();
-    if (!stream || epoch !== ui.captureEpoch) return;
-    const video = document.querySelector('#video');
-    video.srcObject = stream;
-    await video.play().catch(() => {});
-    if (epoch !== ui.captureEpoch) return;
-    ui.camera = true;
-    ui.childStatus = '';
-    render();
-  } catch {
-    ui.camera = false;
-    ui.childStatus = '摄像头没有打开，可以用色卡继续。';
-    render();
-  }
 }
 
 function onPrimary() {
@@ -898,7 +726,7 @@ function onPrimary() {
     stopTalking();
     return;
   }
-  if (ui.pending || ui.capturing) return;
+  if (ui.pending) return;
   if (ui.armed) {
     submitArmed();
     return;
@@ -912,22 +740,18 @@ function onPrimary() {
     return;
   }
   if (needsLink()) return handshake();
-  if (ui.state.phase === 'observe') return look();
-  if (ui.state.phase === 'answer' || ui.state.phase === 'chat') return beginTalk();
-  if (ui.state.phase === 'complete') send('task.next');
-  else if (ui.state.phase === 'paused') { ui.teacherOpen = true; render(); document.querySelector('#resumeBtn').focus(); }
+  if (ui.state.phase === 'chat') return beginTalk();
+  if (ui.state.phase === 'paused') { ui.teacherOpen = true; render(); document.querySelector('#resumeBtn').focus(); }
 }
 
 function primaryLabel() {
   if (ui.blocked) return '听小猫说';
   if (ui.playing || ui.robotTalk) return '停止回答';
   if (ui.pending) return WAITING[ui.pending] || '请稍等';
-  if (ui.capturing) return '正在看这件物品';
   if (ui.recording || ui.armed) return '说好了';
   if (!ui.state || ui.state.phase === 'idle') return '开始体验';
   if (needsLink()) return '连接机器人';
-  if (ui.state.phase === 'answer' && ui.state.asr_available === false && ui.state.mode !== 'robot') return '老师代录';
-  return {chat: '点一下说话', observe: '看一看', answer: '点一下说话', complete: '下一题', paused: '请老师接管'}[ui.state.phase] || '继续';
+  return ui.state.phase === 'paused' ? '请老师接管' : '点一下说话';
 }
 
 function modeNow() {
@@ -949,44 +773,33 @@ function render() {
   const root = document.documentElement;
   if (!root) return;
   const mode = modeNow();
-  const isChat = ui.activity === 'chat', isCloud = ui.activity === 'cloud';
-  const localRobot = mode === 'robot' && !isCloud;
+  const isChat = ui.activity === 'chat', isVideo = ui.activity === 'video';
+  const localRobot = mode === 'robot' && !isVideo;
   for (const button of document.querySelectorAll('[data-activity]')) {
     button.setAttribute('aria-pressed', String(button.dataset.activity === ui.activity));
     button.disabled = ui.switching || !!ui.awaitActivity || ui.pending === 'session.start'
       || ui.pending === 'session.end' || (ui.state?.phase === 'paused' && button.dataset.activity !== ui.activity)
-      || (button.dataset.activity === 'cloud' && localRobot);
+      || (button.dataset.activity === 'video' && localRobot);
   }
-  document.querySelector('#cloudPane').hidden = !isCloud;
+  root.classList.toggle('video-activity', isVideo);
+  document.querySelector('#videoPane').hidden = !isVideo;
+  document.querySelector('#videoCaptionsTitle').hidden = !isVideo;
   document.querySelector('#chatPane').hidden = !isChat;
-  document.querySelector('#cards').hidden = isChat;
-  document.querySelector('#openCloud').disabled = localRobot || ui.state?.phase === 'paused';
   const mic = document.querySelector('#dialogueMic');
-  mic.hidden = isCloud || localRobot;
+  mic.hidden = isVideo || localRobot;
   mic.disabled = !!ui.pending && !ui.duplex || ui.state?.phase === 'paused' || ui.switching || !!ui.awaitActivity;
   mic.setAttribute('aria-pressed', String(ui.duplex || ui.openingMic));
   mic.lastElementChild.textContent = ui.openingMic ? '取消开麦' : ui.duplex ? '关闭对话麦克风' : '麦克风对话';
   const localActions = document.querySelector('.actions');
-  localActions.hidden = isCloud;
+  localActions.hidden = isVideo;
   document.querySelector('#primary').hidden = isChat && !localRobot && !ui.blocked && !ui.playing && ui.state?.phase !== 'paused';
-  document.querySelector('#visualTools').hidden = isChat;
-  document.querySelector('#dictate').textContent = isChat ? '打字聊天' : '代录';
-  document.querySelector('#composeLabel').textContent = isChat ? '你说' : '老师代录';
-  document.querySelector('#teacherText').placeholder = isChat ? '写一句想对小猫说的话' : '写下孩子说的话';
-  document.querySelector('#dictate').disabled = !isChat && ui.state?.phase !== 'answer' || ui.state?.phase === 'paused';
+  document.querySelector('#dictate').disabled = ui.state?.phase === 'paused';
   for (const button of document.querySelectorAll('#chatIdeas button')) {
     button.disabled = !!ui.pending || ui.state?.phase === 'paused' || (localRobot && !ui.state?.robot_connected);
   }
-  const prompt = ui.state?.prompt || '';
-  const kind = lineKind({pending: ui.pending || (ui.capturing ? 'object.observe' : ''), prompt: ui.holdPrompt ? '' : prompt, phase: ui.state?.phase});
   paintCat();
   paintDialogue();
   document.querySelector('#prompt').textContent = childPrompt();
-  const ribbon = document.querySelector('#ribbon');
-  const ribbonLabel = ribbonText(kind, prompt);
-  ribbon.hidden = !ribbonLabel;
-  ribbon.dataset.kind = kind;
-  ribbon.textContent = ribbonLabel;
   document.querySelector('#modeLaptop').setAttribute('aria-checked', mode === 'laptop' ? 'true' : 'false');
   document.querySelector('#modeRobot').setAttribute('aria-checked', mode === 'robot' ? 'true' : 'false');
   for (const id of ['modeRobot', 'modeLaptop']) {
@@ -994,14 +807,13 @@ function render() {
   }
   const primary = document.querySelector('#primary');
   primary.textContent = primaryLabel();
-  primary.disabled = !!(ui.pending || ui.capturing) && !ui.playing && !ui.blocked;
-  primary.setAttribute('aria-busy', ui.pending || ui.capturing ? 'true' : 'false');
+  primary.disabled = !!ui.pending && !ui.playing && !ui.blocked;
+  primary.setAttribute('aria-busy', ui.pending ? 'true' : 'false');
   document.querySelector('#end').disabled = !ui.state || ui.state.phase === 'idle';
   const robot = mode === 'robot';
   document.querySelector('#robotPane').hidden = !robot || !!ui.state?.robot_connected;
-  document.querySelector('#stagePane').hidden = isCloud || (robot && !ui.state?.robot_connected);
+  document.querySelector('#stagePane').hidden = isVideo || (robot && !ui.state?.robot_connected);
   document.querySelector('#linkedPane').hidden = !(robot && ui.state?.robot_connected);
-  document.querySelector('#laptopPane').hidden = robot || isChat;
   const badges = robotBadges(ui.state);
   for (const id of ['waitHandshake', 'linkHandshake']) {
     const node = document.querySelector(`#${id}`);
@@ -1012,23 +824,13 @@ function render() {
     if (node) node.textContent = badges?.lesson || '尚未可上课';
   }
   document.querySelector('#portHint').textContent = ui.portHint || '';
-  document.querySelector('#cameraToggle').hidden = robot;
-  document.querySelector('#cameraToggle').textContent = ui.camera ? '关闭摄像头' : '打开摄像头';
-  document.querySelector('#frameEmpty').hidden = ui.camera || !!ui.freezeUrl;
-  document.querySelector('#meter').hidden = !ui.recording;
-  document.querySelector('#laptopPane').classList.toggle('live', ui.camera);
-  const cards = document.querySelector('#cards');
-  cards.classList.toggle('hinting', kind === 'hint' || kind === 'retry');
-  for (const button of cards.querySelectorAll('button')) {
-    button.setAttribute('aria-pressed', button.dataset.card === ui.card ? 'true' : 'false');
-  }
   const status = document.querySelector('#status');
-  status.hidden = isCloud;
-  const waiting = kind === 'waiting';
+  status.hidden = isVideo;
+  const waiting = Boolean(ui.pending);
   status.dataset.tone = waiting ? 'waiting' : ui.childStatus ? 'note' : '';
-  status.textContent = waiting ? (WAITING[ui.pending] || '正在看这件物品') : (ui.childStatus || '');
+  status.textContent = waiting ? (WAITING[ui.pending] || '请稍等') : (ui.childStatus || '');
   const compose = document.querySelector('#compose');
-  const showCompose = !isCloud && ui.compose && ['answer', 'chat'].includes(ui.state?.phase);
+  const showCompose = !isVideo && ui.compose && ui.state?.phase === 'chat';
   compose.hidden = !showCompose;
   if (ui.focusCompose && showCompose) {
     ui.focusCompose = false;
@@ -1041,50 +843,14 @@ function render() {
 }
 
 function paintTeacher() {
-  const summary = taskSummary(ui.state);
-  document.querySelector('#nowTask').textContent = summary.task;
-  document.querySelector('#nowFirst').textContent = summary.first;
-  document.querySelector('#nowHints').textContent = summary.hints;
-  document.querySelector('#nowWhy').textContent = summary.why;
-  document.querySelector('#nowSource').textContent = summary.source || '—';
-  document.querySelector('#nowOutcome').textContent = summary.outcome || '—';
-  document.querySelector('#nowMastery').textContent = summary.mastery == null
-    ? '还需观察'
-    : `约 ${Math.round(summary.mastery * 100)}%（演示估计，只说明这一节）`;
-  document.querySelector('#reference').textContent = ui.state?.reference || '还没有';
-  document.querySelector('#localColor').textContent = ui.localColor || '还没有';
+  const phase = ui.state?.phase;
+  document.querySelector('#nowOutcome').textContent = phase === 'paused' ? '已暂停' : phase === 'chat' ? '正在对话' : '未开始';
   const asr = ui.state?.asr_available;
   document.querySelector('#asr').textContent = asr === true ? '可用' : asr === false ? '请教师代录' : '尚未回报';
   document.querySelector('#notice').textContent = ui.state?.notice || '没有额外说明';
   document.querySelector('#teacherAlert').textContent = ui.teacherAlert || '';
   document.querySelector('#voiceNote').textContent = ui.voiceMissing ? '已审语音这次没有播出来，字幕已经显示。' : '';
   document.querySelector('#robotPort').textContent = ui.state?.robot_port || '未连接';
-  const why = document.querySelector('#whyMore');
-  why.hidden = !ui.whyOpen;
-  const events = Array.isArray(ui.state?.events) ? ui.state.events : [];
-  const basis = events.find((item) => item?.task_id === ui.state?.task_id) || events.at(-1);
-  const basisFirst = basis?.first_correct === true ? '首次答对' : basis?.first_correct === false ? '首次未答对' : '还没有独立作答';
-  why.textContent = basis
-    ? `${basis.skill || '上一题'}：${basisFirst}，提示 ${basis.hints ?? 0} 次，来源 ${basis.source || '—'}，${basis.outcome || '—'}。${basis.reason || '还需观察'}`
-    : '还需观察';
-  const list = document.querySelector('#events');
-  list.replaceChildren();
-  if (!events.length) {
-    const item = document.createElement('li');
-    item.textContent = '还需观察';
-    list.append(item);
-  }
-  for (const event of events) {
-    const item = document.createElement('li');
-    const title = document.createElement('strong');
-    title.textContent = `${event.skill || '任务'} · ${event.outcome || ''}`;
-    const detail = document.createElement('span');
-    const mastery = typeof event.probability === 'number' ? `估计 ${Math.round(event.probability * 100)}%` : '还需观察';
-    const first = event.first_correct === true ? '首次答对' : event.first_correct === false ? '首次未答对' : '还没有独立作答';
-    detail.textContent = `${first} · 提示 ${event.hints ?? 0} 次 · ${event.source || '—'} · ${mastery}`;
-    item.append(title, detail);
-    list.append(item);
-  }
   const transcript = document.querySelector('#transcript');
   transcript.replaceChildren();
   if (!ui.heard.length) {
@@ -1103,29 +869,21 @@ function paintTeacher() {
 
 function boot() {
   twin = createClassroomTwin();
-  const pageSwitch = document.querySelector('#pageSwitch');
-  document.addEventListener('click', event => {
-    if (!pageSwitch.contains(event.target)) pageSwitch.open = false;
-  });
-  pageSwitch.addEventListener('keydown', event => {
-    if (event.key === 'Escape' && pageSwitch.open) {
-      pageSwitch.open = false;
-      pageSwitch.querySelector('summary').focus();
-    }
-  });
-  cloud = createCloudChat(document.querySelector('#cloudPane'), {onChange(state) {
-    if (ui.activity !== 'cloud' || ui.gone) return;
-    ui.cloudState = state;
-    paintCat();
-    paintDialogue();
-    document.querySelector('#prompt').textContent = childPrompt();
-  }});
-  const video = document.querySelector('#video');
-  video.addEventListener('resize', () => {
-    if (video.videoHeight) document.querySelector('#imageBounds').style.setProperty('--frame-ratio', video.videoWidth / video.videoHeight);
+  const preview = document.querySelector('#callPreview');
+  const previewEmpty = document.querySelector('#previewEmpty');
+  preview.addEventListener('playing', () => { previewEmpty.hidden = Boolean(preview.srcObject); });
+  videoChat = createVideoChat(document.querySelector('#callControls'), {
+    video: preview,
+    onChange(state) {
+      if (ui.activity !== 'video' || ui.gone) return;
+      ui.cloudState = state;
+      previewEmpty.hidden = Boolean(preview.srcObject);
+      paintCat();
+      paintDialogue();
+      document.querySelector('#prompt').textContent = childPrompt();
+    },
   });
   document.querySelector('#dialogueMic').addEventListener('click', toggleDialogueMic);
-  document.querySelector('#openCloud').addEventListener('click', () => selectActivity('cloud'));
   document.querySelector('.activities').addEventListener('click', event => {
     const button = event.target.closest('button[data-activity]');
     if (button && button.dataset.activity !== ui.activity) selectActivity(button.dataset.activity);
@@ -1140,18 +898,15 @@ function boot() {
   document.querySelector('#modeRobot').addEventListener('click', () => chooseMode('robot'));
   document.querySelector('#primary').addEventListener('click', onPrimary);
   document.querySelector('#end').addEventListener('click', endClass);
-  document.querySelector('#cameraToggle').addEventListener('click', toggleCamera);
   document.querySelector('#handshake').addEventListener('click', handshake);
   document.querySelector('#backLaptop').addEventListener('click', () => chooseMode('laptop'));
   document.querySelector('#portRefresh').addEventListener('click', loadPorts);
   document.querySelector('#dictate').addEventListener('click', () => {
-    const toggle = () => {
-      ui.compose = !ui.compose;
-      if (ui.compose) ui.focusCompose = true;
+    const open = !ui.compose || ui.state?.phase !== 'chat';
+    selectActivity('chat', () => {
+      ui.compose = ui.focusCompose = open;
       render();
-    };
-    if (ui.activity === 'chat' && ui.state?.phase !== 'chat') selectActivity('chat', toggle);
-    else toggle();
+    });
   });
   document.querySelector('#teacherSend').addEventListener('click', submitTeacher);
   document.querySelector('#teacherText').addEventListener('keydown', (event) => {
@@ -1160,23 +915,9 @@ function boot() {
       submitTeacher();
     }
   });
-  document.querySelector('#cards').addEventListener('click', (event) => {
-    const button = event.target.closest('button[data-card]');
-    if (!button) return;
-    ui.card = button.dataset.card;
-    if (ui.state?.phase === 'observe' && !ui.pending && !ui.capturing) look();
-    else {
-      if (ui.state?.phase === 'answer') ui.childStatus = '对着色卡看一看，然后说出颜色。';
-      render();
-    }
-  });
   document.querySelector('#teacherOpen').addEventListener('click', () => {
     ui.teacherOpen = !ui.teacherOpen;
     if (ui.teacherOpen) ui.alert = false;
-    render();
-  });
-  document.querySelector('#whyToggle').addEventListener('click', () => {
-    ui.whyOpen = !ui.whyOpen;
     render();
   });
   document.querySelector('#pauseBtn').addEventListener('click', pauseClass);
@@ -1193,7 +934,7 @@ function boot() {
   });
   window.addEventListener('pagehide', () => {
     ui.gone = true;
-    cloud?.close();
+    videoChat.close();
     twin?.destroy();
     player.stop();
     releaseCapture();
@@ -1202,7 +943,8 @@ function boot() {
   window.addEventListener('pageshow', event => {
     if (event.persisted) location.reload();
   });
-  render();
+  if (new URLSearchParams(location.search).get('activity') === 'video') selectActivity('video');
+  else render();
   openSocket();
 }
 

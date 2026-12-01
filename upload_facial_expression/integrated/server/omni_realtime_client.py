@@ -10,6 +10,7 @@ from typing import Awaitable, Callable, Optional
 import websockets
 from websockets.exceptions import ConnectionClosed
 from local_config import get_api_key
+from spoken_text import VOICE_STYLE, ReplyCaptions
 
 API_KEY = get_api_key('QWEN_REALTIME_API_KEY')
 
@@ -162,7 +163,7 @@ class OmniRealtimeSession:
         session_config = {
             "modalities": ["text", "audio"],
             "voice": REALTIME_VOICE,
-            "instructions": self.system_prompt,
+            "instructions": self.system_prompt + "\n" + VOICE_STYLE,
             "input_audio_format": "pcm",
             "output_audio_format": "pcm",
             "input_audio_transcription": {
@@ -191,7 +192,7 @@ class OmniRealtimeSession:
         if ws is None or self._ws_is_closed(ws) or not self._connected:
             await self._debug("update_instructions cached (session not ready)")
             return
-        session_payload = {"instructions": new_instructions}
+        session_payload = {"instructions": new_instructions + "\n" + VOICE_STYLE}
         if new_voice:
             session_payload["voice"] = new_voice
         try:
@@ -284,9 +285,11 @@ class OmniRealtimeSession:
     async def _handle_messages(self):
         if self._ws is None:
             return
+        captions = ReplyCaptions()
         try:
             async for raw in self._ws:
                 event = json.loads(raw)
+                captions.clean(event)
                 event_type = event.get("type", "")
                 if event_type == "error":
                     err_payload = event.get("error", event)

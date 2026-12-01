@@ -40,27 +40,27 @@ class AISettingsTests(unittest.IsolatedAsyncioTestCase):
         result = await self.change({
             'CLASSROOM_REALTIME_API_KEY': 'fixture-classroom', 'CLASSROOM_REALTIME_MODEL': 'qwen3.5-omni-plus-realtime',
             'CLASSROOM_REALTIME_VOICE': 'Ethan', 'CLASSROOM_REALTIME_ASR': 'gummy-realtime-v1',
-            'QWEN_REALTIME_API_KEY': 'fixture-teacher', 'DASHSCOPE_WORKSPACE_ID': 'fixture-space',
+            'QWEN_REALTIME_API_KEY': 'fixture-robot', 'DASHSCOPE_WORKSPACE_ID': 'fixture-space',
             'QWEN_TTS_API_KEY': 'fixture-voice', 'QWEN_TTS_MODEL': 'qwen-audio-3.1-tts-flash',
             'QWEN_TTS_URL': 'https://dashscope.aliyuncs.com' + ai_settings.TTS_PATH,
             'QWEN_TTS_VOICE': 'anotherVoice',
         })
         self.assertEqual(result.status, 200)
         snapshot = await result.text()
-        for key in ('fixture-general', 'fixture-classroom', 'fixture-teacher', 'fixture-voice'):
+        for key in ('fixture-general', 'fixture-classroom', 'fixture-robot', 'fixture-voice'):
             self.assertNotIn(key, snapshot)
-        status = await self.client.get('/api/teacher/realtime/status?profile=classroom')
+        status = await self.client.get('/api/classroom/realtime/status')
         self.assertEqual((await status.json())['voice'], 'Ethan')
-        cfg = qwen.load_settings(env_path=self.file, classroom=True)
+        cfg = qwen.load_settings(env_path=self.file)
         self.assertEqual((cfg.key, cfg.model, cfg.transcription_model),
                          ('fixture-classroom', 'qwen3.5-omni-plus-realtime', 'gummy-realtime-v1'))
-        self.assertEqual(qwen.load_settings(env_path=self.file).key, 'fixture-teacher')
+        self.assertEqual(dotenv_values(self.file)['QWEN_REALTIME_API_KEY'], 'fixture-robot')
         self.assertEqual(synthesis_settings(self.file)[1:], ('fixture-voice', 'qwen-audio-3.1-tts-flash', 'anotherVoice'))
         if os.name != 'nt':
             self.assertEqual(self.file.stat().st_mode & 0o777, 0o600)
         self.assertIn('# existing\nASR_DEBUG_RAW=0', self.file.read_text())
         self.assertEqual((await self.change({'CLASSROOM_REALTIME_API_KEY': None})).status, 200)
-        self.assertEqual(qwen.load_settings(env_path=self.file, classroom=True).key, 'fixture-general')
+        self.assertEqual(qwen.load_settings(env_path=self.file).key, 'fixture-general')
 
     async def test_conflicts_validation_and_locked_environment_are_atomic(self):
         old = (await self.get())['revision']
@@ -113,8 +113,32 @@ class AISettingsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.change({'DASHSCOPE_COMPAT_BASE': '', 'QWEN_COMPAT_API_KEY': None})).status, 200)
 
     async def test_page_entry_points_and_cross_site_write_protection(self):
-        for route in ('/', '/hardware', '/teacher-realtime', '/settings'):
-            self.assertIn('大模型设置', await (await self.client.get(route)).text())
+        for route in ('/', '/hardware', '/settings'):
+            response = await self.client.get(route)
+            self.assertEqual(response.status, 200, route)
+            html = await response.text()
+            self.assertIn(f'class="page-switch" data-page="{route}"', html)
+            self.assertIn('/static/page-switch.js', html)
+            self.assertIn('/static/page-switch.css', html)
+        redirect = await self.client.get('/video-chat', allow_redirects=False)
+        self.assertEqual(redirect.status, 302)
+        self.assertEqual(redirect.headers['Location'], '/?activity=video')
+        entry = await (await self.client.get(redirect.headers['Location'])).text()
+        for item in ('id="classTwin"', 'data-activity="video"', 'id="callMic"', 'id="callVoice"', 'id="voicePreview"'):
+            self.assertIn(item, entry)
+        self.assertNotIn('千问演示', entry)
+        self.assertNotIn('data-activity="cloud"', entry)
+        voices = await (await self.client.get('/api/classroom/realtime/status')).json()
+        self.assertEqual(voices['voice'], 'longjielidou_v3.1')
+        self.assertIn('longling_v3.1', voices['video_voices'])
+        for path in voices['voice_samples'].values():
+            sample = await self.client.get(path)
+            self.assertEqual(sample.status, 200)
+            self.assertEqual((await sample.read())[:4], b'RIFF')
+        for route in ('/teacher-realtime', '/ws/teacher/realtime', '/api/teacher/realtime/status',
+                      '/static/teacher-realtime.html', '/static/teacher-realtime.js',
+                      '/static/teacher-realtime.css', '/static/teacher-pcm-worklet.js'):
+            self.assertEqual((await self.client.get(route)).status, 404, route)
         origin = {'Origin': 'https://other.example'}
         self.assertEqual((await self.change({'DASHSCOPE_API_KEY': None}, headers=origin)).status, 403)
         self.assertEqual((await self.client.patch('/api/ai-settings', data='invalid')).status, 415)

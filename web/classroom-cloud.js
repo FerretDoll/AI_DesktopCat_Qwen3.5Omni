@@ -1,21 +1,74 @@
-import {toBase64} from './media.js';
+import {cameraJpeg, captureCameraImage, toBase64} from './media.js';
 
-export function createCloudChat(container, {onChange}) {
-  container.innerHTML = `<h2>和千问小猫对话</h2>
-    <p>讲解员可以自由提问，也可以在小猫说话时插话。</p>
-    <label><input type="checkbox"> 我是成人讲解员，同意将本人的麦克风声音送到千问。</label>
-    <button type="button" id="cloudMic" class="primary slim" disabled>开启双工麦克风</button>
-    <p role="status"></p>
-    <a href="/settings#classroom" target="_blank" rel="noopener">大模型设置</a>`;
-  const consent = container.querySelector('input');
-  const mic = container.querySelector('button'), note = container.querySelector('[role=status]');
+export function createVideoChat(container, {onChange, video}) {
+  const callButton = container.querySelector('#callButton');
+  const sampleButton = container.querySelector('#voicePreview');
+  const sampleText = container.querySelector('#sampleText');
+  const micButton = container.querySelector('#callMic'), voicePicker = container.querySelector('#callVoice');
+  const note = container.querySelector('[role=status]');
+  const audioConstraints = {echoCancellation: true, noiseSuppression: true, channelCount: 1};
   let epoch = 0, open = false, ready = false, active = false;
-  let socket, context, stream, worklet, nextTime = 0;
+  let socket, context, camera, microphone, inputSource, worklet, monitor, nextTime = 0;
+  let micRequest = 0, requestingMic = false, changingVoice = false, selectedVoice = '', defaultVoice = '';
   const playing = new Set();
   let turns = [], turnId = '', responseId = '', phase = 'idle', answering = false;
+  let sampleContext, sampleSource, sampleController;
+  let sampleUrls = {};
+  const samples = new Map();
+  function prepareSampleContext() {
+    sampleContext ||= new AudioContext();
+    return sampleContext.resume();
+  }
+  function stopSample() {
+    sampleController?.abort();
+    sampleController = null;
+    if (sampleSource) {
+      sampleSource.onended = null;
+      sampleSource.stop();
+      sampleSource = null;
+    }
+    sampleButton.textContent = '试听';
+  }
+  async function audition(voice) {
+    stopSample();
+    const request = new AbortController();
+    sampleController = request;
+    sampleButton.textContent = '停止试听';
+    try {
+      await prepareSampleContext();
+      let clip = samples.get(voice);
+      if (!clip) {
+        const url = sampleUrls[voice];
+        const result = await fetch(url || '/api/classroom/voice-preview?' + new URLSearchParams({voice}),
+          {method: url ? 'GET' : 'POST', signal: request.signal});
+        if (!result.ok) throw new Error();
+        clip = await sampleContext.decodeAudioData(await result.arrayBuffer());
+      }
+      if (request.signal.aborted) return;
+      samples.set(voice, clip);
+      clearPlayback();
+      if (responseId || phase === 'speaking') {
+        responseId = ''; answering = false; phase = 'listening'; publish();
+      }
+      sampleSource = sampleContext.createBufferSource();
+      sampleSource.buffer = clip;
+      sampleSource.connect(sampleContext.destination);
+      sampleSource.onended = () => {
+        sampleSource = sampleController = null;
+        sampleButton.textContent = '试听';
+      };
+      sampleSource.start();
+    } catch {
+      if (!request.signal.aborted) {
+        stopSample();
+        note.textContent = '暂时无法播放这个声音，请点击试听重试。';
+      }
+    }
+  }
   function publish() {
     const turn = turns.find(t => t.id === turnId);
-    onChange({phase, text: turn?.cat || '', turnId, turns: turns.map(({id,user,cat}) => ({id,user,cat}))});
+    const visiblePhase = phase === 'listening' && !microphone ? 'muted' : phase;
+    onChange({phase: visiblePhase, text: turn?.cat || '', turnId, turns: turns.map(({id,user,cat}) => ({id,user,cat}))});
   }
   function clearPlayback() {
     for (const source of playing) {
@@ -26,24 +79,43 @@ export function createCloudChat(container, {onChange}) {
     nextTime = 0;
   }
   function controls() {
-    mic.disabled = !active && (!consent.checked || !ready);
-    mic.textContent = active ? '关闭双工麦克风' : '开启双工麦克风';
-    mic.setAttribute('aria-pressed', String(active));
+    callButton.disabled = !active && !ready;
+    callButton.textContent = active ? '挂断' : '开始视频通话';
+    callButton.setAttribute('aria-pressed', String(active));
+    micButton.disabled = !active || phase === 'connecting';
+    micButton.setAttribute('aria-pressed', String(Boolean(microphone)));
+    micButton.querySelector('.mic-label').textContent = requestingMic ? '取消开麦' : microphone ? '静音麦克风' : '打开麦克风';
+    voicePicker.disabled = (!ready && !Object.keys(sampleUrls).length) || phase === 'connecting'
+      || changingVoice || voicePicker.options.length < 2;
+    sampleButton.disabled = (!ready && !sampleUrls[voicePicker.value]) || phase === 'connecting' || changingVoice;
+  }
+  function releaseMicrophone() {
+    micRequest++;
+    requestingMic = false;
+    microphone?.getTracks().forEach(track => track.stop());
+    microphone = null;
+    if (worklet) worklet.port.onmessage = null;
+    inputSource?.disconnect();
+    worklet?.disconnect();
+    monitor?.disconnect();
+    inputSource = worklet = monitor = null;
   }
   function stop() {
     epoch++;
-    active = answering = false;
+    stopSample();
+    active = answering = changingVoice = false;
     phase = 'idle';
     responseId = '';
     clearPlayback();
-    worklet?.disconnect();
-    worklet = null;
-    stream?.getTracks().forEach(t => t.stop());
-    stream = null;
+    releaseMicrophone();
+    camera?.getTracks().forEach(t => t.stop());
+    camera = null;
+    video.srcObject = null;
     socket?.close();
     socket = null;
     context?.close().catch(() => {});
     context = null;
+    voicePicker.value = selectedVoice || defaultVoice;
     controls();
     if (open) publish();
   }
@@ -75,7 +147,17 @@ export function createCloudChat(container, {onChange}) {
     if (kind === 'error') return fail(event.message);
     if (kind === 'session.ready') {
       phase = 'listening';
-      note.textContent = '麦克风已打开，可以随时说话。';
+      note.textContent = '已接通。打开麦克风就可以和小猫说话。';
+      if (event.voice) voicePicker.value = event.voice;
+      controls();
+    } else if (kind === 'voice.changed' || kind === 'voice.rejected') {
+      changingVoice = false;
+      voicePicker.value = selectedVoice = event.voice;
+      note.textContent = kind === 'voice.changed' ? '小猫会用所选声音回复。' : event.message;
+      controls();
+      if (kind === 'voice.changed') audition(event.voice);
+    } else if (kind === 'voice.notice') {
+      note.textContent = event.message;
     } else if (kind === 'input_audio_buffer.speech_started') {
       clearPlayback();
       answering = false;
@@ -97,6 +179,7 @@ export function createCloudChat(container, {onChange}) {
       const row = turns.find(t => t.id === turnId);
       if (!row) return;
       if (kind === 'response.audio.delta') {
+        if (sampleSource) return;
         play(event.delta);
         phase = 'speaking';
       } else if (kind.startsWith('response.audio_transcript.')) {
@@ -119,18 +202,93 @@ export function createCloudChat(container, {onChange}) {
     controls();
     note.textContent = '正在读取模型配置…';
     try {
-      const response = await fetch('/api/teacher/realtime/status?profile=classroom');
+      const response = await fetch('/api/classroom/realtime/status');
       if (!response.ok) throw new Error();
       const cfg = await response.json();
       if (!open || token !== epoch) return;
       ready = cfg.ready;
-      note.textContent = ready ? `${cfg.model} · ${cfg.voice}` : cfg.reason;
+      samples.clear();
+      sampleUrls = cfg.voice_samples || {};
+      defaultVoice = cfg.voice;
+      const voices = cfg.video_voices || {[cfg.voice]: cfg.voice};
+      voicePicker.replaceChildren(...Object.entries(voices).map(([id, label]) => new Option(label, id)));
+      if (!Object.hasOwn(voices, selectedVoice)) selectedVoice = '';
+      voicePicker.value = selectedVoice || cfg.voice;
+      sampleText.textContent = cfg.preview_text ? `「${cfg.preview_text}」` : '';
+      note.textContent = ready ? '接通后麦克风默认静音。' : cfg.reason;
     } catch {
       if (token === epoch) note.textContent = '暂时无法读取千问配置。';
     }
     controls();
   }
+  function attachMicrophone(stream) {
+    microphone = stream;
+    const request = micRequest, ws = socket;
+    inputSource = context.createMediaStreamSource(stream);
+    worklet = new AudioWorkletNode(context, 'pcm-16k');
+    monitor = context.createGain();
+    monitor.gain.value = 0;
+    inputSource.connect(worklet).connect(monitor).connect(context.destination);
+
+    let lastFrame = -Infinity, encoding = false;
+    async function sendFrame() {
+      if (encoding || video.readyState < 2 || performance.now() - lastFrame < 1000 || ws.bufferedAmount > 32000) return;
+      lastFrame = performance.now();
+      encoding = true;
+      try {
+        const blob = await cameraJpeg(captureCameraImage(video), 192 * 1024);
+        const bytes = new Uint8Array(await blob.arrayBuffer());
+        if (!sampleSource && request === micRequest && ws.readyState === WebSocket.OPEN && ws.bufferedAmount <= 32000) {
+          ws.send(JSON.stringify({type: 'image.append', jpeg_b64: toBase64(bytes)}));
+        }
+      } catch {
+        if (request === micRequest) fail('无法读取摄像头画面，请检查设备后重新开始视频通话。');
+      } finally { encoding = false; }
+    }
+    worklet.port.onmessage = ({data}) => {
+      if (sampleSource || request !== micRequest || phase === 'connecting' || ws.readyState !== WebSocket.OPEN) return;
+      if (ws.bufferedAmount > 512000) return fail('网络传输太慢，请重新连接。');
+      ws.send(JSON.stringify({type: 'audio.append', pcm16_b64: toBase64(new Uint8Array(data))}));
+      sendFrame();
+    };
+    for (const track of stream.getAudioTracks()) track.onended = () => {
+      if (request !== micRequest) return;
+      muteVideoMic('麦克风已断开，可重新打开。');
+    };
+  }
+
+  function muteVideoMic(message) {
+    const wasEnabled = Boolean(microphone);
+    releaseMicrophone();
+    if (wasEnabled && socket?.readyState === WebSocket.OPEN) {
+      socket.send(JSON.stringify({type: 'microphone.set', enabled: false}));
+    }
+    note.textContent = message;
+    controls(); publish();
+  }
+
+  async function toggleVideoMic() {
+    if (!active || phase === 'connecting' || socket?.readyState !== WebSocket.OPEN) return;
+    if (microphone || requestingMic) return muteVideoMic('麦克风已静音。');
+    const request = ++micRequest;
+    requestingMic = true;
+    note.textContent = '正在打开麦克风…';
+    controls();
+    try {
+      const captured = await navigator.mediaDevices.getUserMedia({audio: audioConstraints, video: false});
+      if (request !== micRequest) { captured.getTracks().forEach(t => t.stop()); return; }
+      attachMicrophone(captured);
+      socket.send(JSON.stringify({type: 'microphone.set', enabled: true}));
+      requestingMic = false;
+      note.textContent = '麦克风已打开，可以随时说话。';
+      controls(); publish();
+    } catch {
+      if (request === micRequest) muteVideoMic('未能打开麦克风。请检查麦克风权限或输入设备，再点一次重试。');
+    }
+  }
+
   async function start() {
+    stopSample();
     const token = ++epoch;
     active = true;
     phase = 'connecting';
@@ -141,36 +299,55 @@ export function createCloudChat(container, {onChange}) {
       context = new AudioContext();
       await context.resume();
       if (token !== epoch) return;
-      const captured = await navigator.mediaDevices.getUserMedia({video: false,
-        audio: {echoCancellation: true, noiseSuppression: true, channelCount: 1}});
-      if (token !== epoch) { captured.getTracks().forEach(t => t.stop()); return; }
-      stream = captured;
       await context.audioWorklet.addModule(new URL('./pcm-worklet.js', import.meta.url));
       if (token !== epoch) return;
-      const ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws/classroom/duplex');
-      socket = ws;
-      worklet = new AudioWorkletNode(context, 'pcm-16k');
-      const gain = context.createGain();
-      gain.gain.value = 0;
-      context.createMediaStreamSource(stream).connect(worklet).connect(gain).connect(context.destination);
-      worklet.port.onmessage = ({data}) => {
-        if (token !== epoch || phase === 'connecting' || ws.readyState !== 1) return;
-        if (ws.bufferedAmount > 128000) return fail('网络传输太慢，请重新开麦。');
-        ws.send(JSON.stringify({type: 'audio.append', pcm16_b64: toBase64(new Uint8Array(data))}));
+      const captured = await navigator.mediaDevices.getUserMedia({
+        audio: false, video: {facingMode: 'user', width: {ideal: 960}, height: {ideal: 720}}
+      });
+      if (token !== epoch) { captured.getTracks().forEach(t => t.stop()); return; }
+      camera = captured;
+      for (const track of camera.getVideoTracks()) track.onended = () => {
+        if (token === epoch) fail('摄像头已断开，请重新连接后再试。');
       };
-      ws.onopen = () => { if (token === epoch) ws.send(JSON.stringify({type: 'session.start', confirm_self: consent.checked})); };
+      video.srcObject = camera;
+      await video.play();
+      if (token !== epoch) return;
+      const ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws/video-chat');
+      socket = ws;
+      ws.onopen = () => {
+        if (token !== epoch) return;
+        const event = {type: 'session.start', confirm_self: true, share_camera: true};
+        if (selectedVoice) event.voice = selectedVoice;
+        ws.send(JSON.stringify(event));
+      };
       ws.onmessage = e => { if (token === epoch) receive(JSON.parse(e.data)); };
-      ws.onclose = () => { if (token === epoch) fail('千问连接已结束，可以重新开麦。'); };
+      ws.onclose = () => { if (token === epoch) fail('千问连接已结束，可以重新接通。'); };
       ws.onerror = () => { if (token === epoch) fail('连接失败，请检查网络和模型配置。'); };
     } catch {
-      if (token === epoch) fail('麦克风或音频设备未就绪，请检查浏览器的麦克风权限。');
+      if (token === epoch) fail('未能接通，请检查摄像头权限和音频设备。');
     }
   }
-  mic.onclick = () => { if (active) { stop(); note.textContent = '麦克风已关闭。'; } else start(); };
-  consent.onchange = () => { if (!consent.checked && active) stop(); controls(); };
+  callButton.onclick = () => { if (active) { stop(); note.textContent = '通话已结束。'; } else start(); };
+  micButton.onclick = toggleVideoMic;
+  sampleButton.onclick = () => sampleController ? stopSample() : audition(voicePicker.value);
+  voicePicker.onchange = () => {
+    stopSample();
+    if (!active) {
+      selectedVoice = voicePicker.value;
+      controls();
+      if (!sampleButton.disabled) audition(selectedVoice);
+      return;
+    }
+    if (socket?.readyState !== WebSocket.OPEN || phase === 'connecting' || changingVoice) return;
+    prepareSampleContext().catch(() => {});
+    changingVoice = true;
+    controls();
+    note.textContent = '正在切换小猫的声音…';
+    socket.send(JSON.stringify({type: 'session.voice', voice: voicePicker.value}));
+  };
   window.addEventListener('focus', () => { if (open && !active) configure(); });
   return {
     open() { open = true; configure(); },
-    close() { open = false; stop(); turns = []; turnId = ''; consent.checked = false; },
+    close() { open = false; stop(); turns = []; turnId = ''; sampleContext?.close().catch(() => {}); sampleContext = null; },
   };
 }
