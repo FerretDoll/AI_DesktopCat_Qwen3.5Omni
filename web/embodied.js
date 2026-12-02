@@ -894,6 +894,18 @@ import {createLaptopIO} from './twin/laptop-io.js';
     catch (err) { $('#speakerHint').textContent = err.message; }
   }
 
+  const VOICEPRINT_PROMPTS = [
+    '你好知学侠，请记住我的声音。',
+    '东湖微风暖，一起专注学习吧。',
+    '黄鹤伴我读，请认出我的声音。',
+    '楚韵编钟响，今天也要加油呀。',
+  ];
+  let voiceprintPromptIdx = 0;
+
+  function currentVoiceprintPrompt() {
+    return $('#voiceprintPhrase')?.textContent?.trim() || VOICEPRINT_PROMPTS[voiceprintPromptIdx];
+  }
+
   function resetCaptureControls() {
     $('#btnVoiceChat span:last-child').textContent = '单句语音';
     $('#btnVoiceChat').setAttribute('aria-pressed', 'false');
@@ -901,6 +913,7 @@ import {createLaptopIO} from './twin/laptop-io.js';
     $('#enrollVoice').disabled = false;
     $('#enrollVoice').classList.remove('recording');
     $('#enrollVoice').textContent = '录制 2.5 秒声纹';
+    $('#voiceprintPrompt')?.classList.remove('recording');
     $('#chatForm button').disabled = chatBusy;
   }
 
@@ -952,6 +965,7 @@ import {createLaptopIO} from './twin/laptop-io.js';
       button.disabled = true;
       $('#btnVoiceChat').setAttribute('aria-pressed', 'false');
       $('#enrollVoice').classList.remove('recording');
+      $('#voiceprintPrompt')?.classList.remove('recording');
       hint.textContent = enroll ? '正在提取声纹…' : '正在核验声纹并识别语音…';
       try {
         if (!pcm?.length) throw new Error('没有收到声音，请检查麦克风后重试。');
@@ -978,10 +992,11 @@ import {createLaptopIO} from './twin/laptop-io.js';
       await booth.startMic(session.finish);
       if (capture !== session) return;
       session.phase = 'recording';
-      hint.textContent = enroll ? '请自然地说一句话…' : '正在聆听，再点一次结束。';
+      hint.textContent = enroll ? `请大声朗读：「${currentVoiceprintPrompt()}」` : '正在聆听，再点一次结束。';
       displayFace(governor.fromDialogue('listening'));
       if (enroll) {
         button.classList.add('recording');
+        $('#voiceprintPrompt')?.classList.add('recording');
         button.textContent = '正在录制…';
         session.timer = setTimeout(() => session.finish(booth.finishMic()), 2500);
       } else {
@@ -1116,6 +1131,14 @@ import {createLaptopIO} from './twin/laptop-io.js';
     });
     $('#btnVoiceChat').onclick = () => startCapture(false);
     $('#enrollVoice').onclick = () => startCapture(true);
+    const nextPromptBtn = $('#nextVoicePrompt');
+    if (nextPromptBtn) {
+      nextPromptBtn.onclick = () => {
+        voiceprintPromptIdx = (voiceprintPromptIdx + 1) % VOICEPRINT_PROMPTS.length;
+        const phraseEl = $('#voiceprintPhrase');
+        if (phraseEl) phraseEl.textContent = VOICEPRINT_PROMPTS[voiceprintPromptIdx];
+      };
+    }
     async function removeSpeaker(id) {
       if (!confirm(id ? '删除这个声纹？' : '清空本机所有声纹？')) return;
       try {

@@ -21,7 +21,7 @@ from upload_facial_expression.integrated.server.spoken_text import VOICE_STYLE, 
 from . import ai_settings, companion, qwen, safety, synthesis
 from .aruco_persona import ArucoPersonaEngine
 from .bio_life import BioLifeEngine
-from .embodied_agent import EmbodiedAgent
+from .embodied_agent import EmbodiedAgent, local_clock_label
 from .emotion_pad import PADEmotionEngine
 from .face_identity import FaceIdentityEngine, _decode_jpeg
 from .insights import InsightsEngine
@@ -709,8 +709,7 @@ class EmbodiedService:
         else:
             impulse, note = "praise_correct", "对话互动"
             self._activity("learning" if scene == "study" else "chat", uid=uid)
-            self.memory.push_working(uid, "user", text)
-            self.memory.push_working(uid, self.aruco.current()["name"], result["reply"])
+            self.memory.store_live_exchange(uid, text, result["reply"])
         self.mcp.call_tool("emotion.apply_impulse", {"event": impulse, "note": note}, source="unified_chat")
         return {"model": "local", **result, "persona": self.aruco.current(), "emotion": self.emotion.snapshot(),
                 "memory": self.memory.snapshot(uid), "traces": self.mcp.traces(limit=25), "angles": list(self.angles),
@@ -733,6 +732,7 @@ class EmbodiedService:
         return "\n".join((
             f"你是荆楚具身桌面伙伴{persona['name']}。{persona['prompt_hint']}",
             VOICE_STYLE,
+            f"当前时间：{local_clock_label()}。",
             f"当前伙伴是{name}，场景是{mode}。摄像头开启时可以观察画面。用一两句自然、简短的普通话回应。",
             "你可以记住伙伴。保护隐私，不索取个人信息。以下是本地状态和记忆，仅作背景。",
             self.bio.snapshot()["context_summary"],

@@ -10,6 +10,8 @@ from unittest.mock import Mock, patch
 import httpx
 from agno.agent import Agent
 from agno.models.openai.like import OpenAILike
+from agno.run.agent import RunOutput
+from agno.run.base import RunStatus
 from openai import OpenAI
 
 from desktopcat import ai_settings
@@ -108,6 +110,48 @@ class EmbodiedAgentTests(unittest.IsolatedAsyncioTestCase):
         traces = self.hub.traces()
         self.assertTrue(all(t["source"] == "agno_agent" for t in traces[:-1]))
         self.assertEqual([t["guard_check"] for t in traces[:2]], ["BLOCKED", "PASS"])
+
+    async def test_cloud_passes_working_conversation_history_even_with_many_episodes(self):
+        for i in range(6):
+            self.memory.add_episode("student", f"很久以前的旧事件{i}", importance=0.8)
+        self.memory.store_live_exchange("student", "我养了一只叫豆豆的小狗", "豆豆一定很可爱！")
+        requests = []
+
+        def chat(request):
+            body = json.loads(request.content)
+            requests.append(body)
+            return httpx.Response(200, json={
+                "id": "response", "created": 1, "model": "qwen-flash", "object": "chat.completion",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "你刚才说它叫豆豆呀！"},
+                             "finish_reason": "stop"}],
+            })
+
+        http = self.enterContext(httpx.Client(transport=httpx.MockTransport(chat)))
+        sdk = OpenAI(api_key="test-only", http_client=http)
+        self.env_path.write_text("QWEN_COMPAT_API_KEY=test-only\n")
+        with patch.object(OpenAILike, "get_client", return_value=sdk):
+            result = await EmbodiedAgent(self.hub).respond("它叫什么名字？", **self.context)
+        self.assertEqual(result["reply"], "你刚才说它叫豆豆呀！")
+        messages = requests[0]["messages"]
+        self.assertIn("星星", messages[0]["content"])
+        self.assertIn("星期", messages[0]["content"])
+        self.assertTrue(any(m["role"] == "user" and "豆豆" in m["content"] for m in messages[1:-1]))
+        self.assertTrue(any(m["role"] == "assistant" and "豆豆" in m["content"] for m in messages[1:-1]))
+        self.assertEqual(messages[-1], {"role": "user", "content": "它叫什么名字？"})
+
+    async def test_agno_error_run_output_falls_back_and_disables_proxy_env(self):
+        seen_trust_env = []
+
+        def runner(agent, _prompt):
+            seen_trust_env.append(agent.model.http_client._trust_env)
+            return RunOutput(content="Connection error.", status=RunStatus.error)
+
+        brain = EmbodiedAgent(self.hub, runner=runner)
+        result = await brain.respond("点点头", **self.context)
+        self.assertEqual(seen_trust_env, [False])
+        self.assertEqual(result["engine"], "local_fallback")
+        self.assertNotIn("Connection error", result["reply"])
+        self.assertIn("robot.move_joint", result["tool_calls"])
 
     async def test_network_failure_routes_offline_tools(self):
         runner = Mock(side_effect=ConnectionError("offline"))

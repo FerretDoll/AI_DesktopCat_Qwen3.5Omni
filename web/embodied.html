@@ -177,6 +177,11 @@
         </div>
         <div class="row-info"><span id="faceUserList"></span><span id="arucoStatus">等待文创卡片</span><button id="calibrate" class="ghost-btn">校准当前坐姿</button></div>
         <section class="feature"><h3>声纹身份与专注门禁</h3><p class="muted">首位录入者将成为主人。录入后，专注学习只接受主人的声音。</p>
+          <div class="voiceprint-prompt" id="voiceprintPrompt">
+            <span class="voiceprint-prompt-label">请照着朗读</span>
+            <q id="voiceprintPhrase">你好知学侠，请记住我的声音。</q>
+            <button type="button" id="nextVoicePrompt" class="text-btn">换一句</button>
+          </div>
           <div class="inline-form wrap"><input id="speakerName" maxlength="24" placeholder="声纹称呼" aria-label="声纹称呼"><label class="chk"><input id="speakerOwner" type="checkbox">设为主人</label><button id="enrollVoice" class="soft-btn">录制 2.5 秒声纹</button></div>
           <div class="row-info"><div id="speakers"></div><button id="clearSpeakers" class="text-btn">清空声纹</button></div><small id="speakerHint" role="status"></small>
         </section>

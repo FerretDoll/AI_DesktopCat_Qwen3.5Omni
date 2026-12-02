@@ -840,6 +840,38 @@ progress::-webkit-progress-value { background: var(--accent); border-radius: 8px
 .action-notice { display: block; margin-top: 5px; color: var(--accent); font-size: 12px; }
 .nav-tab.live::before { content: '●'; margin-right: .3em; color: var(--accent); }
 #voiceHint,#speakerHint { color: var(--muted); font-size: 12px; }
+.voiceprint-prompt {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  padding: 9px 12px;
+  border-radius: 10px;
+  background: var(--accent-soft);
+  border: 1px dashed color-mix(in srgb, var(--accent) 36%, transparent);
+  transition: border-color .2s ease, box-shadow .2s ease;
+}
+.voiceprint-prompt.recording {
+  border-style: solid;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent);
+}
+.voiceprint-prompt-label {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--accent);
+  background: var(--surface);
+  border-radius: 99px;
+  padding: 2px 8px;
+  flex-shrink: 0;
+}
+#voiceprintPhrase {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ink);
+  flex: 1 1 180px;
+  quotes: "「" "」";
+}
 #btnVoiceChat[aria-pressed="true"], .recording { animation: rec-pulse 1.4s ease-out infinite; }
 @keyframes rec-pulse { to { box-shadow: 0 0 0 9px transparent; } from { box-shadow: 0 0 0 0 color-mix(in srgb,var(--accent) 38%,transparent); } }
 .feature { padding: 15px; background: var(--surface); border: 1px solid var(--line); border-radius: 14px; display: grid; gap: 10px; min-width: 0; transition: box-shadow .3s var(--ease); }

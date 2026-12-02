@@ -4,13 +4,18 @@ import asyncio
 import json
 import re
 import threading
+from datetime import datetime
 from time import monotonic
 from urllib.parse import urlsplit
+
+import httpx
 
 from upload_facial_expression.integrated.server.spoken_text import NATURAL_SPEECH, spoken_text
 
 from agno.agent import Agent
+from agno.models.message import Message
 from agno.models.openai.like import OpenAILike
+from agno.run.base import RunStatus
 
 from . import ai_settings, companion, safety
 from .mcp_hub import EmbodiedMCPHub
@@ -32,6 +37,14 @@ _EXPRESSIONS = {"笑一个": "happy", "开心的表情": "happy", "开心表情"
 _FACES = {"happy": 5, "excited": 4, "thinking": 2, "listening": 1, "sleepy": 8}
 _SETTINGS = ("DASHSCOPE_COMPAT_BASE", "QWEN_COMPAT_API_KEY", "DASHSCOPE_API_KEY",
              "QWEN_EMBODIED_MODEL", "QWEN_TEXT_MODEL")
+
+
+_WEEKDAYS = ("星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日")
+
+
+def local_clock_label(now=None) -> str:
+    dt = (now or datetime.now()).astimezone()
+    return f"{dt.year}年{dt.month}月{dt.day}日 {_WEEKDAYS[dt.weekday()]} {dt:%H:%M}"
 
 
 def _memories(result):
@@ -122,26 +135,65 @@ class EmbodiedAgent:
 
     def _cloud(self, turn, text, user_name, persona, emotion, scene, timeout_s):
         recalled = turn.call("memory.recall", {"query": "", "top_k": 3}, context_only=True)
+        memories = _memories(recalled)
+        memory = getattr(self.hub, "memory_store", None)
+        working = memory.snapshot(turn.user_id).get("working", []) if memory is not None else []
+        recent_dialogue = []
+        history_messages = []
+        last_assistant = None
+        for row in working:
+            body = str(row.get("text") or "").strip()[:200]
+            if not body:
+                continue
+            is_user = row.get("role") in ("user", "child")
+            if not is_user and body == last_assistant:
+                continue
+            if not is_user:
+                last_assistant = body
+            recent_dialogue.append(f"{'用户' if is_user else '助手'}：{body}")
+            history_messages.append(Message(role="user" if is_user else "assistant", content=body))
+        now_label = local_clock_label()
         context = {
+            "当前时间": now_label,
             "角色": persona.get("name"), "人设": persona.get("prompt_hint"),
             "称呼": user_name, "场景": scene,
             "情绪": {k: emotion[k] for k in ("p", "a", "d", "label") if k in emotion},
-            "本地记忆": _memories(recalled), "用户说": text,
+            "本地记忆": memories,
+            "最近对话": recent_dialogue,
+            "用户说": text,
         }
-        agent = Agent(
-            model=OpenAILike(id=self.model, base_url=self.base_url, api_key=self.api_key,
-                             timeout=timeout_s, max_retries=0),
-            instructions=(NATURAL_SPEECH + "用适合儿童听的自然中文口语回答，一到两句话，不超过70字。"
-                          "根据请求用工具切换角色、做动作或读写当前用户的记忆。"
-                          "根据工具结果回答，只有执行成功才能说已完成。"),
-            tools=[turn.switch_persona, turn.move_joint, turn.play_expression,
-                   turn.remember_user_info, turn.recall_user_memory, turn.apply_emotion],
-            user_id=turn.user_id, telemetry=False,
+        mode_label = "专注学习" if scene == "study" else "自由陪伴"
+        memory_text = "；".join(memories) if memories else "暂无"
+        state_brief = (
+            f"【当前状态】当前时间：{now_label}；角色：{persona.get('name') or '知学侠'}；"
+            f"人设：{persona.get('prompt_hint') or ''}；"
+            f"当前伙伴称呼：{user_name}；场景：{mode_label}；"
+            f"当前情绪：{emotion.get('label', '平静')}；本地记忆：{memory_text}。"
         )
-        prompt = json.dumps(context, ensure_ascii=False)
-        if turn.cloud_closed.is_set() or monotonic() >= turn.deadline:
-            raise TimeoutError
-        output = self.runner(agent, prompt) if self.runner is not None else agent.run(prompt)
+        with httpx.Client(trust_env=False, timeout=timeout_s) as http_client:
+            agent = Agent(
+                model=OpenAILike(id=self.model, base_url=self.base_url, api_key=self.api_key,
+                                 timeout=timeout_s, max_retries=0, http_client=http_client),
+                instructions=(NATURAL_SPEECH + "用适合儿童听的自然中文口语回答，一到两句话，不超过70字。"
+                              "直接针对用户最新一句话自然作答，结合历史对话上下文，不要复读上一轮回复。"
+                              "根据请求用工具切换角色、做动作或读写当前用户的记忆。"
+                              "根据工具结果回答，只有执行成功才能说已完成。\n" + state_brief),
+                tools=[turn.switch_persona, turn.move_joint, turn.play_expression,
+                       turn.remember_user_info, turn.recall_user_memory, turn.apply_emotion],
+                user_id=turn.user_id, telemetry=False,
+            )
+            prompt = json.dumps(context, ensure_ascii=False)
+            if turn.cloud_closed.is_set() or monotonic() >= turn.deadline:
+                raise TimeoutError
+            if self.runner is not None:
+                output = self.runner(agent, prompt)
+            elif history_messages:
+                output = agent.run([*history_messages, Message(role="user", content=text)])
+            else:
+                output = agent.run(text)
+        status = getattr(output, "status", None)
+        if status in (RunStatus.error, RunStatus.cancelled) or str(status).lower() in ("error", "runstatus.error", "cancelled", "runstatus.cancelled"):
+            raise RuntimeError(str(getattr(output, "content", "") or "云端模型连接失败"))
         reply = getattr(output, "content", output)
         if not isinstance(reply, str) or not reply.strip():
             raise ValueError("模型没有返回可播报文本")

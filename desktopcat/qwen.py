@@ -595,12 +595,14 @@ class LiveTurn:
     response: str = ''
     voice: str = ''
     transcript: str = ''
+    partial: str = ''
     reply: str = ''
     done: bool = False
     interrupted: bool = False
     blocked: bool = False
     recorded: bool = False
     needs_redub: bool = False
+    asr_fallback: object = None
     audio: bytearray = field(default_factory=bytearray)
 
 
@@ -685,6 +687,10 @@ class VideoDuplexBridge(DuplexBridge):
         for task in self.identifications:
             task.cancel()
         await asyncio.gather(*self.identifications, return_exceptions=True)
+        for turn in self.turns.values():
+            if turn.asr_fallback:
+                turn.asr_fallback.cancel()
+                turn.asr_fallback = None
         self._reset_gate()
         self.turns.clear()
         await self.stop_narration()
@@ -850,6 +856,9 @@ class VideoDuplexBridge(DuplexBridge):
         # ASR completion and response.done are independently delivered by Omni.
         if turn.recorded or not turn.done or not turn.transcript:
             return
+        if turn.asr_fallback and turn.asr_fallback is not asyncio.current_task():
+            turn.asr_fallback.cancel()
+        turn.asr_fallback = None
         turn.recorded = True
         reply = spoken_text(turn.reply).strip()
         if not turn.blocked and reply:
@@ -870,6 +879,23 @@ class VideoDuplexBridge(DuplexBridge):
         turn.audio.clear()
         await self.emit({'type': 'response.done', 'response_id': turn.response})
 
+    async def _asr_timeout(self, turn):
+        try:
+            await asyncio.sleep(2.5)
+            if self._closing or turn.recorded or turn.transcript:
+                return
+            if turn.partial.strip():
+                await self._live_transcript(
+                    {'type': 'conversation.item.input_audio_transcription.completed',
+                     'item_id': turn.item, 'transcript': turn.partial.strip()},
+                    turn.item,
+                )
+            else:
+                turn.transcript = '[语音对话]'
+                await self._complete_live(turn)
+        except asyncio.CancelledError:
+            return
+
     async def _on_live_event(self, event, kind, response):
         item = event.get('item_id') or self.speech_item
         if kind == 'input_audio_buffer.speech_started':
@@ -879,6 +905,14 @@ class VideoDuplexBridge(DuplexBridge):
             self._turn(item)
         elif kind == 'input_audio_buffer.committed':
             self._turn(item)
+        elif kind == 'conversation.item.input_audio_transcription.delta':
+            turn = self._turn(item)
+            if isinstance(event.get('delta'), str):
+                turn.partial += event['delta']
+            else:
+                partial = (event.get('text') or '') + (event.get('stash') or '')
+                if partial:
+                    turn.partial = partial
         elif kind in ('conversation.item.input_audio_transcription.completed',
                       'conversation.item.input_audio_transcription.failed'):
             await self._live_transcript(event, item)
@@ -890,14 +924,20 @@ class VideoDuplexBridge(DuplexBridge):
 
     async def _live_transcript(self, event, item):
         if not item:
-            item = next((t.item for t in self.turns.values() if not t.transcript), '')
+            item = next((t.item for t in reversed(self.turns.values())
+                         if not t.transcript and not t.recorded), '')
         turn = self._turn(item)
-        text = (event.get('transcript') or event.get('text') or '').strip()
+        if turn.asr_fallback and turn.asr_fallback is not asyncio.current_task():
+            turn.asr_fallback.cancel()
+        turn.asr_fallback = None
+        text = (event.get('transcript') or event.get('text') or turn.partial or '').strip()
         if turn.transcript:
             return
         if not text:
             turn.blocked = True
             turn.transcript = '[未听清]'
+            if turn.response and self.active_response == turn.response:
+                await self._send({'type': 'response.cancel'})
             await self.emit({'type': 'voice.notice', 'message': '这一句没有听清，请再说一次。'})
             await self._complete_live(turn)
             return
@@ -920,7 +960,11 @@ class VideoDuplexBridge(DuplexBridge):
     async def _live_response(self, event, kind, response):
         turn = next((t for t in self.turns.values() if t.response == response), None)
         if turn is None:
-            turn = next((t for t in self.turns.values() if not t.response), None)
+            turn = next((t for t in reversed(self.turns.values())
+                         if not t.response and not t.interrupted and not t.recorded), None)
+            if turn is None:
+                turn = next((t for t in reversed(self.turns.values())
+                             if not t.response and not t.recorded), None)
             if turn is None:
                 turn = self._turn('')
             turn.response, turn.voice = response, self.settings.voice
@@ -948,6 +992,8 @@ class VideoDuplexBridge(DuplexBridge):
             turn.needs_redub |= '喵' in turn.reply
             turn.done = True
             await self._complete_live(turn)
+            if not turn.recorded and not turn.transcript and turn.asr_fallback is None:
+                turn.asr_fallback = asyncio.create_task(self._asr_timeout(turn))
             return
         if turn.blocked or turn.recorded:
             return
@@ -1195,7 +1241,8 @@ async def realtime_ws(request):
         from .embodied import EMBODIED_SERVICE
         service = request.app.get(EMBODIED_SERVICE)
         bridge = VideoDuplexBridge(socket, settings, embodied_service=service)
-        if service and service.active_voice in bridge.voices:
+        if service and service.active_voice in bridge.voices and (
+                service.active_voice not in CHILD_VOICES or not settings.ready or settings.tts_url):
             bridge.settings = bridge.with_voice(service.active_voice)
     else:
         bridge = DuplexBridge(socket, settings)

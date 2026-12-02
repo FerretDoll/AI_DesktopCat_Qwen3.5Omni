@@ -260,6 +260,28 @@ class EmbodiedLiveTests(unittest.IsolatedAsyncioTestCase):
             await self.until('response.done')
         self.assertEqual(self.service.memory.snapshot('guest')['counts'], dict(core=0, episodic=0, working=0))
 
+    async def test_paused_speech_binds_response_to_latest_turn_and_delivers_audio(self):
+        await self.start()
+        peer = self.peer.socket
+        await peer.send_json({'type': 'input_audio_buffer.speech_started', 'item_id': 'u1'})
+        await peer.send_json({'type': 'conversation.item.input_audio_transcription.completed',
+                              'item_id': 'u1', 'transcript': '你好呀'})
+        await self.until('embodied.update')
+        await peer.send_json({'type': 'input_audio_buffer.speech_started', 'item_id': 'u2'})
+        await peer.send_json({'type': 'conversation.item.input_audio_transcription.completed',
+                              'item_id': 'u2', 'transcript': '我们一起玩吧'})
+        await self.until('embodied.update')
+        await peer.send_json({'type': 'response.created', 'response': {'id': 'r2'}})
+        await peer.send_json({'type': 'response.audio.delta', 'response_id': 'r2',
+                              'delta': base64.b64encode(b'\x02\x00' * 40).decode()})
+        await peer.send_json({'type': 'response.audio_transcript.done', 'response_id': 'r2', 'transcript': '好呀！'})
+        await peer.send_json({'type': 'response.done', 'response': {'id': 'r2', 'status': 'completed'}})
+        recorded = await self.until('embodied.update')
+        self.assertEqual(recorded['item_id'], 'u2')
+        chunk = await self.until('response.audio.delta')
+        self.assertEqual(base64.b64decode(chunk['delta']), b'\x02\x00' * 40)
+        await self.until('response.done')
+
     async def test_omni_tts_accepts_punctuation_returns_selected_voice_wav(self):
         raw = b'\x01\x00' * 100
         async def peer(request):
