@@ -1,0 +1,374 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>知途慧伴 · 楚灵智造</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/static/embodied.css">
+  <script defer src="/static/twin/firmware-motion.js"></script>
+  <script defer src="/static/twin.js"></script>
+  <script defer src="/static/twin-backdrop.js"></script>
+  <script defer src="/static/memory-graph.js"></script>
+  <script defer src="/static/insights-charts.js"></script>
+  <script type="module" src="/static/embodied.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-seal" aria-hidden="true">楚</span>
+      <h1>知途慧伴 · 楚灵智造</h1>
+    </div>
+
+    <div class="top-tools">
+      <div class="scene-switch" role="radiogroup" aria-label="场景模式">
+        <button type="button" class="scene-btn active" role="radio" data-scene="companion" aria-checked="true">自由陪伴</button>
+        <button type="button" class="scene-btn" role="radio" data-scene="study" aria-checked="false">专注学习</button>
+      </div>
+      <button type="button" id="btnSound" class="icon-pill active" aria-pressed="true" title="切换伴侣语音播报">语音播报</button>
+      <button type="button" id="btnSettings" class="icon-pill link-pill" aria-haspopup="dialog" aria-controls="settingsDialog">AI 模型设置</button>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <!-- 左侧常驻 3D 具身数字孪生舞台 -->
+    <section class="card stage-card" aria-label="3D 具身数字孪生">
+      <div class="stage-head">
+        <div>
+          <div class="stage-title-row">
+            <h2 id="personaTitle">知学侠 · 萌猫</h2>
+            <span id="userTag" class="meta-tag">访客</span>
+          </div>
+          <p id="personaSub" class="muted">一芯百壳 · 荆楚文创具身伴学终端</p>
+        </div>
+        <div class="stage-btns">
+          <button id="btnCenter" type="button" class="ghost-btn">回中</button>
+          <button id="btnResetView" type="button" class="ghost-btn">复位视角</button>
+        </div>
+      </div>
+
+      <div class="twin-viewport">
+        <canvas id="backdropCanvas" aria-hidden="true"></canvas>
+        <canvas id="embodiedTwin" aria-label="知学侠三维换肤模型，拖动可环视"></canvas>
+        <canvas id="twinDisplay" width="240" height="284" hidden></canvas>
+        <div class="viewport-meta">
+          <span id="poseSourceBadge" class="float-chip">笔记本孪生</span>
+          <span id="angleHud" class="float-chip mono">L 90° · R 90° · Y 90° · P 90°</span>
+          <div id="thoughtCloud" hidden></div>
+        </div>
+      </div>
+      <div class="stage-footer">
+        <div class="backdrops" aria-label="舞台布景">
+          <button data-backdrop="studio" aria-pressed="true">暖雅书桌</button><button data-backdrop="garden">东湖花园</button><button data-backdrop="snow">冬日雪地</button><button data-backdrop="sunset">黄鹤晚霞</button><button data-backdrop="night">星夜书房</button>
+        </div>
+        <div class="speech-card" aria-live="polite">
+          <div class="speech-head">
+            <span id="speechTag" class="speech-tag">实时回应</span>
+            <span id="equalizer" aria-hidden="true"><i></i><i></i><i></i><i></i></span><span id="voiceState" class="voice-state">千问在线语音就绪</span>
+          </div>
+          <p id="speechText">我在这里。今天想一起探索什么？</p>
+        </div>
+      </div>
+
+      <div class="vitals">
+        <span><b id="batteryLabel">电量 —</b><progress id="batteryMeter" max="100" value="0" aria-label="电量"></progress></span>
+        <button class="vital-pill" id="weatherPill" title="获取当前位置天气">武汉 · 天气</button>
+        <span id="bondBadge">Lv.1 萌芽小猫</span>
+        <details id="lifeControls"><summary>照料</summary><div class="care-panel">
+          <button data-battery="feed">喂食充电</button><button data-battery="low">模拟低电</button>
+          <label>天气 <select id="weatherMode"><option value="live">实况</option><option value="cold">寒潮</option><option value="hot">酷暑</option><option value="rain">下雨</option></select></label>
+        </div></details>
+      </div>
+      <div class="persona-dock" aria-label="一芯百壳文创换魂">
+        <span class="dock-label">文创角色</span>
+        <div class="persona-pills">
+          <button type="button" class="ip-btn active" data-persona="0">知学侠萌猫</button>
+          <button type="button" class="ip-btn" data-persona="1">黄鹤灵伴</button>
+          <button type="button" class="ip-btn" data-persona="2">长江江豚</button>
+          <button type="button" class="ip-btn" data-persona="3">楚韵编钟</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- 右侧统一工作区 -->
+    <section class="card deck-card">
+    <nav class="main-tabs" role="tablist" aria-label="核心工作区">
+      <button type="button" class="nav-tab active" data-view="chat" role="tab" aria-selected="true">互动对话</button>
+      <button type="button" class="nav-tab" data-view="vision" role="tab" aria-selected="false">视觉感知</button>
+      <button type="button" class="nav-tab" data-view="growth" role="tab" aria-selected="false">成长与家长</button>
+      <button type="button" class="nav-tab" data-view="cognition" role="tab" aria-selected="false">情感与记忆</button>
+      <button type="button" class="nav-tab" data-view="hardware" role="tab" aria-selected="false">硬件调试</button>
+    </nav>
+      <!-- 工作区 1：互动对话 -->
+      <div id="view-chat" role="tabpanel" class="deck-view active">
+        <div class="view-head"><h2>互动对话</h2></div>
+        <section id="dialogue" class="chat-pane" aria-label="互动对话">
+          <div class="call-row dialogue-toolbar">
+            <label for="callVoice">统一音色</label>
+            <select id="callVoice" disabled><option>正在读取音色…</option></select>
+            <button id="voicePreview" type="button" class="soft-btn" disabled>试听</button>
+            <span id="callStatus" class="status-badge" role="status">正在读取实时配置…</span>
+          </div>
+          <div id="callStrip" class="call-preview" aria-hidden="true">
+            <video id="callPreview" autoplay muted playsinline aria-label="本机摄像头镜像预览"></video>
+          </div>
+          <div id="chatLog" class="chat-log" role="log" aria-label="对话记录"></div>
+          <div class="call-row">
+            <button id="callButton" type="button" class="primary-btn" aria-pressed="false" disabled>开启实时对话</button>
+            <button id="callMic" type="button" class="ghost-btn" aria-pressed="false" hidden><span class="mic-label">静音麦克风</span></button>
+            <button id="callCamera" type="button" class="ghost-btn" aria-controls="callStrip" aria-expanded="false">开启视频画面</button>
+            <button id="btnVoiceChat" type="button" class="soft-btn" aria-pressed="false"><span>单句语音</span></button>
+          </div>
+          <small id="voiceHint" role="status">仅供成人本人使用。实时对话将向千问发送声音，开启画面后也会共享视频。</small>
+          <form id="chatForm" class="chat-bar">
+            <input id="chatInput" type="text" maxlength="200" aria-label="文字对话" placeholder="输入消息…" autocomplete="off">
+            <button type="submit" class="primary-btn">发送</button>
+          </form>
+        </section>
+      </div>
+
+      <!-- 工作区 2：视觉感知（手势 ⇄ 人脸 + 录入 + ArUco + 学习模式护眼） -->
+      <div id="view-vision" role="tabpanel" class="deck-view" hidden>
+        <div class="view-head">
+          <div>
+            <h2>视觉感知</h2>
+            <p class="muted">摄像头画面在本机识别。</p>
+          </div>
+          <div class="head-right">
+            <span id="postureBadge" class="status-badge">护眼与门禁 · 专注模式生效</span>
+            <button id="btnCamera" type="button" class="primary-btn">开启摄像头</button>
+          </div>
+        </div>
+
+        <div id="introBanner" hidden role="status">遇见新朋友了。在互动对话里告诉我你的名字，我会记住你的脸和这次相遇。</div>
+        <div class="camera-stage">
+          <video id="camVideo" autoplay muted playsinline></video>
+          <canvas id="visionCanvas" width="640" height="360"></canvas>
+          <div id="camEmpty" class="cam-empty">开启摄像头，查看镜像预览。</div>
+          <div id="camLegend" class="cam-legend">摄像头未开启</div>
+        </div>
+
+        <div class="vision-bar">
+          <div class="v-group">
+            <span class="field-label">追踪模式</span>
+            <div class="segmented" role="radiogroup" aria-label="追踪模式">
+              <button type="button" class="seg-btn active" role="radio" data-track="hand" aria-checked="true">手势跟随</button>
+              <button type="button" class="seg-btn" role="radio" data-track="face" aria-checked="false">人脸识别</button>
+              <button type="button" class="seg-btn" role="radio" data-track="off" aria-checked="false">关闭</button>
+            </div>
+          </div>
+
+          <div class="v-group">
+            <span class="field-label">并发能力</span>
+            <div class="check-row">
+              <label class="chk"><input id="chkAruco" type="checkbox" checked><span>ArUco 文创换魂</span></label>
+              <label class="chk"><input id="chkPosture" type="checkbox"><span>学习护眼守护</span></label>
+            </div>
+          </div>
+
+          <div class="v-group enroll-group">
+            <span class="field-label">端侧人脸录入（<span id="faceBackend">haar+lbph</span> · <span id="faceUserCount">0人</span>）</span>
+            <div class="inline-form">
+              <input id="faceNameInput" type="text" maxlength="16" aria-label="人脸称呼" placeholder="输入称呼">
+              <button id="btnEnrollFace" type="button" class="soft-btn">记住眼前人脸</button>
+              <button id="btnClearFaces" type="button" class="ghost-btn danger-text">忘记</button>
+            </div>
+          </div>
+        </div>
+        <div class="row-info"><span id="faceUserList"></span><span id="arucoStatus">等待文创卡片</span><button id="calibrate" class="ghost-btn">校准当前坐姿</button></div>
+        <section class="feature"><h3>声纹身份与专注门禁</h3><p class="muted">首位录入者将成为主人。录入后，专注学习只接受主人的声音。</p>
+          <div class="inline-form wrap"><input id="speakerName" maxlength="24" placeholder="声纹称呼" aria-label="声纹称呼"><label class="chk"><input id="speakerOwner" type="checkbox">设为主人</label><button id="enrollVoice" class="soft-btn">录制 2.5 秒声纹</button></div>
+          <div class="row-info"><div id="speakers"></div><button id="clearSpeakers" class="text-btn">清空声纹</button></div><small id="speakerHint" role="status"></small>
+        </section>
+        <section class="feature" id="focusSuite"><h3>专注白噪音 &amp; 番茄钟</h3>
+          <div class="row-info"><div class="segmented" aria-label="专注白噪音"><button class="seg-btn active" data-noise="off">关闭</button><button class="seg-btn" data-noise="rain">细雨</button><button class="seg-btn" data-noise="breeze">微风</button></div>
+          <div class="call-row"><output id="timerDisplay">25:00</output><select id="timerMinutes" aria-label="专注时长"><option value="25">25 分钟</option><option value="1">1 分钟演示</option></select><button class="soft-btn" id="timerStart">开始</button><button class="ghost-btn" id="timerReset">重置</button></div></div>
+        </section>
+      </div>
+
+      <div id="view-growth" role="tabpanel" class="deck-view" hidden>
+        <div class="view-head"><div><h2>成长与家长</h2><p id="insightStatus" class="muted" role="status">本机记录的陪伴足迹</p></div>
+          <button id="demoHistory" class="soft-chip" type="button" aria-label="显示历史演示基线" aria-pressed="false" disabled>仅看今日实时</button>
+        </div>
+        <div class="metrics">
+          <div>相识天数<b id="daysTogether">—</b></div><div>连续打卡<b id="streakDays">—</b></div>
+          <div>羁绊进化<b id="bondLevel">—</b><progress id="bondProgress" max="100" value="0" aria-label="羁绊经验"></progress></div>
+          <div>坐姿良好率<b id="postureRate">—</b></div>
+        </div>
+        <figure class="portrait"><figcaption>机器人眼里的主人</figcaption><blockquote id="ownerQuote">正在翻阅相处的记忆…</blockquote></figure>
+        <div class="chart-pair"><section class="feature"><h3>84 天陪伴热力图</h3><div id="heatmap"></div></section>
+        <section class="feature"><h3>六维成长雷达</h3><svg id="growthRadar" aria-label="本周与上周成长积分"></svg></section></div>
+        <section class="feature"><h3>家长守护 · 今日</h3><p id="parentHeadline" class="muted"></p><div id="hourlyFocus"></div><ol id="parentTimeline"></ol>
+          <div><button class="ghost-btn danger-text" id="clearLocal">清空本地数据</button></div></section>
+      </div>
+
+      <!-- 工作区 3：情感、三层记忆与 Embodied-MCP 协议 -->
+      <div id="view-cognition" role="tabpanel" class="deck-view" hidden>
+        <div class="view-head">
+          <div>
+            <h2>情感与记忆</h2>
+            <p class="muted">查看伙伴当下的感受，以及它记住的点滴。</p>
+          </div>
+          <div class="head-right">
+            <button id="btnLimitDemo" type="button" class="soft-chip danger">演练 CH3=120° 限位拦截</button>
+          </div>
+        </div>
+
+        <button class="graph-hero" id="openGraph" aria-haspopup="dialog"><span>打开交互式记忆网络图谱</span><span aria-hidden="true">↗</span></button>
+        <div class="cog-top">
+          <!-- 左上：PAD 情绪雷达 -->
+          <div class="sub-card">
+            <div class="sub-head">
+              <strong>PAD 三维情感引擎</strong>
+              <span id="padLabel" class="accent-text">平静惬意</span>
+            </div>
+            <div class="pad-body">
+              <svg id="padRadar" viewBox="0 0 210 185" aria-label="PAD三维情绪雷达图"></svg>
+              <div class="pad-bars">
+                <div class="bar-item"><span>P 愉悦</span><div class="bar"><i id="barP"></i></div><b id="valP" class="mono">0.15</b></div>
+                <div class="bar-item"><span>A 激活</span><div class="bar"><i id="barA"></i></div><b id="valA" class="mono">0.05</b></div>
+                <div class="bar-item"><span>D 支配</span><div class="bar"><i id="barD"></i></div><b id="valD" class="mono">0.10</b></div>
+                <div class="emo-row">
+                  <button type="button" class="mini-chip" data-emo="praise_correct">开心</button>
+                  <button type="button" class="mini-chip" data-emo="posture_alert">关切</button>
+                  <button type="button" class="mini-chip" data-emo="privacy_guard">严肃</button>
+                  <button type="button" class="mini-chip" data-emo="idle_decay">犯困</button>
+                  <button type="button" class="mini-chip" data-emo="reset">稳态</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 右上：Embodied-MCP 实时追踪流 -->
+          <div class="sub-card">
+            <div class="sub-head">
+              <strong>Embodied-MCP 追踪流（<span id="mcpToolCount">8</span> 工具）</strong>
+              <button id="btnClearTraces" type="button" class="text-btn">清空</button>
+            </div>
+            <div id="mcpStream" class="mcp-stream" aria-live="polite"></div>
+          </div>
+        </div>
+
+        <!-- 下半区：三层本地记忆库 -->
+        <div class="sub-card mem-card">
+          <div class="sub-head">
+            <strong>三层本地记忆库（SQLite FTS5）</strong>
+            <div class="mem-actions">
+              <input id="memInput" type="text" maxlength="100" aria-label="记忆内容或搜索词" placeholder="写下记忆，或输入搜索词">
+              <button id="btnMemAdd" type="button" class="soft-btn">记住</button>
+              <button id="btnMemRecall" type="button" class="soft-btn">召回</button>
+              <button id="btnMemClear" type="button" class="ghost-btn danger-text">一键遗忘</button>
+            </div>
+          </div>
+          <div id="memRecallBar" class="recall-bar" hidden></div>
+          <div class="mem-tiers">
+            <div class="tier">
+              <h4>Core 核心画像 <span id="cntCore">0</span></h4>
+              <ul id="listCore" class="mem-list"></ul>
+            </div>
+            <div class="tier">
+              <h4>Episodic 互动事件 <span id="cntEpisodic">0</span></h4>
+              <ul id="listEpisodic" class="mem-list"></ul>
+            </div>
+            <div class="tier">
+              <h4>Working 当前上下文 <span id="cntWorking">0</span></h4>
+              <ul id="listWorking" class="mem-list"></ul>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 工作区 4：硬件调试（整合四路舵机、8组表情与 USB 串口） -->
+      <div id="view-hardware" role="tabpanel" class="deck-view" hidden>
+        <div class="view-head">
+          <div>
+            <h2>硬件调试</h2>
+            <p class="muted">CH0 左耳(D9/GPIO8) · CH1 右耳(D6/GPIO43) · CH2 转头(D7/GPIO44) · CH3 点头(D3/GPIO4)</p>
+          </div>
+          <div class="head-right">
+            <a class="ghost-btn link-btn" href="/hardware/3Dprint.3mf" download>下载 3Dprint.3mf</a>
+          </div>
+        </div>
+
+        <div class="hw-grid">
+          <div class="sub-card">
+            <div class="sub-head">
+              <strong>四路 PWM 关节精细控制（±2°）</strong>
+              <button id="btnHwCenter" type="button" class="text-btn">四路回中 90°</button>
+            </div>
+            <div class="call-row"><button class="ghost-btn" data-pose="listen">侧耳听</button><button class="ghost-btn" data-pose="nod">轻点头</button></div>
+            <div id="servoControls" class="servo-list"></div>
+          </div>
+
+          <div class="hw-right">
+            <div class="sub-card">
+              <div class="sub-head">
+                <strong>ST7789 固件表情动画（8 组）</strong>
+                <span class="muted">240×284 · LittleFS</span>
+              </div>
+              <div class="face-grid">
+                <button type="button" class="soft-btn" data-face="1">1 眨眼待机</button>
+                <button type="button" class="soft-btn" data-face="2">2 好奇思考</button>
+                <button type="button" class="soft-btn" data-face="3">3 柔和环顾</button>
+                <button type="button" class="soft-btn" data-face="4">4 惊讶亮眼</button>
+                <button type="button" class="soft-btn" data-face="5">5 开心大笑</button>
+                <button type="button" class="soft-btn" data-face="6">6 委屈哭泣</button>
+                <button type="button" class="soft-btn" data-face="7">7 严肃守护</button>
+                <button type="button" class="soft-btn" data-face="8">8 犯困无聊</button>
+              </div>
+            </div>
+
+            <div class="sub-card">
+              <div class="sub-head">
+                <strong>USB 实机串口连接</strong>
+                <span id="usbState" class="muted" role="status">未连接（当前为本地预演）</span>
+              </div>
+              <div class="inline-form">
+                <select id="usbPortSelect"><option value="">点击刷新查找串口…</option></select>
+                <button id="btnUsbRefresh" type="button" class="soft-btn">刷新</button>
+                <button id="btnUsbConnect" type="button" class="primary-btn" disabled>连接</button>
+                <button id="btnUsbDisconnect" type="button" class="ghost-btn" disabled>断开</button>
+              </div>
+              <small id="usbCommandStatus" role="status"></small>
+            </div>
+
+            <div class="sub-card">
+              <div class="sub-head"><strong>麦克风与扬声器测试</strong><span id="audioDevice" class="muted">笔记本</span></div>
+              <div class="call-row">
+                <button id="micStart" type="button" class="soft-btn">开始测音量</button>
+                <button id="tone" type="button" class="soft-btn">播放测试音</button>
+              </div>
+              <div class="bar" role="presentation"><i id="level"></i></div>
+              <p id="micMeta" class="muted" role="status">对麦克风说话，可以查看输入电平。</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+  <dialog id="graphDialog" aria-labelledby="graphTitle">
+    <header><div><h2 id="graphTitle">记忆网络图谱</h2><p>拖动节点或画布，滚轮缩放。点选节点阅读记忆。</p></div><div class="call-row"><button id="resetGraph">复位视角</button><button id="closeGraph" autofocus>关闭</button></div></header>
+    <div class="graph-body"><canvas id="memoryGraph" aria-label="交互式记忆网络"></canvas><aside class="graph-detail">
+      <label for="nodeSelect">记忆节点</label><select id="nodeSelect"></select>
+      <h3 id="nodeTitle">选择一个节点</h3><p id="nodeText"></p><dl><dt>层级</dt><dd id="nodeLayer">—</dd><dt>时间</dt><dd id="nodeTime">—</dd><dt>标签</dt><dd id="nodeTags">—</dd></dl></aside></div>
+    <footer class="graph-legend"><span>主人</span><span>伙伴</span><span>画像</span><span>事件</span><span>角色</span><span>主题</span></footer>
+  </dialog>
+  <dialog id="settingsDialog" aria-labelledby="settingsTitle">
+    <header class="settings-head">
+      <h2 id="settingsTitle">大模型设置</h2>
+      <button id="closeSettings" type="button" class="ghost-btn" autofocus>关闭</button>
+    </header>
+    <div class="settings-body">
+      <nav id="index" aria-label="设置分类"></nav>
+      <form id="form" autocomplete="off">
+        <div id="panels"></div>
+      </form>
+    </div>
+    <footer class="settings-foot">
+      <p id="feedback" role="status" class="muted"></p>
+      <button type="button" id="reload" class="ghost-btn" hidden>重新载入</button>
+      <button type="submit" id="save" form="form" class="primary-btn" disabled>保存设置</button>
+    </footer>
+  </dialog>
+</body>
+</html>

@@ -113,19 +113,20 @@ class AISettingsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.change({'DASHSCOPE_COMPAT_BASE': '', 'QWEN_COMPAT_API_KEY': None})).status, 200)
 
     async def test_page_entry_points_and_cross_site_write_protection(self):
-        for route in ('/', '/hardware', '/settings'):
-            response = await self.client.get(route)
+        for route in ('/', '/embodied'):
+            response = await self.client.get(route, allow_redirects=False)
             self.assertEqual(response.status, 200, route)
-            html = await response.text()
-            self.assertIn(f'class="page-switch" data-page="{route}"', html)
-            self.assertIn('/static/page-switch.js', html)
-            self.assertIn('/static/page-switch.css', html)
-        redirect = await self.client.get('/video-chat', allow_redirects=False)
-        self.assertEqual(redirect.status, 302)
-        self.assertEqual(redirect.headers['Location'], '/?activity=video')
-        entry = await (await self.client.get(redirect.headers['Location'])).text()
-        for item in ('id="classTwin"', 'data-activity="video"', 'id="callMic"', 'id="callVoice"', 'id="voicePreview"'):
-            self.assertIn(item, entry)
+            entry = await response.text()
+            for item in ('知途慧伴 · 楚灵智造', 'id="embodiedTwin"', 'id="settingsDialog"',
+                         'id="callMic"', 'id="callVoice"', 'id="voicePreview"'):
+                self.assertIn(item, entry)
+            self.assertNotIn('target="_blank"', entry)
+        for route, target in (('/hardware', '/?tab=hardware'), ('/settings', '/?modal=settings'),
+                              ('/video-chat', '/?tab=chat&mode=video')):
+            redirect = await self.client.get(route, allow_redirects=False)
+            self.assertEqual(redirect.status, 302)
+            self.assertEqual(redirect.headers['Location'], target)
+            self.assertEqual(await (await self.client.get(target)).text(), entry)
         self.assertNotIn('千问演示', entry)
         self.assertNotIn('data-activity="cloud"', entry)
         voices = await (await self.client.get('/api/classroom/realtime/status')).json()

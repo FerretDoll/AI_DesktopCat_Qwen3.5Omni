@@ -288,10 +288,10 @@ class RealtimeFlowTests(unittest.IsolatedAsyncioTestCase):
         ws = await self.open_session(video=True)
         self.assertIn('不要写或念波浪号', self.fake.events[0]['session']['instructions'])
         for kind, field, value, expected in (
-            ('response.audio_transcript.delta', 'delta', '喵～数三', '喵数三'),
+            ('response.audio_transcript.delta', 'delta', '喵～数三', '数三'),
             ('response.audio_transcript.delta', 'delta', '〜', ''),
             ('response.audio_transcript.delta', 'delta', '五只~！', '到五只！'),
-            ('response.audio_transcript.done', 'transcript', '喵～数三〜五只~！', '喵数三到五只！'),
+            ('response.audio_transcript.done', 'transcript', '喵～数三〜五只~！', '数三到五只！'),
             ('response.text.delta', 'delta', '你好～', '你好'),
             ('response.text.done', 'text', '你好～', '你好'),
             ('conversation.item.input_audio_transcription.completed', 'transcript', '原话～', '原话～'),

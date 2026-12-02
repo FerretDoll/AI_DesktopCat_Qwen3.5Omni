@@ -185,6 +185,11 @@
         未测试
        </span>
       </div>
+      <div class="track-target" role="group" aria-label="追踪目标">
+       <span class="track-target-label">追踪目标</span>
+       <button type="button" data-sim="" id="trackHand" aria-pressed="true">手势（MediaPipe）</button>
+       <button type="button" data-sim="" id="trackFace" aria-pressed="false">人脸（端侧 LBPH）</button>
+      </div>
       <div class="row">
        <button data-sim="" id="detect">
         仅识别手部
@@ -197,7 +202,7 @@
        </button>
       </div>
       <p class="hint" id="trackingMeta">
-       先在摄像头画面中确认关键点，再开启跟随。使用电脑上的 MediaPipe，需安装可选依赖。
+       先选择追踪目标。手势使用电脑上的 MediaPipe；人脸使用端侧 LBPH。确认画面后再开启跟随。
       </p>
       <div class="review">
       </div>

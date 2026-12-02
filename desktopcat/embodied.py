@@ -1,0 +1,996 @@
+"""Unified Embodied AI HTTP & MCP controller (ArUco, Face/Hand, Posture, PAD, 3-Tier Memory)."""
+
+import asyncio
+import base64
+import io
+import logging
+import re
+import threading
+import time
+import wave
+from collections import OrderedDict
+from contextvars import ContextVar
+from pathlib import Path
+
+import aiohttp
+import numpy as np
+from aiohttp import web
+
+from upload_facial_expression.integrated.server.spoken_text import VOICE_STYLE, spoken_text
+
+from . import ai_settings, companion, qwen, safety, synthesis
+from .aruco_persona import ArucoPersonaEngine
+from .bio_life import BioLifeEngine
+from .embodied_agent import EmbodiedAgent
+from .emotion_pad import PADEmotionEngine
+from .face_identity import FaceIdentityEngine, _decode_jpeg
+from .insights import InsightsEngine
+from .local_media import LocalSpeech, binary_field
+from .mcp_hub import EmbodiedMCPHub
+from .memory_store import LocalMemoryStore
+from .posture_guard import PostureGuardEngine
+from .proactive import ProactiveEngine
+from .voiceprint import VoiceprintEngine, pcm_from_wav_or_raw
+
+ROOT = Path(__file__).resolve().parents[1]
+log = logging.getLogger(__name__)
+
+def _clamp(val, low, high):
+    return max(low, min(high, val))
+
+
+_PENDING_FACE_S = 60.0
+_INTRO_NAME = re.compile(
+    r"(?:我叫|我的名字是|我名字是|名字是|请叫我|叫我|称呼我为|称呼我|称呼是|我是|姓名)"
+)
+
+
+def _nickname_only_intro(text):
+    """Let a short nickname through. Phone, address, school and danger stay blocked."""
+    value = safety.normalize(text)
+    if not _INTRO_NAME.search(value):
+        return False
+    return safety.safety_redirect(_INTRO_NAME.sub("", value)) is None
+
+
+def _smooth_angles_from_hand(points, current_angles):
+    if not points:
+        return None
+    cx = sum(p[0] for p in points) / len(points)
+    cy = sum(p[1] for p in points) / len(points)
+    old_yaw, old_pitch = int(current_angles[0]), int(current_angles[1])
+    target_yaw = _clamp(round(90 - 80 * (cx - 0.5)), 50, 130)
+    target_pitch = _clamp(round(90 - 26 * (cy - 0.5)), 70, 96)
+    yaw = _clamp(round(0.65 * old_yaw + 0.35 * target_yaw), 50, 130)
+    pitch = _clamp(round(0.65 * old_pitch + 0.35 * target_pitch), 70, 96)
+    return {"yaw": yaw, "pitch": pitch, "center": [round(cx, 4), round(cy, 4)]}
+
+
+class _ServiceHub(EmbodiedMCPHub):
+    """Keep rejected input out of the shared trace and count privacy interventions."""
+
+    def __init__(self, record_block, **kwargs):
+        super().__init__(**kwargs)
+        self.record_block = record_block
+
+    def _execute(self, name, arguments):
+        data, check, summary = super()._execute(name, arguments)
+        if check == "BLOCKED" and (data.get("risk") == "privacy" or data.get("reason") == "privacy"):
+            self.record_block(arguments.get("user_id"))
+        return data, check, summary
+
+    def _record_trace(self, *, arguments, tool, guard_check, **fields):
+        if guard_check == "BLOCKED" and tool in {"safety.audit_input", "memory.remember"}:
+            arguments = {}
+        return super()._record_trace(arguments=arguments, tool=tool, guard_check=guard_check, **fields)
+
+    def record_voice_block(self):
+        self._record_trace(source="voiceprint_gate", tool="voiceprint.check_study_gate",
+                           arguments={}, guard_check="BLOCKED", ok=False, latency_ms=0,
+                           summary="专注模式仅接受主人语音")
+
+
+async def _json_object(request):
+    body = await request.json()
+    if not isinstance(body, dict):
+        raise ValueError("请求体必须为 JSON 对象")
+    return body
+
+
+def _voice_sample(body):
+    raw = binary_field(body.get("audio_b64"), 1_500_000)
+    rate = body.get("sample_rate", 16000)
+    if type(rate) is not int or not 8000 <= rate <= 96000:
+        raise ValueError("采样率须为 8000 至 96000 Hz 的整数")
+    if raw.startswith(b"RIFF"):
+        try:
+            with wave.open(io.BytesIO(raw)) as stream:
+                if not 8000 <= stream.getframerate() <= 192000:
+                    raise ValueError("WAV 采样率超出范围")
+            return pcm_from_wav_or_raw(raw, rate)
+        except (EOFError, wave.Error) as exc:
+            raise ValueError("无法解码 WAV 音频") from exc
+    if len(raw) % 2:
+        raise ValueError("PCM16 音频长度无效")
+    return pcm_from_wav_or_raw(raw, rate)
+
+
+class EmbodiedService:
+    """Connect local sensing, speech, memory and care events to the embodied agent."""
+
+    def __init__(self, device, *, memory_db=None, settings_file=None):
+        self.device = device
+        self.settings_file = Path(settings_file or ai_settings.ENV_PATH)
+        self.active_voice = self._configured_voice()
+        if memory_db is None:
+            db_dir = ROOT / "output"
+            db_dir.mkdir(parents=True, exist_ok=True)
+            memory_db = str(db_dir / "embodied_memory.db")
+        self.memory = LocalMemoryStore(memory_db)
+        self.aruco = ArucoPersonaEngine(confirm_frames=2, cooldown_s=1.2)
+        self.emotion = PADEmotionEngine()
+        self.face = FaceIdentityEngine()
+        self.posture = PostureGuardEngine()
+        self._vision_lock = threading.Lock()
+
+        self.angles = [90, 90, 90, 90]
+        self.expression = "happy"
+        self.active_user_id = "guest"
+        self.active_user_name = "访客"
+        self._last_reunion_at = {}
+        self._last_hand_impulse = 0.0
+        self._last_posture_minute = {}
+        self._tts_cache = OrderedDict()
+        self._companion = companion.Companion()
+        self._turn_user = ContextVar("embodied_turn_user", default=None)
+        self.voiceprint = VoiceprintEngine()
+        self._speech = LocalSpeech()
+        self.proactive = ProactiveEngine()
+        self.bio = BioLifeEngine()
+        self.insights = InsightsEngine(memory_store=self.memory, bio_life=self.bio,
+                                      emotion_engine=self.emotion, persona_engine=self.aruco)
+        self._last_stranger_crop = None
+        self._pending_stranger_face = None
+        self._pending_stranger_at = 0.0
+        self.mcp = _ServiceHub(
+            record_block=lambda uid: self._activity("privacy_blocked", uid=uid, category="safety", minutes=0),
+            memory_store=self.memory,
+            on_move_joint=self._mcp_move_joint,
+            on_expression=self._mcp_expression,
+            on_switch_persona=self._mcp_switch_persona,
+            on_emotion_impulse=self._mcp_emotion_impulse,
+            on_get_telemetry=self._mcp_telemetry,
+            on_feed=self._feed,
+        )
+        self.agent = EmbodiedAgent(self.mcp, companion_engine=self._companion)
+
+    def close(self):
+        self.memory.close()
+
+    def _mcp_move_joint(self, ch, angle):
+        self._activity("learning", minutes=0)
+        return self._move_joint(ch, angle)
+
+    def _activity(self, kind, *, uid=None, summary="", category="interaction", minutes=1):
+        self.insights.record_activity(uid or self._turn_user.get() or self.active_user_id,
+                                      kind=kind, summary=summary, category=category, minutes=minutes)
+
+    def _clear_pending_stranger(self):
+        self._pending_stranger_face = None
+        self._pending_stranger_at = 0.0
+        self._last_stranger_crop = None
+
+    def _lock_pending_stranger(self, crop, now):
+        self._pending_stranger_face = crop
+        self._pending_stranger_at = now
+        self._last_stranger_crop = crop
+
+    def _stranger_crop(self, jpeg_bytes, face_res):
+        image = _decode_jpeg(jpeg_bytes)
+        if image is None or not face_res.get("box"):
+            return None
+        height, width = image.shape[:2]
+        box = [round(n * size) for n, size in zip(face_res["box"], (width, height, width, height))]
+        return self.face._crop_face(image, box)
+
+    def _move_joint(self, ch, angle):
+        self.angles[ch] = angle
+        hardware_sent = False
+        if self.device and self.device.port and self.device.port.is_open:
+            try:
+                self.device.exchange(f"SERVO {ch} {angle}")
+                hardware_sent = True
+            except Exception as exc:
+                log.warning("USB servo sync skipped: %s", exc)
+        return {
+            "channel": ch,
+            "angle": angle,
+            "angles": list(self.angles),
+            "hardware_sent": hardware_sent,
+        }
+
+    def _feed(self):
+        self.bio.feed()
+        self._activity("feed")
+        self._bio_event(immediate=True)
+        return self.bio.snapshot()
+
+    def _mcp_expression(self, expression, action_id=None):
+        self.expression = expression
+        return {"expression": expression, "action_id": action_id, "applied": True}
+
+    def _mcp_switch_persona(self, persona_key):
+        persona = self.aruco.set_persona(persona_key)
+        self.expression = persona["expression"]
+        self.emotion.apply_event("persona_switch", note=f"切换为{persona['name']}")
+        self.memory.add_episode(
+            self._turn_user.get() or self.active_user_id,
+            f"切换文创角色为「{persona['name']}」（{persona['badge']}）",
+            category="persona",
+            tags=(persona["slug"], persona["name"]),
+            importance=0.75,
+        )
+        self._activity("persona", summary=persona["name"], category="culture")
+        return persona
+
+    def _mcp_emotion_impulse(self, event, note=""):
+        snap = self.emotion.apply_event(event, note=note)
+        self.expression = snap["expression"]
+        return snap
+
+    def _mcp_telemetry(self):
+        return {
+            "persona": self.aruco.current(),
+            "emotion": self.emotion.snapshot(),
+            "angles": list(self.angles),
+            "expression": self.expression,
+            "active_user": {"user_id": self.active_user_id, "name": self.active_user_name},
+            "face_backend": self.face.backend,
+            "memory_counts": self.memory.snapshot(self.active_user_id)["counts"],
+        }
+
+    def state_snapshot(self):
+        return {
+            "persona": self.aruco.current(),
+            "personas": self.aruco.list_personas(),
+            "emotion": self.emotion.snapshot(),
+            "memory": self.memory.snapshot(self.active_user_id),
+            "all_memory": self.memory.snapshot(),
+            "active_user": {"user_id": self.active_user_id, "name": self.active_user_name},
+            "face_users": self.face.list_users(),
+            "active_voice": self.active_voice,
+            "speakers": self.voiceprint.list_speakers(),
+            "awaiting_intro": self.proactive.is_awaiting_intro(),
+            "bio": self.bio.snapshot(),
+            "face_backend": self.face.backend,
+            "angles": list(self.angles),
+            "expression": self.expression,
+            "traces": self.mcp.traces(limit=25),
+            "mcp_tools": self.mcp.list_tools(),
+        }
+
+    def _process_vision_sync(self, jpeg_bytes, *, track, aruco_on, posture_on, yaw, pitch):
+        now = time.monotonic()
+        with self._vision_lock:
+            hand_points = []
+            hand_angles = None
+            face_res = None
+            aruco_res = None
+            posture_res = None
+            reunion_greeting = ""
+            proactive_event = None
+            recalled = []
+
+            if track == "hand":
+                try:
+                    hand_points = self.device.detect(jpeg_bytes) if self.device else []
+                except Exception as exc:
+                    log.warning("Hand detect unavailable: %s", exc)
+                    hand_points = []
+                if hand_points:
+                    hand_angles = _smooth_angles_from_hand(hand_points, (yaw, pitch))
+                    if hand_angles:
+                        self.angles[2] = hand_angles["yaw"]
+                        self.angles[3] = hand_angles["pitch"]
+                        if now - self._last_hand_impulse >= 4.0:
+                            self._last_hand_impulse = now
+                            self.mcp.call_tool(
+                                "emotion.apply_impulse",
+                                {"event": "hand_wave", "note": "手势跟随互动"},
+                                source="vision_hand",
+                            )
+            elif track == "face":
+                face_res = self.face.detect_and_track(
+                    jpeg_bytes, current_angles=(yaw, pitch), enable_follow=True
+                )
+                proactive_event = self.proactive.on_vision_face(face_res)
+                if face_res.get("detected") and not face_res.get("user_id"):
+                    crop = self._stranger_crop(jpeg_bytes, face_res)
+                    if proactive_event:
+                        if crop is not None:
+                            self._lock_pending_stranger(crop, now)
+                        self.active_user_id, self.active_user_name = "guest", "访客"
+                    elif self.proactive.is_awaiting_intro():
+                        stale = (self._pending_stranger_face is None
+                                 or now - self._pending_stranger_at > _PENDING_FACE_S)
+                        if stale and crop is not None:
+                            self._lock_pending_stranger(crop, now)
+                    elif crop is not None:
+                        self._lock_pending_stranger(crop, now)
+                    else:
+                        self._clear_pending_stranger()
+                elif face_res.get("user_id"):
+                    self.proactive.cancel_intro()
+                    self._clear_pending_stranger()
+                elif not self.proactive.is_awaiting_intro():
+                    self._clear_pending_stranger()
+                if face_res.get("angles"):
+                    self.angles[2] = face_res["angles"]["yaw"]
+                    self.angles[3] = face_res["angles"]["pitch"]
+                if face_res.get("confirmed") and face_res.get("user_id"):
+                    uid = face_res["user_id"]
+                    uname = face_res["name"]
+                    last_seen = self._last_reunion_at.get(uid, -999.0)
+                    switched_user = uid != self.active_user_id
+                    self.active_user_id = uid
+                    self.active_user_name = uname
+                    if switched_user or (now - last_seen >= 15.0):
+                        self._last_reunion_at[uid] = now
+                        self.mcp.call_tool(
+                            "emotion.apply_impulse",
+                            {"event": "face_reunion", "note": f"识别到{uname}"},
+                            source="vision_face",
+                        )
+                        recall_res = self.mcp.call_tool(
+                            "memory.recall",
+                            {"user_id": uid, "query": "", "top_k": 3},
+                            source="vision_face",
+                        )
+                        recalled = recall_res.get("data", {}).get("items", [])
+                        hint = ""
+                        for item in recalled:
+                            if item.get("tier") == "episodic" and item.get("summary"):
+                                hint = f" 我还记得：{item['summary']}"
+                                break
+                            if item.get("tier") == "core" and item.get("key") != "nickname":
+                                hint = f" 我记得你喜欢{item['value']}！"
+                                break
+                        reunion_greeting = f"欢迎回来，{uname}！{hint}"
+
+            if aruco_on:
+                aruco_res = self.aruco.detect_jpeg(jpeg_bytes, now=now)
+                if aruco_res.get("switched"):
+                    persona = aruco_res["persona"]
+                    self.mcp.call_tool(
+                        "robot.switch_persona",
+                        {"persona": persona["id"]},
+                        source="vision_aruco",
+                    )
+
+            if posture_on:
+                posture_res = self.posture.analyze_jpeg(jpeg_bytes, now=now)
+                if posture_res.get("alert_triggered"):
+                    self._activity("posture_alert", category="posture", minutes=0)
+                    msg = posture_res.get("message") or "请注意坐姿与用眼距离"
+                    self.mcp.call_tool(
+                        "emotion.apply_impulse",
+                        {"event": "posture_alert", "note": msg},
+                        source="posture_guard",
+                    )
+                    self.mcp.call_tool(
+                        "memory.remember",
+                        {"user_id": self.active_user_id, "summary": f"护眼守护触发：{msg}", "category": "posture"},
+                        source="posture_guard",
+                    )
+                elif (posture_res.get("metrics", {}).get("focus_seconds", 0) >= 60
+                      and now - self._last_posture_minute.get(self.active_user_id, -60) >= 60):
+                    self._activity("posture_good", category="posture")
+                    self._last_posture_minute[self.active_user_id] = now
+
+            return {
+                "track": track,
+                "hand_points": hand_points,
+                "hand_angles": hand_angles,
+                "face": face_res,
+                "aruco": aruco_res,
+                "posture": posture_res,
+                "persona": self.aruco.current(),
+                "emotion": self.emotion.snapshot(),
+                "active_user": {"user_id": self.active_user_id, "name": self.active_user_name},
+                "reunion_greeting": reunion_greeting,
+                "proactive_event": proactive_event,
+                "recalled_memories": recalled,
+                "angles": list(self.angles),
+                "traces": self.mcp.traces(limit=20),
+            }
+
+    # --- HTTP handlers ---
+
+    async def get_state(self, _request):
+        return web.json_response(self.state_snapshot())
+
+    async def post_vision(self, request):
+        jpeg = await request.read()
+        if not jpeg:
+            raise ValueError("图像载荷为空")
+        track = request.query.get("track", "hand")
+        if track not in {"hand", "face", "off"}:
+            track = "off"
+        aruco_on = request.query.get("aruco", "1") == "1"
+        posture_on = request.query.get("posture", "0") == "1"
+        yaw = int(request.query.get("yaw", self.angles[2]))
+        pitch = int(request.query.get("pitch", self.angles[3]))
+        result = await asyncio.to_thread(
+            self._process_vision_sync,
+            jpeg,
+            track=track,
+            aruco_on=aruco_on,
+            posture_on=posture_on,
+            yaw=yaw,
+            pitch=pitch,
+        )
+        return web.json_response(result)
+
+    async def post_persona(self, request):
+        body = await request.json()
+        persona_key = body.get("persona")
+        if persona_key is None:
+            raise ValueError("缺少 persona 参数")
+        outcome = self.mcp.call_tool("robot.switch_persona", {"persona": persona_key}, source="operator")
+        if not outcome["ok"]:
+            return web.json_response({"error": outcome.get("error", "切换失败")}, status=400)
+        return web.json_response({
+            "persona": outcome["data"],
+            "emotion": self.emotion.snapshot(),
+            "memory": self.memory.snapshot(self.active_user_id),
+            "traces": self.mcp.traces(limit=25),
+        })
+
+    async def get_emotion(self, _request):
+        return web.json_response(self.emotion.snapshot())
+
+    async def post_emotion_event(self, request):
+        body = await request.json()
+        event = str(body.get("event", "")).strip()
+        note = str(body.get("note", ""))
+        outcome = self.mcp.call_tool("emotion.apply_impulse", {"event": event, "note": note}, source="operator")
+        if not outcome["ok"]:
+            return web.json_response({"error": outcome.get("error", "情绪事件无效")}, status=400)
+        return web.json_response({"emotion": outcome["data"], "traces": self.mcp.traces(limit=25)})
+
+    async def get_memory(self, request):
+        uid = request.query.get("user_id")
+        if uid == "all":
+            uid = None
+        elif not uid:
+            uid = self.active_user_id
+        return web.json_response({
+            "user_id": uid or "all",
+            "active_user": {"user_id": self.active_user_id, "name": self.active_user_name},
+            "snapshot": self.memory.snapshot(uid),
+        })
+
+    async def post_memory(self, request):
+        body = await request.json()
+        uid = str(body.get("user_id") or self.active_user_id).strip()
+        if body.get("working_text"):
+            res = self.memory.push_working(uid, str(body.get("working_role", "user")), str(body["working_text"]))
+            if res.get("reason") == "privacy":
+                self._activity("privacy_blocked", uid=uid, category="safety", minutes=0)
+            return web.json_response({
+                "result": res,
+                "snapshot": self.memory.snapshot(uid),
+                "traces": self.mcp.traces(limit=25),
+            })
+        if body.get("consolidate"):
+            res = self.memory.consolidate_working(uid)
+            return web.json_response({"result": res, "snapshot": self.memory.snapshot(uid)})
+        args = {"user_id": uid}
+        for k in ("summary", "category", "key", "value", "importance"):
+            if body.get(k) is not None and body.get(k) != "":
+                args[k] = body[k]
+        outcome = self.mcp.call_tool("memory.remember", args, source="operator")
+        return web.json_response({
+            "ok": outcome["ok"],
+            "guard_check": outcome["guard_check"],
+            "result": outcome.get("data"),
+            "error": outcome.get("error"),
+            "snapshot": self.memory.snapshot(uid),
+            "traces": self.mcp.traces(limit=25),
+        })
+
+    async def post_memory_recall(self, request):
+        body = await request.json()
+        uid = str(body.get("user_id") or self.active_user_id).strip()
+        query = str(body.get("query", ""))
+        top_k = int(body.get("top_k", 5))
+        outcome = self.mcp.call_tool(
+            "memory.recall", {"user_id": uid, "query": query, "top_k": top_k}, source="operator"
+        )
+        return web.json_response({
+            "items": outcome.get("data", {}).get("items", []),
+            "traces": self.mcp.traces(limit=25),
+        })
+
+    async def delete_memory(self, request):
+        uid = request.query.get("user_id")
+        target = None if (not uid or uid == "all") else uid
+        res = self.memory.clear_user(target)
+        self.insights.clear_user(target)
+        return web.json_response({
+            "result": res,
+            "snapshot": self.memory.snapshot(self.active_user_id),
+        })
+
+    async def post_face_enroll(self, request):
+        body = await request.json()
+        name = str(body.get("name", "")).strip()
+        raw_frames = body.get("frames") or []
+        if not name:
+            raise ValueError("请先填写要录入的称呼（如：评委老师）")
+        if not raw_frames:
+            raise ValueError("未收到人脸采集帧，请先开启摄像头")
+        jpeg_frames = []
+        for item in raw_frames[:8]:
+            text = str(item)
+            if "," in text:
+                text = text.split(",", 1)[1]
+            jpeg_frames.append(base64.b64decode(text))
+        res = await asyncio.to_thread(self._enroll_face, name, jpeg_frames)
+        uid = res["user_id"]
+        self.memory.set_core(uid, "nickname", name)
+        self.memory.add_episode(uid, f"完成端侧离线人脸录入（样本 {res['samples']} 帧，未保存原始照片）", category="interaction", importance=0.8)
+        self.mcp.call_tool("emotion.apply_impulse", {"event": "face_reunion", "note": f"录入新朋友 {name}"}, source="vision_face")
+        return web.json_response({
+            **res,
+            "users": self.face.list_users(),
+            "active_user": {"user_id": uid, "name": name},
+            "memory": self.memory.snapshot(uid),
+            "emotion": self.emotion.snapshot(),
+            "traces": self.mcp.traces(limit=25),
+        })
+
+    def _enroll_face(self, name, frames):
+        with self._vision_lock:
+            result = self.face.enroll(name, frames)
+            self.active_user_id, self.active_user_name = result["user_id"], name
+            self.proactive.cancel_intro()
+            self._clear_pending_stranger()
+            return result
+
+    async def get_face_users(self, _request):
+        return web.json_response({
+            "backend": self.face.backend,
+            "users": self.face.list_users(),
+            "active_user": {"user_id": self.active_user_id, "name": self.active_user_name},
+        })
+
+    async def delete_face_users(self, request):
+        uid = request.query.get("user_id") or None
+        res = await asyncio.to_thread(self._delete_face, uid)
+        return web.json_response({
+            "result": res,
+            "users": self.face.list_users(),
+            "active_user": {"user_id": self.active_user_id, "name": self.active_user_name},
+        })
+
+    def _delete_face(self, uid):
+        with self._vision_lock:
+            result = self.face.delete_user(uid)
+            if uid is None or uid == self.active_user_id:
+                self.active_user_id, self.active_user_name = "guest", "访客"
+                self.proactive.cancel_intro()
+                self._clear_pending_stranger()
+            return result
+
+    async def post_posture_calibrate(self, request):
+        body = await request.json() if request.can_read_body else {}
+        if body.get("reset"):
+            self.posture.reset()
+            return web.json_response({"reset": True})
+        ratio = float(body.get("face_width_ratio", 0.25))
+        return web.json_response(self.posture.calibrate(ratio))
+
+    def _configured_voice(self):
+        values = ai_settings.read_values(self.settings_file, names=("CLASSROOM_REALTIME_VOICE", "QWEN_TTS_VOICE"))
+        return values["CLASSROOM_REALTIME_VOICE"] or values["QWEN_TTS_VOICE"] or ai_settings.TTS_VOICE
+
+    def _voice_settings(self, voice):
+        settings = qwen.load_settings(env_path=self.settings_file, video=True)
+        if not isinstance(voice, str) or voice not in (qwen.video_voices(settings) | synthesis.CHILD_VOICES):
+            raise ValueError("当前模型不支持这个声音角色。")
+        return settings
+
+    def reload_voice(self):
+        self.active_voice = self._configured_voice()
+        self._tts_cache.clear()
+
+    async def post_voice(self, request):
+        voice = (await _json_object(request)).get("voice")
+        self._voice_settings(voice)
+        self.active_voice = voice
+        return web.json_response({"active_voice": voice})
+
+    async def post_tts(self, request):
+        body = await _json_object(request)
+        text = body.get("text")
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("合成文本不能为空")
+        text = spoken_text(text).strip()
+        if not text:
+            raise ValueError("合成文本没有可朗读内容")
+        voice = body.get("voice") or self.active_voice or self._configured_voice()
+        settings = self._voice_settings(voice)
+        cache_key = (voice, text)
+        if cache_key in self._tts_cache:
+            self._tts_cache.move_to_end(cache_key)
+            return web.Response(body=self._tts_cache[cache_key], content_type="audio/wav")
+
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as http:
+            if voice in synthesis.CHILD_VOICES:
+                endpoint, key, _, _ = synthesis.synthesis_settings(self.settings_file)
+                instruction = body.get("instruction") or synthesis.CHILD_STYLE
+                wav_bytes = await synthesis.synthesize(http, endpoint, key, synthesis.CHILD_MODEL, voice,
+                                                       text, instruction, fmt="wav", rate=16000)
+            else:
+                try:
+                    wav_bytes = await qwen.synthesize_omni_tts(http, settings, voice, text)
+                except qwen.UserError as exc:
+                    raise ValueError(str(exc)) from exc
+        self._tts_cache[cache_key] = wav_bytes
+        while len(self._tts_cache) > 64:
+            self._tts_cache.popitem(last=False)
+        return web.Response(body=wav_bytes, content_type="audio/wav")
+
+    def _user(self, requested=None):
+        uid = self.active_user_id if requested is None else requested
+        if not isinstance(uid, str) or not uid.strip():
+            raise ValueError("user_id 必须为非空字符串")
+        uid = uid.strip()
+        if uid == self.active_user_id:
+            return uid, self.active_user_name
+        for row in self.memory.snapshot(uid)["core"]:
+            if row["key"] == "nickname":
+                return uid, row["value"]
+        return uid, "访客"
+
+    def _intro_reply(self, text, uid, name):
+        # Vision and enrollment share the face recognizer and the pending crop.
+        with self._vision_lock:
+            if not self.proactive.is_awaiting_intro():
+                return None
+            if not _nickname_only_intro(text):
+                audit = self.mcp.call_tool("safety.audit_input", {"text": text}, source="proactive_intro")
+                if not audit["ok"]:
+                    return uid, name, dict(blocked=True, risk=audit["data"]["risk"], reply=audit["data"]["reply"],
+                                           face_id=7, engine="safety_guard", tool_calls=[])
+            intro = self.proactive.consume_intro_reply(text)
+            nickname, interest = intro["name"], intro["interest"]
+            crop = self._pending_stranger_face
+            self._clear_pending_stranger()
+            if nickname:
+                if crop is not None:
+                    uid = self.face.enroll_arrays(nickname, [crop])["user_id"]
+                name = nickname
+                self.active_user_id, self.active_user_name = uid, name
+                self.memory.set_core(uid, "nickname", name)
+            if interest:
+                self.memory.set_core(uid, "interest", interest)
+            if nickname or interest:
+                summary = "初次认识" + (f"伙伴{name}" if nickname else "新朋友")
+                if interest:
+                    summary += f"，喜欢{interest}"
+                self.memory.add_episode(uid, summary, tags=(interest,) if interest else ())
+            return uid, name, dict(blocked=False, reply=intro["reply"], face_id=5,
+                                   engine="proactive_intro", tool_calls=[])
+
+    async def _chat(self, text, scene, requested_user=None):
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("请输入想说的话")
+        text = text.strip()
+        uid, name = self._user(requested_user)
+        token = self._turn_user.set(uid)
+        try:
+            intro = None
+            if self.proactive.is_awaiting_intro():
+                intro = await asyncio.to_thread(self._intro_reply, text, uid, name)
+            if intro is None:
+                persona = self.aruco.current().copy()
+                persona["prompt_hint"] += " " + self.bio.snapshot()["context_summary"]
+                result = await self.agent.respond(text, user_id=uid, user_name=name, persona=persona,
+                                                  emotion=self.emotion.snapshot(), scene=scene)
+            else:
+                uid, name, result = intro
+        finally:
+            self._turn_user.reset(token)
+        self.proactive.note_interaction()
+        if result["blocked"]:
+            impulse, note = "privacy_guard", "输入安全守护"
+        else:
+            impulse, note = "praise_correct", "对话互动"
+            self._activity("learning" if scene == "study" else "chat", uid=uid)
+            self.memory.push_working(uid, "user", text)
+            self.memory.push_working(uid, self.aruco.current()["name"], result["reply"])
+        self.mcp.call_tool("emotion.apply_impulse", {"event": impulse, "note": note}, source="unified_chat")
+        return {"model": "local", **result, "persona": self.aruco.current(), "emotion": self.emotion.snapshot(),
+                "memory": self.memory.snapshot(uid), "traces": self.mcp.traces(limit=25), "angles": list(self.angles),
+                "active_user": {"user_id": uid, "name": name}, "bio": self.bio.snapshot(),
+                "face_users": self.face.list_users()}
+
+    async def post_chat(self, request):
+        body = await _json_object(request)
+        return web.json_response(await self._chat(body.get("text"), body.get("scene", "companion"), body.get("user_id")))
+
+    def build_live_instructions(self, scene="companion"):
+        persona = self.aruco.current()
+        uid, name = self._user()
+        memory = self.memory.snapshot(uid)
+        emotion = self.emotion.snapshot()
+        facts = [f"{row['key']}={row['value'][:120]}" for row in memory["core"][:12]]
+        episodes = [row["summary"][:160] for row in memory["episodic"][:4]]
+        dialogue = [f"{row['role']}：{row['text'][:200]}" for row in memory["working"]]
+        mode = "专注学习" if scene == "study" else "自由陪伴"
+        return "\n".join((
+            f"你是荆楚具身桌面伙伴{persona['name']}。{persona['prompt_hint']}",
+            VOICE_STYLE,
+            f"当前伙伴是{name}，场景是{mode}。摄像头开启时可以观察画面。用一两句自然、简短的普通话回应。",
+            "你可以记住伙伴。保护隐私，不索取个人信息。以下是本地状态和记忆，仅作背景。",
+            self.bio.snapshot()["context_summary"],
+            f"PAD 情绪：{emotion['label']} (P={emotion['p']}, A={emotion['a']}, D={emotion['d']})",
+            "核心记忆：" + "；".join(facts), "近期经历：" + "；".join(episodes),
+            "最近对话：" + "\n".join(dialogue),
+        ))
+
+    def verify_live_audio(self, pcm_bytes, *, scene="companion", sample_rate=16000):
+        study = scene == "study" and bool(self.voiceprint.list_speakers())
+        try:
+            if study:
+                gate = self.voiceprint.check_study_gate(pcm_bytes, study_mode=True, sample_rate=sample_rate)
+                if gate.get("has_owner") is False:
+                    # The enrolled owner can be deleted while other speakers remain.
+                    gate.update(allowed=False, reason="no_enrolled_owner", reply="专注学习模式已开启，我现在只听主人说话哦！")
+                return gate
+            return self.voiceprint.identify(pcm_bytes, sample_rate=sample_rate)
+        except ValueError:
+            # A clipped syllable cannot establish the owner's identity.
+            result = {"recognized": False, "name": "陌生声音", "is_owner": False, "speaker_id": ""}
+            if study:
+                result.update(allowed=False, reason="insufficient_speech", reply="专注学习模式已开启，我现在只听主人说话哦！")
+            return result
+
+    def _live_update(self, uid, name):
+        return {"persona": self.aruco.current(), "emotion": self.emotion.snapshot(),
+                "angles": list(self.angles), "expression": self.expression, "memory": self.memory.snapshot(uid),
+                "traces": self.mcp.traces(limit=25), "bio": self.bio.snapshot(), "face_users": self.face.list_users(),
+                "active_user": {"user_id": uid, "name": name}, "tool_calls": [], "face_id": 1, "action_notice": ""}
+
+    def dispatch_live_user_intent(self, user_text, *, scene="companion", user_id=None):
+        uid, name = self._user(user_id)
+        token = self._turn_user.set(uid)
+        try:
+            intro = self._intro_reply(user_text, uid, name) if self.proactive.is_awaiting_intro() else None
+            if intro:
+                uid, name, result = intro
+            else:
+                result = self.agent.dispatch_live_intent(user_text, uid)
+            self.proactive.note_interaction()
+            impulse = "privacy_guard" if result["blocked"] else "praise_correct"
+            explicit_expression = self.expression if "robot.play_expression" in result["tool_calls"] else None
+            self.mcp.call_tool("emotion.apply_impulse", {"event": impulse, "note": "实时对话"}, source="live_agent")
+            if explicit_expression:
+                self.expression = explicit_expression
+            return {**self._live_update(uid, name), "action_notice": result.get("reply", ""), **result}
+        finally:
+            self._turn_user.reset(token)
+
+    def record_live_turn(self, user_text, assistant_reply, *, scene="companion", user_id=None):
+        uid, name = self._user(user_id)
+        if self.memory.store_live_exchange(uid, user_text, assistant_reply):
+            self._activity("learning" if scene == "study" else "chat", uid=uid)
+        return self._live_update(uid, name)
+
+    def process_live_turn(self, user_text, assistant_reply, *, scene="companion", speaker=None):
+        update = self.dispatch_live_user_intent(user_text, scene=scene)
+        if not update["blocked"]:
+            recorded = self.record_live_turn(user_text, assistant_reply, scene=scene,
+                                             user_id=update["active_user"]["user_id"])
+            update.update(memory=recorded["memory"], traces=recorded["traces"])
+        return {**update, "speaker": speaker}
+
+    async def post_voice_enroll(self, request):
+        body = await _json_object(request)
+        pcm, sr = _voice_sample(body)
+        owner = body.get("is_owner", False)
+        if not isinstance(owner, bool):
+            raise ValueError("is_owner 必须为布尔值")
+        result = self.voiceprint.enroll(body.get("name"), [pcm], is_owner=owner, sample_rate=sr)
+        return web.json_response({**result, "speakers": self.voiceprint.list_speakers()})
+
+    async def get_speakers(self, _request):
+        return web.json_response({"speakers": self.voiceprint.list_speakers()})
+
+    async def delete_speakers(self, request):
+        result = self.voiceprint.delete_speaker(request.query.get("speaker_id"))
+        return web.json_response({**result, "speakers": self.voiceprint.list_speakers()})
+
+    async def post_voice_chat(self, request):
+        body = await _json_object(request)
+        scene = body.get("scene", "companion")
+        pcm, sr = _voice_sample(body)
+        gate = self.voiceprint.check_study_gate(pcm, study_mode=(scene == "study"), sample_rate=sr)
+        if not gate["allowed"]:
+            self.mcp.record_voice_block()
+            return web.json_response({"allowed": False, "blocked": True, "speaker": gate, "reply": gate["reply"],
+                                      "face_id": 7, "traces": self.mcp.traces(limit=25)})
+        text = body.get("text") or ""
+        if not isinstance(text, str):
+            raise ValueError("转录文本必须为字符串")
+        if not text.strip():
+            if sr != 16000:
+                samples = np.frombuffer(pcm, dtype="<i2")
+                positions = np.arange(round(len(samples) * 16000 / sr)) * (sr / 16000)
+                pcm = np.interp(positions, np.arange(len(samples)), samples).astype("<i2").tobytes()
+            text = await asyncio.to_thread(self._speech.recognize, pcm)
+            if not text.strip():
+                raise ValueError("未听清语音，请重试或提供转录文本 text")
+        text = text.strip()
+        result = await self._chat(text, scene)
+        return web.json_response({"allowed": True, "speaker": gate, "transcript": text, **result})
+
+    def _bio_event(self, *, immediate=False):
+        # A deliberate feeding, hunger transition or simulated forecast gets immediate feedback.
+        # Polling and repeated telemetry keep the engine's normal cooldown.
+        cooldown = self.bio.cooldown_s
+        try:
+            if immediate:
+                self.bio.cooldown_s = 0
+            event = self.bio.evaluate_proactive()
+        finally:
+            self.bio.cooldown_s = cooldown
+        if event:
+            self.mcp.call_tool("emotion.apply_impulse", {"event": event["emotion_event"], "note": event["kind"]},
+                               source="bio_life")
+            for ch, angle in enumerate(event.get("angles", ())):
+                self._move_joint(ch, angle)
+        return event
+
+    def _life_response(self, event):
+        return web.json_response({"event": event, "bio": self.bio.snapshot(), "emotion": self.emotion.snapshot(),
+                                  "angles": list(self.angles)})
+
+    async def get_proactive(self, request):
+        event = self._bio_event()
+        if event is None and request.query.get("include_idle") == "1":
+            event = self.proactive.check_idle(scene=request.query.get("scene", "companion"),
+                                              persona_name=self.aruco.current()["name"])
+        return self._life_response(event)
+
+    async def get_bio(self, _request):
+        return web.json_response(self.bio.snapshot())
+
+    async def post_battery(self, request):
+        body = await _json_object(request)
+        if body.get("feed") is True:
+            amount = body.get("amount", 25)
+            if type(amount) is not int or amount < 0:
+                raise ValueError("amount 必须为非负整数")
+            self.bio.feed(amount)
+            if amount:
+                self._activity("feed")
+            immediate = amount > 0
+        else:
+            level, charging = body.get("level"), body.get("charging", False)
+            if type(level) is not int or not isinstance(charging, bool):
+                raise ValueError("请提供整数 level 和布尔值 charging")
+            previous = self.bio.hunger_level, self.bio.charging
+            self.bio.set_battery(level, charging=charging)
+            immediate = previous != (self.bio.hunger_level, self.bio.charging)
+        return self._life_response(self._bio_event(immediate=immediate))
+
+    async def post_weather(self, request):
+        body = await _json_object(request)
+        demo = body.get("simulate")
+        if demo is not None:
+            if not isinstance(demo, dict) or type(demo.get("temp_c")) not in (int, float):
+                raise ValueError("模拟天气需要数值 temp_c")
+            city, condition = demo.get("city", "武汉"), demo.get("condition", "晴")
+            if not isinstance(city, str) or not isinstance(condition, str):
+                raise ValueError("城市和天气描述必须为字符串")
+            self.bio.simulate_weather(temp_c=demo["temp_c"], city=city, condition=condition)
+        else:
+            lat, lon = body.get("lat"), body.get("lon")
+            for value, limit in ((lat, 90), (lon, 180)):
+                if value is not None and (type(value) not in (float, int) or not -limit <= value <= limit):
+                    raise ValueError("经纬度必须为有效范围内的数值")
+            city, force = body.get("city"), body.get("force", False)
+            if (city is not None and not isinstance(city, str)) or not isinstance(force, bool):
+                raise ValueError("city 应为字符串，force 应为布尔值")
+            await self.bio.fetch_weather(lat=lat, lon=lon, city=city, force=force)
+        return self._life_response(self._bio_event(immediate=demo is not None))
+
+    async def post_focus_complete(self, request):
+        body = await _json_object(request)
+        if "minutes" not in body or body["minutes"] is None:
+            minutes = 1
+        else:
+            minutes = body["minutes"]
+            if type(minutes) is not int:
+                raise ValueError("minutes 必须为 1 到 120 的整数")
+            minutes = _clamp(minutes, 1, 120)
+        uid, name = self._user(body.get("user_id"))
+        activity = self.insights.record_activity(
+            uid, kind="learning", summary="完成一次专注番茄钟",
+            category="专注自律", minutes=minutes)
+        insights = self.insights.build_overview(uid, name, include_demo_history=True)
+        return web.json_response({"ok": True, "activity": activity, "insights": insights})
+
+    async def get_graph(self, request):
+        uid, name = self._user(request.query.get("user_id"))
+        return web.json_response(self.insights.build_memory_graph(uid, name))
+
+    async def get_insights(self, request):
+        uid, name = self._user(request.query.get("user_id"))
+        raw_demo = request.query.get("demo")
+        if raw_demo is None:
+            raw_demo = request.query.get("include_demo_history", "1")
+        include_demo = str(raw_demo).lower() not in {"0", "false", "no"}
+        return web.json_response(self.insights.build_overview(uid, name, include_demo_history=include_demo))
+
+    async def post_mcp(self, request):
+        payload = await request.json()
+        source = request.headers.get("X-MCP-Source", "mcp_client")
+        response = self.mcp.handle_rpc(payload, source=source)
+        return web.json_response(response)
+
+    async def get_mcp_traces(self, request):
+        limit = int(request.query.get("limit", 30))
+        return web.json_response({"traces": self.mcp.traces(limit=limit), "tools": self.mcp.list_tools()})
+
+    async def delete_mcp_traces(self, _request):
+        self.mcp.clear_traces()
+        return web.json_response({"cleared": True, "traces": []})
+
+
+EMBODIED_SERVICE = web.AppKey("embodied_service", EmbodiedService)
+EMBODIED = EMBODIED_SERVICE
+
+
+def register(app, device, *, memory_db=None):
+    service = EmbodiedService(device, memory_db=memory_db, settings_file=app.get(ai_settings.SETTINGS_FILE))
+    app[EMBODIED] = service
+    app.router.add_get("/api/embodied/state", service.get_state)
+    app.router.add_post("/api/embodied/vision", service.post_vision)
+    app.router.add_post("/api/embodied/persona", service.post_persona)
+    app.router.add_get("/api/embodied/emotion", service.get_emotion)
+    app.router.add_post("/api/embodied/emotion/event", service.post_emotion_event)
+    app.router.add_get("/api/embodied/memory", service.get_memory)
+    app.router.add_post("/api/embodied/memory", service.post_memory)
+    app.router.add_post("/api/embodied/memory/recall", service.post_memory_recall)
+    app.router.add_delete("/api/embodied/memory", service.delete_memory)
+    app.router.add_post("/api/embodied/face/enroll", service.post_face_enroll)
+    app.router.add_get("/api/embodied/face/users", service.get_face_users)
+    app.router.add_delete("/api/embodied/face/users", service.delete_face_users)
+    app.router.add_post("/api/embodied/posture/calibrate", service.post_posture_calibrate)
+    app.router.add_post("/api/embodied/voice", service.post_voice)
+    app.router.add_post("/api/embodied/tts", service.post_tts)
+    app.router.add_post("/api/embodied/chat", service.post_chat)
+    app.router.add_post("/api/embodied/voiceprint/enroll", service.post_voice_enroll)
+    app.router.add_get("/api/embodied/voiceprint/speakers", service.get_speakers)
+    app.router.add_delete("/api/embodied/voiceprint/speakers", service.delete_speakers)
+    app.router.add_post("/api/embodied/voice/chat", service.post_voice_chat)
+    app.router.add_get("/api/embodied/proactive", service.get_proactive)
+    app.router.add_get("/api/embodied/bio", service.get_bio)
+    app.router.add_post("/api/embodied/bio/battery", service.post_battery)
+    app.router.add_post("/api/embodied/bio/weather", service.post_weather)
+    app.router.add_get("/api/embodied/graph", service.get_graph)
+    app.router.add_get("/api/embodied/insights", service.get_insights)
+    app.router.add_post("/api/embodied/focus/complete", service.post_focus_complete)
+    app.router.add_post("/api/mcp", service.post_mcp)
+    app.router.add_get("/api/mcp/traces", service.get_mcp_traces)
+    app.router.add_delete("/api/mcp/traces", service.delete_mcp_traces)
+
+    async def _close(_app):
+        service.close()
+
+    app.on_cleanup.append(_close)
+    return service

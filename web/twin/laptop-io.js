@@ -161,7 +161,8 @@ export function createLaptopIO(options = {}) {
     trackingRun++;
     tracking = following = false;
     detectAbort?.abort();
-    $('overlay').hidden = true;
+    const overlay = $('overlay');
+    if (overlay) overlay.hidden = true;
   }
 
   function detachVideo() {

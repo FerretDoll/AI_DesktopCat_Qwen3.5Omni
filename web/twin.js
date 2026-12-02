@@ -325,6 +325,8 @@
     let view = null;
     let uploadTexture = null;
     let displayRev = 0;
+    let transparentBg = false;
+    let sceneId = null;
     let screenUvs = null;
     let playerPromise = null;
     const facePlayerUrl = (typeof document !== 'undefined' && document.currentScript?.src)
@@ -356,17 +358,51 @@
 
     function attach(canvas, hooks, printed, face, faceUvs) {
         hooks = hooks || {};
-        const gl = canvas.getContext && (canvas.getContext('webgl', {antialias: true, alpha: false}) || canvas.getContext('experimental-webgl'));
+        const glAttribs = {antialias: true, alpha: true, premultipliedAlpha: true};
+        const gl = canvas.getContext && (canvas.getContext('webgl', glAttribs) || canvas.getContext('experimental-webgl', glAttribs));
         if (!gl) return false;
         let cam = {yaw: HOME_CAMERA.yaw, pitch: HOME_CAMERA.pitch, dist: HOME_CAMERA.dist};
         const target = [0, 52, 0];
         const parts = sceneParts(printed, faceUvs);
+        let clearBg = [0.957, 0.937, 0.902];
+        function hexToRgb01(hex) {
+            if (typeof hex !== 'string') return null;
+            const m = hex.trim().match(/^#?([0-9a-f]{6})$/i);
+            if (!m) return null;
+            const n = parseInt(m[1], 16);
+            return [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255];
+        }
+        function applyTheme(theme) {
+            if (!theme) return;
+            const ear = hexToRgb01(theme.ear);
+            const paw = hexToRgb01(theme.paw);
+            const bg = hexToRgb01(theme.bg);
+            if (bg) clearBg = bg;
+            for (const part of parts) {
+                if (part.tex || part.gizmo != null || part.name === 'shadow' || part.name === 'cameraLens' || part.name === 'displayRim') continue;
+                if ((part.parent === 'left' || part.parent === 'right') && ear) {
+                    part.color = ear;
+                } else if (part.parent === 'body' && paw && /paw|foot|tail|2\.obj|4\.obj|7\.obj|8\.obj|9\.obj/i.test(String(part.name || ''))) {
+                    part.color = paw;
+                }
+            }
+            displayRev++;
+        }
         let compiled = null;
         try {
             compiled = compile(gl);
         } catch (error) {
             return false;
         }
+        let environment = null;
+        function applyScene(id) {
+            if (id === null) {
+                environment?.destroy();
+                environment = null;
+            } else if (!environment) environment = root.TwinScenes.createRenderer(gl, link, id);
+            else environment.setScene(id);
+        }
+        if (sceneId) applyScene(sceneId);
         const texture = makeFace(gl, face);
         uploadTexture = () => {
             if (gl.isContextLost()) return;
@@ -378,12 +414,16 @@
         const pickable = parts.filter(part => part.joint != null && part.gizmo == null);
         let drag = null;
         let lastFrame;
-        const loop = () => {
-            if (canvas.isConnected === false) return;
+        const loop = now => {
+            if (canvas.isConnected === false || gl.isContextLost()) {
+                environment?.destroy();
+                environment = null;
+                return;
+            }
             const frame = [cam.yaw, cam.pitch, cam.dist, canvas.clientWidth, canvas.clientHeight,
                            window.devicePixelRatio, session.selected(), displayRev, ...session.angles()].join('/');
-            if (frame !== lastFrame) {
-                draw();
+            if (frame !== lastFrame || environment?.moving()) {
+                draw(now);
                 lastFrame = frame;
             }
             requestAnimationFrame(loop);
@@ -409,25 +449,52 @@
             ];
         }
 
-        function draw() {
+        function draw(now) {
             resize();
             const eye = eyeOf();
             const viewM = lookAt(eye, target, [0, 1, 0]);
             const proj = perspective(30, canvas.width / Math.max(1, canvas.height), 20, 2000);
-            const joints = layout(session.angles());
-            gl.enable(gl.DEPTH_TEST);
-            gl.clearColor(0.957, 0.937, 0.902, 1);
-            gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-            for (const part of parts) {
-                if (part.gizmo != null && part.gizmo !== session.selected()) continue;
-                part.world = mul(joints[part.parent], part.local);
-                gl.depthMask(part.gizmo == null);
-                if (part.gizmo != null) gl.disable(gl.DEPTH_TEST);
+            const angles = session.angles();
+            const joints = layout(angles);
+            for (const part of parts) part.world = mul(joints[part.parent], part.local);
+            const vp = mul(proj, viewM);
+            function drawCat(lighting) {
+                gl.useProgram(compiled.program);
+                gl.uniform1f(compiled.scene, lighting ? 1 : 0);
+                if (lighting) {
+                    for (const key of ['dir', 'key', 'fill', 'bounce', 'rim', 'lamp', 'lampColor']) {
+                        gl.uniform3fv(compiled[key], lighting[key]);
+                    }
+                }
                 const selected = session.selected();
-                paint(gl, compiled, part, mul(proj, mul(viewM, part.world)), eye, texture, selected != null && part.gizmo == null && part.joint === selected);
-                if (part.gizmo != null) gl.enable(gl.DEPTH_TEST);
+                for (const part of parts) {
+                    if (environment && part.name === 'shadow') continue;
+                    if (part.gizmo != null && part.gizmo !== selected) continue;
+                    gl.depthMask(part.gizmo == null);
+                    if (part.gizmo != null) gl.disable(gl.DEPTH_TEST);
+                    paint(gl, compiled, part, mul(vp, part.world), eye, texture,
+                        selected != null && part.gizmo == null && part.joint === selected);
+                    if (part.gizmo != null) gl.enable(gl.DEPTH_TEST);
+                }
+                gl.depthMask(true);
             }
-            gl.depthMask(true);
+            if (environment) {
+                function castShadow(model) {
+                    for (const part of parts) {
+                        if (part.name === 'shadow' || part.gizmo != null || part.tex) continue;
+                        gl.uniformMatrix4fv(model, false, part.world);
+                        bindAttr(gl, 0, part.buffers.pos, 3);
+                        gl.drawArrays(gl.TRIANGLES, 0, part.buffers.count);
+                    }
+                }
+                environment.draw({now, view: viewM, proj, vp, eye, pose: angles.join('/'), castShadow}, drawCat);
+            } else {
+                gl.enable(gl.DEPTH_TEST);
+                if (transparentBg) gl.clearColor(0, 0, 0, 0);
+                else gl.clearColor(clearBg[0], clearBg[1], clearBg[2], 1);
+                gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+                drawCat(null);
+            }
         }
 
         function pick(event) {
@@ -451,6 +518,13 @@
             if (best != null && hooks.onSelect) hooks.onSelect(best);
         }
 
+        function orbitView(start, dx, dy, wheel) {
+            const next = orbit(start, dx, dy, wheel);
+            // Keep the lens above the tallest local snowdrift at every zoom.
+            if (environment) next.pitch = Math.max(next.pitch, Math.asin((16 - target[1]) / next.dist));
+            return next;
+        }
+
         canvas.addEventListener('pointerdown', event => {
             drag = {x: event.clientX, y: event.clientY, yaw: cam.yaw, pitch: cam.pitch, moved: false, id: event.pointerId};
             if (canvas.setPointerCapture) canvas.setPointerCapture(event.pointerId);
@@ -460,7 +534,7 @@
             if (!drag || event.pointerId !== drag.id) return;
             const dx = event.clientX - drag.x, dy = event.clientY - drag.y;
             if (dx * dx + dy * dy > 16) drag.moved = true;
-            cam = orbit({yaw: drag.yaw, pitch: drag.pitch, dist: cam.dist}, dx, dy);
+            cam = orbitView({yaw: drag.yaw, pitch: drag.pitch, dist: cam.dist}, dx, dy);
         });
         canvas.addEventListener('pointerup', event => {
             if (!drag || event.pointerId !== drag.id) return;
@@ -472,7 +546,7 @@
         canvas.addEventListener('pointercancel', () => { drag = null; });
         canvas.addEventListener('wheel', event => {
             event.preventDefault();
-            cam = orbit(cam, 0, 0, event.deltaY > 0 ? 1.08 : 0.92);
+            cam = orbitView(cam, 0, 0, event.deltaY > 0 ? 1.08 : 0.92);
         }, {passive: false});
         canvas.addEventListener('webglcontextlost', event => {
             event.preventDefault();
@@ -484,7 +558,9 @@
         view = {
             ok: true,
             reset() { cam = {yaw: HOME_CAMERA.yaw, pitch: HOME_CAMERA.pitch, dist: HOME_CAMERA.dist}; },
-            camera: () => ({yaw: cam.yaw, pitch: cam.pitch, dist: cam.dist})
+            camera: () => ({yaw: cam.yaw, pitch: cam.pitch, dist: cam.dist}),
+            setScene: applyScene,
+            setTheme: applyTheme
         };
         return true;
     }
@@ -517,6 +593,8 @@
             uniform vec3 uColor;
             uniform vec3 uEye;
             uniform float uLit;
+            uniform float uScene;
+            uniform vec3 uDir, uKey, uFill, uBounce, uRim, uLamp, uLampColor;
             uniform float uHighlight;
             uniform float uTex;
             uniform sampler2D uMap;
@@ -529,6 +607,18 @@
                 vec3 lit = albedo * (fill + lambert * 0.72);
                 vec3 halfv = normalize(light + normalize(uEye - vW));
                 lit += pow(max(dot(n, halfv), 0.0), 28.0) * 0.22;
+                if (uScene > 0.5) {
+                    vec3 v = normalize(uEye - vW);
+                    vec3 l = normalize(uDir);
+                    vec3 hemi = mix(uBounce, uFill, n.y * .5 + .5);
+                    lit = albedo * (hemi * .66 + uKey * max(dot(n, l), 0.) * .57);
+                    lit += uKey * pow(max(dot(n, normalize(l + v)), 0.), 36.) * .16;
+                    vec3 toLamp = (uLamp - vW) * .018;
+                    float pool = .25 / (1. + dot(toLamp, toLamp));
+                    lit += albedo * uLampColor * pool * (.24 + max(dot(n, normalize(toLamp)), 0.));
+                    lit = mix(lit, sqrt(max(lit, vec3(0.))), .29);
+                    lit += uRim * pow(1. - max(dot(n, v), 0.), 3.) * .11;
+                }
                 vec3 color = mix(albedo, lit, uLit);
                 color = mix(color, vec3(0.93, 0.58, 0.18), uHighlight * 0.62);
                 gl_FragColor = vec4(color, 1.0);
@@ -540,6 +630,14 @@
             world: gl.getUniformLocation(program, 'uWorld'),
             color: gl.getUniformLocation(program, 'uColor'),
             eye: gl.getUniformLocation(program, 'uEye'),
+            scene: gl.getUniformLocation(program, 'uScene'),
+            dir: gl.getUniformLocation(program, 'uDir'),
+            key: gl.getUniformLocation(program, 'uKey'),
+            fill: gl.getUniformLocation(program, 'uFill'),
+            bounce: gl.getUniformLocation(program, 'uBounce'),
+            rim: gl.getUniformLocation(program, 'uRim'),
+            lamp: gl.getUniformLocation(program, 'uLamp'),
+            lampColor: gl.getUniformLocation(program, 'uLampColor'),
             lit: gl.getUniformLocation(program, 'uLit'),
             highlight: gl.getUniformLocation(program, 'uHighlight'),
             tex: gl.getUniformLocation(program, 'uTex')
@@ -555,8 +653,11 @@
             return item;
         }
         const program = gl.createProgram();
-        gl.attachShader(program, shader(gl.VERTEX_SHADER, vs));
-        gl.attachShader(program, shader(gl.FRAGMENT_SHADER, fs));
+        for (const [type, source] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]]) {
+            const item = shader(type, source);
+            gl.attachShader(program, item);
+            gl.deleteShader(item);
+        }
         gl.bindAttribLocation(program, 0, 'aPos');
         gl.bindAttribLocation(program, 1, 'aNormal');
         gl.bindAttribLocation(program, 2, 'aUv');
@@ -712,11 +813,28 @@
             }
         },
         playExpression(id, availableIds) { return ensurePlayer().then(player => player.play(id, availableIds)); },
+        setCalmIdle(flag) { return ensurePlayer().then(p => p.setCalmIdle(flag)); },
         showColor(color) { return ensurePlayer().then(player => player.showColor(color)); },
         showText(text) { return ensurePlayer().then(player => player.showText(text)); },
         stopDisplay() { return ensurePlayer().then(player => player.stop()); },
         resetDisplay() { return ensurePlayer().then(player => player.reset()); },
         resetView() { if (view) view.reset(); },
+        setTheme(theme) { if (view && view.setTheme) view.setTheme(theme); },
+        scene: () => sceneId,
+        setScene(id) {
+            if ((id === null || root.TwinScenes?.valid(id)) && id !== sceneId) {
+                sceneId = id;
+                if (view) view.setScene(id);
+                displayRev++;
+            }
+            return sceneId;
+        },
+        setTransparent(flag) {
+            const next = !!flag;
+            if (next === transparentBg) return;
+            transparentBg = next;
+            displayRev++;
+        },
         camera: () => view && view.camera ? view.camera() : null,
         mode: () => session.mode(),
         previewing: () => session.previewing(),

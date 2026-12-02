@@ -199,7 +199,7 @@ def save(path, version, changes):
 
 
 async def settings_page(request):
-    return web.FileResponse(ROOT / 'web/ai-settings.html', headers={**NO_STORE, 'X-Frame-Options': 'DENY'})
+    raise web.HTTPFound('/?modal=settings', headers=NO_STORE)
 
 
 async def settings_api(request):
@@ -212,6 +212,11 @@ async def settings_api(request):
             if not isinstance(data, dict):
                 raise ValueError('请求格式无效')
             save(path, data.get('revision'), data.get('changes'))
+            if {'CLASSROOM_REALTIME_VOICE', 'QWEN_TTS_VOICE'} & data['changes'].keys():
+                from .embodied import EMBODIED_SERVICE
+                service = request.app.get(EMBODIED_SERVICE)
+                if service:
+                    service.reload_voice()
         except ValueError as exc:
             return web.json_response({'error': str(exc)}, status=400, headers=NO_STORE)
     return web.json_response(snapshot(path), headers=NO_STORE)
@@ -220,5 +225,6 @@ async def settings_api(request):
 def register(app, path=None):
     app[SETTINGS_FILE] = path or ENV_PATH
     app.router.add_get('/settings', settings_page)
+    app.router.add_get('/static/ai-settings.html', settings_page)
     app.router.add_get('/api/ai-settings', settings_api)
     app.router.add_patch('/api/ai-settings', settings_api)

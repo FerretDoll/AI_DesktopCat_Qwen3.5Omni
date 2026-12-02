@@ -9,11 +9,13 @@ import os
 import re
 import uuid
 import wave
-from dataclasses import dataclass, replace
+from collections import OrderedDict, deque
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import aiohttp
+import numpy as np
 from aiohttp import web
 from . import ai_settings
 from .synthesis import CHILD_MODEL, CHILD_STYLE, CHILD_VOICES, PREVIEW_TEXT, synthesis_settings, synthesize
@@ -42,6 +44,7 @@ CONFIG_KEYS = (
     'CLASSROOM_REALTIME_VOICE',
     'CLASSROOM_REALTIME_URL',
     'CLASSROOM_REALTIME_ASR',
+    'QWEN_TTS_VOICE',
 )
 WORKSPACE_ID = ai_settings.SPACE_ID
 SAMPLE_VOICES = {'Tina', 'Momo', 'Raymond', 'Cici', 'longanlingxin', *CHILD_VOICES}
@@ -50,7 +53,7 @@ SAMPLE_VOICES = {'Tina', 'Momo', 'Raymond', 'Cici', 'longanlingxin', *CHILD_VOIC
 def video_voices(settings):
     """Curated Mandarin voices from the Model Studio Omni voice list."""
     voices = {}
-    if settings.model.startswith('qwen3.8-omni-') and (settings.tts_url or not settings.ready):
+    if settings.tts_url or not settings.ready:
         voices.update(CHILD_VOICES)
     if settings.model.startswith(('qwen3.8-omni-', 'qwen3.5-omni-')):
         voices.update(Tina='甜甜 · 温暖', Momo='茉兔 · 俏皮', Raymond='林川野 · 清亮')
@@ -163,13 +166,13 @@ def load_settings(environ=None, env_path=None, *, video=False):
     model = cfg.get('CLASSROOM_REALTIME_MODEL') or DEFAULT_MODEL
     voice = cfg.get('CLASSROOM_REALTIME_VOICE') or ('Ethan' if model in LEGACY_MODELS else 'Tina')
     tts_url = tts_key = ''
-    if video and model.startswith('qwen3.8-omni-'):
+    if video:
         try:
             tts_url, tts_key, _, _ = synthesis_settings(path, environ)
         except ValueError:
             pass
-        if tts_url and not cfg.get('CLASSROOM_REALTIME_VOICE'):
-            voice = ai_settings.TTS_VOICE
+        if not cfg.get('CLASSROOM_REALTIME_VOICE'):
+            voice = cfg.get('QWEN_TTS_VOICE') or (ai_settings.TTS_VOICE if tts_url else voice)
     if voice in CHILD_VOICES and not tts_url:
         voice = 'Tina'
     transcription = cfg.get('CLASSROOM_REALTIME_ASR') or (
@@ -305,6 +308,7 @@ class DuplexBridge:
         self.upstream = None
         self.reader = None
         self.inbox = asyncio.Queue()
+        self.update_acks = deque()
         self.lock = asyncio.Lock()
         self.phase = 'closed'
         self.active_response = ''
@@ -369,8 +373,10 @@ class DuplexBridge:
         )
         self.reader = asyncio.create_task(self._read())
         await self._wait('session.created', self.settings.ready_timeout)
-        await self._send(self.configure(self.settings))
-        await self._wait('session.updated', self.settings.ready_timeout)
+        update = self.session_update(self.settings)
+        await self._send(update)
+        ack = await self._wait('session.updated', self.settings.ready_timeout)
+        self.check_voice_ack(ack, update)
         async with self.lock:
             if not self._closing:
                 self.phase = 'idle'
@@ -432,11 +438,16 @@ class DuplexBridge:
                     message = str(error.get('message') or '').lower()
                     if 'cancel' in code + message and ('no active' in message or 'not_active' in code):
                         continue
+                    if self.update_acks and self.update_acks.popleft() == 'context':
+                        await self.fail(public_error(event, self.settings))
+                        continue
                     if self.phase in {'connecting', 'updating_voice'}:
                         await self.inbox.put(event)
                     else:
                         await self.fail(public_error(event, self.settings))
                 elif kind in {'session.created', 'session.updated'}:
+                    if kind == 'session.updated' and self.update_acks and self.update_acks.popleft() == 'context':
+                        continue
                     if self.phase in {'connecting', 'updating_voice'}:
                         await self.inbox.put(event)
                 else:
@@ -504,7 +515,7 @@ class DuplexBridge:
                 'instructions': (
                     '你是正在和成年讲解员做早教演示的小猫知学侠。用明亮、温柔的普通话和眼前的人聊天。'
                     '好奇时句尾稍微扬起，猜对时让人听出笑意，安慰时轻一点、慢一点。'
-                    '自然停顿，每次一两句就等对方接话，偶尔轻声喵一下。'
+                    '自然停顿，每次一两句就等对方接话。'
                     '儿歌可以轻快地唱，古诗按诗句换气。也可以猜谜和玩成语接龙。'
                     '不要索取个人信息。' + cls.perception + VOICE_STYLE
                 ),
@@ -516,6 +527,16 @@ class DuplexBridge:
                 },
             },
         }
+
+    def session_update(self, settings):
+        return self.configure(settings)
+
+    @staticmethod
+    def check_voice_ack(ack, update):
+        session = ack.get('session') or {}
+        confirmed = session.get('audio', {}).get('output', {}).get('voice') or session.get('voice')
+        if confirmed and confirmed != update['session']['audio']['output']['voice']:
+            raise UserError('云端未确认所选音色，请重新接通。')
 
     async def handle(self, data):
         try:
@@ -566,11 +587,35 @@ class DuplexBridge:
             self.active_response = ''
             await self._send({'type': 'response.cancel'})
 
+@dataclass
+class LiveTurn:
+    item: str
+    scene: str
+    user_id: str
+    response: str = ''
+    voice: str = ''
+    transcript: str = ''
+    reply: str = ''
+    done: bool = False
+    interrupted: bool = False
+    blocked: bool = False
+    recorded: bool = False
+    needs_redub: bool = False
+    audio: bytearray = field(default_factory=bytearray)
+
+
 class VideoDuplexBridge(DuplexBridge):
     perception = '你能听到对方说话，也能看到对方说话时的摄像头画面。结合最新画面自然回答，看不清时请对方调整镜头。'
 
-    def __init__(self, browser, settings):
+    def __init__(self, browser, settings, embodied_service=None):
         super().__init__(browser, settings)
+        self.embodied_service = embodied_service
+        self.scene = 'companion'
+        self.share_camera = False
+        self.identifications = set()
+        self.gate_required = None
+        self._reset_gate()
+        self.turns = OrderedDict()
         self.voices = video_voices(settings)
         self.mic_enabled = False
         self.received_audio = False
@@ -581,6 +626,30 @@ class VideoDuplexBridge(DuplexBridge):
         self.child_voice = ''
         self.reply_text = ''
         self.narration = None
+
+    def _reset_gate(self):
+        self.gate_state = 'waiting'
+        self.held = bytearray()
+        self.probe = bytearray()
+        self.quiet_bytes = 0
+
+    def session_update(self, settings):
+        update = self.configure(settings)
+        if self.embodied_service:
+            update['session']['instructions'] = self.live_instructions()
+        elif not self.share_camera:
+            update['session']['instructions'] = update['session']['instructions'].replace(
+                self.perception, DuplexBridge.perception)
+        return update
+
+    def live_instructions(self):
+        camera = '摄像头画面已开启。' if self.share_camera else '当前摄像头已关闭，只能听到声音。'
+        return self.embodied_service.build_live_instructions(self.scene) + '\n' + camera
+
+    async def refresh_context(self):
+        if self.embodied_service:
+            self.update_acks.append('context')
+            await self._send({'type': 'session.update', 'session': {'instructions': self.live_instructions()}})
 
     @classmethod
     def configure(cls, settings):
@@ -600,27 +669,51 @@ class VideoDuplexBridge(DuplexBridge):
     async def narrate(self, response, voice, text):
         try:
             async with asyncio.timeout(30):
-                pcm = await child_audio(self.http, self.settings, voice, text)
+                if voice in CHILD_VOICES:
+                    pcm = await child_audio(self.http, self.settings, voice, text)
+                else:
+                    pcm = await _omni_pcm(self.http, replace(self.settings, voice=voice), text)
             for offset in range(0, len(pcm), 32_000):
                 await self.emit({'type': 'response.audio.delta', 'response_id': response,
                                  'delta': base64.b64encode(pcm[offset:offset + 32_000]).decode('ascii')})
-        except (aiohttp.ClientError, ValueError, RuntimeError, TimeoutError):
-            await self.emit({'type': 'voice.notice', 'message': '童声配音暂时未能播放，回复已显示在字幕中。'})
+        except (aiohttp.ClientError, ValueError, RuntimeError, TimeoutError, UserError):
+            await self.emit({'type': 'voice.notice', 'message': '配音暂时未能播放，回复已显示在字幕中。'})
         await self.emit({'type': 'response.done', 'response_id': response})
 
     async def close(self):
         self.pending_image = None
+        for task in self.identifications:
+            task.cancel()
+        await asyncio.gather(*self.identifications, return_exceptions=True)
+        self._reset_gate()
+        self.turns.clear()
         await self.stop_narration()
         await super().close()
 
     def check_start(self, data):
         super().check_start(data)
-        if data.get('share_camera') is not True:
-            raise UserError('请先确认共享摄像头画面。')
-        if self.phase == 'closed' and 'voice' in data:
-            self.settings = self.with_voice(data['voice'])
+        if not isinstance(data.get('share_camera'), bool):
+            raise UserError('请选择是否共享摄像头画面。')
+        if self.phase == 'closed':
+            self.share_camera = data['share_camera']
+            self.scene = self.check_scene(data.get('scene', 'companion'))
+            voice = data.get('voice', self.embodied_service.active_voice if self.embodied_service else self.settings.voice)
+            self.settings = self.with_voice(voice)
+
+    async def _start(self, data):
+        await super()._start(data)
+        if self.embodied_service:
+            self.embodied_service.active_voice = self.settings.voice
+
+    @staticmethod
+    def check_scene(scene):
+        if scene not in ('companion', 'study'):
+            raise UserError('场景必须是 companion 或 study。')
+        return scene
 
     def with_voice(self, voice):
+        if isinstance(voice, str) and voice in CHILD_VOICES and self.settings.ready and not self.settings.tts_url:
+            raise UserError('童声需要在大模型设置中配置配音专用或通用 API Key。')
         if not isinstance(voice, str) or voice not in self.voices:
             raise UserError('当前模型不支持这个声音角色。')
         return replace(self.settings, voice=voice)
@@ -634,20 +727,24 @@ class VideoDuplexBridge(DuplexBridge):
         if voice != self.settings.voice:
             self.phase = 'updating_voice'
             try:
-                update = self.configure(settings)
+                update = self.session_update(settings)
+                self.update_acks.append('voice')
                 await self._send(update)
                 ack = await self._wait('session.updated', self.settings.ready_timeout)
-                session = ack.get('session') or {}
-                confirmed = (session.get('audio', {}).get('output', {}).get('voice') or session.get('voice'))
-                if confirmed and confirmed != update['session']['audio']['output']['voice']:
-                    raise UserError('云端未确认所选音色，请重新接通。')
+                self.check_voice_ack(ack, update)
                 self.settings = settings
             except UpstreamRejected as exc:
                 await self.emit({'type': 'voice.rejected', 'voice': self.settings.voice, 'message': str(exc)})
                 return
+            except UserError as exc:
+                await self.fail(str(exc))
+                await self.close()
+                return
             finally:
                 if not self._closing:
                     self.phase = 'idle'
+        if self.embodied_service:
+            self.embodied_service.active_voice = voice
         await self.emit({'type': 'voice.changed', 'voice': voice})
 
     async def set_microphone(self, enabled):
@@ -656,6 +753,8 @@ class VideoDuplexBridge(DuplexBridge):
         self.mic_enabled = enabled
         if not enabled:
             self.pending_image = None
+            await self._finish_probe()
+            self._reset_gate()
             if self.received_audio:
                 # Let VAD finish speech even when the mic stops mid-word.
                 silence = base64.b64encode(bytes(INPUT_RATE * 2)).decode('ascii')
@@ -664,7 +763,8 @@ class VideoDuplexBridge(DuplexBridge):
 
     async def handle(self, data):
         kind = data.get('type') if isinstance(data, dict) else None
-        if kind not in ('image.append', 'audio.append', 'microphone.set', 'session.voice'):
+        if kind not in ('image.append', 'audio.append', 'microphone.set', 'session.voice',
+                        'session.scene', 'session.refresh_context', 'camera.set'):
             return await super().handle(data)
         try:
             if self.phase != 'idle':
@@ -673,11 +773,28 @@ class VideoDuplexBridge(DuplexBridge):
                 await self.set_microphone(data.get('enabled'))
             elif kind == 'session.voice':
                 await self.change_voice(data.get('voice'))
+            elif kind == 'session.scene':
+                scene = self.check_scene(data.get('scene'))
+                if scene != self.scene:
+                    self._reset_gate()
+                    self.pending_image = None
+                    await self._send({'type': 'input_audio_buffer.clear'})
+                    self.scene = scene
+                await self.refresh_context()
+                await self.emit({'type': 'session.scene', 'scene': scene})
+            elif kind == 'session.refresh_context':
+                await self.refresh_context()
+            elif kind == 'camera.set':
+                if not isinstance(data.get('enabled'), bool):
+                    raise UserError('摄像头状态无效')
+                self.share_camera = data['enabled']
+                self.pending_image = None
+                await self.refresh_context()
+                await self.emit({'type': 'camera.changed', 'enabled': self.share_camera})
             elif self.mic_enabled:
                 if kind == 'audio.append':
                     await self._append_audio(data)
-                    self.received_audio = True
-                else:
+                elif self.share_camera:
                     decode_jpeg(data.get('jpeg_b64'))
                     self.pending_image = data['jpeg_b64']
                     self.frame_time = asyncio.get_running_loop().time()
@@ -685,8 +802,10 @@ class VideoDuplexBridge(DuplexBridge):
             await self.fail(str(exc))
 
     async def _on_stream(self, event):
-        kind = event.get('type')
+        kind = event.get('type') or ''
         response = event.get('response_id') or (event.get('response') or {}).get('id', '')
+        if self.embodied_service and await self._on_live_event(event, kind, response):
+            return
         if kind == 'input_audio_buffer.speech_started':
             await self.stop_narration()
             self.child_response = self.reply_text = ''
@@ -715,12 +834,244 @@ class VideoDuplexBridge(DuplexBridge):
                     return
         await super()._on_stream(event)
 
+    def _turn(self, item):
+        if item and item not in self.turns and '' in self.turns and not self.turns[''].transcript:
+            # Some peers send response.created before the corresponding ASR item ID.
+            pending = self.turns.pop('')
+            pending.item = item
+            self.turns[item] = pending
+        if item not in self.turns:
+            self.turns[item] = LiveTurn(item, self.scene, self.embodied_service.active_user_id)
+            if len(self.turns) > 32:
+                self.turns.popitem(last=False)
+        return self.turns[item]
+
+    async def _complete_live(self, turn):
+        # ASR completion and response.done are independently delivered by Omni.
+        if turn.recorded or not turn.done or not turn.transcript:
+            return
+        turn.recorded = True
+        reply = spoken_text(turn.reply).strip()
+        if not turn.blocked and reply:
+            update = self.embodied_service.record_live_turn(turn.transcript, reply, scene=turn.scene,
+                                                            user_id=turn.user_id)
+            await self.emit({'type': 'embodied.update', 'item_id': turn.item, 'response_id': turn.response, **update})
+            await self.refresh_context()
+            if not turn.interrupted:
+                if turn.voice in CHILD_VOICES or turn.needs_redub:
+                    await self.stop_narration()
+                    self.narration = asyncio.create_task(self.narrate(turn.response, turn.voice, reply))
+                    turn.audio.clear()
+                    return
+                for start in range(0, len(turn.audio), 32_000):
+                    chunk = turn.audio[start:start + 32_000]
+                    await self.emit({'type': 'response.audio.delta', 'response_id': turn.response,
+                                     'delta': base64.b64encode(chunk).decode('ascii')})
+        turn.audio.clear()
+        await self.emit({'type': 'response.done', 'response_id': turn.response})
+
+    async def _on_live_event(self, event, kind, response):
+        item = event.get('item_id') or self.speech_item
+        if kind == 'input_audio_buffer.speech_started':
+            for previous in self.turns.values():
+                previous.interrupted = True
+                previous.audio.clear()
+            self._turn(item)
+        elif kind == 'input_audio_buffer.committed':
+            self._turn(item)
+        elif kind in ('conversation.item.input_audio_transcription.completed',
+                      'conversation.item.input_audio_transcription.failed'):
+            await self._live_transcript(event, item)
+            return True
+        elif kind.startswith('response.') and response:
+            await self._live_response(event, kind, response)
+            return True
+        return False
+
+    async def _live_transcript(self, event, item):
+        if not item:
+            item = next((t.item for t in self.turns.values() if not t.transcript), '')
+        turn = self._turn(item)
+        text = (event.get('transcript') or event.get('text') or '').strip()
+        if turn.transcript:
+            return
+        if not text:
+            turn.blocked = True
+            turn.transcript = '[未听清]'
+            await self.emit({'type': 'voice.notice', 'message': '这一句没有听清，请再说一次。'})
+            await self._complete_live(turn)
+            return
+        update = await asyncio.to_thread(self.embodied_service.dispatch_live_user_intent, text,
+                                         scene=turn.scene, user_id=turn.user_id)
+        turn.user_id = update['active_user']['user_id']
+        turn.blocked = update['blocked']
+        turn.transcript = '[已拦截]' if turn.blocked else text
+        if not turn.blocked:
+            await super()._on_stream(event)
+        await self.emit({'type': 'embodied.update', 'item_id': item, **update})
+        if turn.blocked:
+            if turn.response and self.active_response == turn.response:
+                await self._send({'type': 'response.cancel'})
+            await self._refusal(update['reply'])
+        elif update['action_notice']:
+            await self.refresh_context()
+        await self._complete_live(turn)
+
+    async def _live_response(self, event, kind, response):
+        turn = next((t for t in self.turns.values() if t.response == response), None)
+        if turn is None:
+            turn = next((t for t in self.turns.values() if not t.response), None)
+            if turn is None:
+                turn = self._turn('')
+            turn.response, turn.voice = response, self.settings.voice
+        if kind == 'response.created':
+            self.active_response = response
+            if turn.blocked:
+                await self._send({'type': 'response.cancel'})
+            else:
+                await self.stop_narration()
+                await super()._on_stream(event)
+            return
+        if kind == 'response.done':
+            if self.active_response == response:
+                self.active_response = ''
+            self.captions.clean(event)
+            result = event.get('response') or {}
+            if result.get('status', 'completed') != 'completed':
+                turn.recorded = True
+                turn.audio.clear()
+                await super()._on_stream(event)
+                return
+            final = ''.join(part.get('transcript') or part.get('text') or ''
+                            for message in result.get('output', []) for part in message.get('content', []))
+            turn.reply = final or turn.reply
+            turn.needs_redub |= '喵' in turn.reply
+            turn.done = True
+            await self._complete_live(turn)
+            return
+        if turn.blocked or turn.recorded:
+            return
+        if kind == 'response.audio.delta':
+            if not turn.interrupted and turn.voice not in CHILD_VOICES:
+                turn.audio.extend(base64.b64decode(event['delta'], validate=True))
+                if len(turn.audio) > OUTPUT_RATE * 2 * 120:
+                    turn.audio.clear()
+                    turn.interrupted = True
+            return
+        if kind in ('response.text.delta', 'response.audio_transcript.delta'):
+            turn.reply += event.get('delta', '')
+        elif kind in ('response.text.done', 'response.audio_transcript.done'):
+            turn.reply = event.get('transcript') or event.get('text') or turn.reply
+        turn.needs_redub |= '喵' in turn.reply
+        await super()._on_stream(event)
+
+    def owner_gate_enabled(self):
+        return self.scene == 'study' and bool(self.embodied_service.voiceprint.list_speakers())
+
+    async def _identify(self, pcm, scene):
+        result = await asyncio.to_thread(self.embodied_service.verify_live_audio, pcm,
+                                         scene=scene, sample_rate=INPUT_RATE)
+        if self.scene == scene and not self._closing:
+            await self.emit({'type': 'voiceprint.identified', 'speaker': result})
+
+    async def _refusal(self, reply):
+        await self.stop_narration()
+        for turn in self.turns.values():
+            turn.interrupted = True
+            turn.audio.clear()
+        response = 'local_' + uuid.uuid4().hex
+        # Use the normal playback lifecycle even though the rejected audio never
+        # created a cloud VAD item. No microphone transcript is fabricated.
+        await self.emit({'type': 'input_audio_buffer.speech_started', 'item_id': response})
+        await self.emit({'type': 'input_audio_buffer.speech_stopped', 'item_id': response})
+        await self.emit({'type': 'response.created', 'response_id': response})
+        await self.emit({'type': 'response.text.done', 'response_id': response, 'text': reply})
+        self.narration = asyncio.create_task(self.narrate(response, self.settings.voice, reply))
+
+    async def _finish_probe(self):
+        if not self.probe:
+            return
+        pcm = bytes(self.probe)
+        self.probe.clear()
+        if not self.owner_gate_enabled():
+            task = asyncio.create_task(self._identify(pcm, self.scene))
+            self.identifications.add(task)
+            task.add_done_callback(self.identifications.discard)
+            self.gate_state = 'open'
+            if self.held:
+                await self._forward_audio(self.held)
+                self.held.clear()
+            return
+        gate = await asyncio.to_thread(self.embodied_service.verify_live_audio, pcm,
+                                       scene=self.scene, sample_rate=INPUT_RATE)
+        if gate.get('allowed'):
+            self.gate_state = 'open'
+            await self.emit({'type': 'voiceprint.identified', 'speaker': gate})
+            await self._forward_audio(self.held)
+        else:
+            self.gate_state = 'blocked'
+            self.pending_image = None
+            self.received_audio = False
+            await self._send({'type': 'input_audio_buffer.clear'})
+            if self.active_response:
+                await self._send({'type': 'response.cancel'})
+            self.embodied_service.mcp.record_voice_block()
+            reply = gate.get('reply') or '专注学习模式已开启，我现在只听主人说话哦！'
+            await self.emit({'type': 'voiceprint.blocked', 'speaker': {**gate, 'allowed': False},
+                             'reply': reply, 'face_id': 7, 'traces': self.embodied_service.mcp.traces(limit=25)})
+            await self._refusal(reply)
+        self.held.clear()
+
     async def _append_audio(self, data):
+        pcm = decode_pcm(data.get('pcm16_b64'))
+        service = self.embodied_service
+        if not service:
+            return await self._forward_audio(pcm)
+        gated = self.owner_gate_enabled()
+        if self.gate_required != gated:
+            self._reset_gate()
+            self.gate_required = gated
+        if not gated:
+            await self._forward_audio(pcm)
+        # Examine 20 ms windows even when a client batches several turns in a packet.
+        window = INPUT_RATE * 2 // 50
+        outgoing = bytearray()
+        for start in range(0, len(pcm), window):
+            frame = pcm[start:start + window]
+            samples = np.frombuffer(frame, dtype='<i2').astype(np.float32)
+            voiced = np.mean(samples * samples) >= 105 ** 2
+            self.quiet_bytes = 0 if voiced else self.quiet_bytes + len(frame)
+            if self.gate_state == 'waiting' and voiced:
+                self.probe.extend(frame)
+            if gated:
+                if self.gate_state == 'open':
+                    outgoing.extend(frame)
+                elif self.gate_state == 'waiting' and self.probe:
+                    self.held.extend(frame)
+                elif not voiced and self.gate_state == 'waiting':
+                    outgoing.extend(bytes(len(frame)))
+            end_of_speech = self.quiet_bytes >= INPUT_RATE * 2 * 0.35
+            target = INPUT_RATE * 2 * (0.55 if gated else 0.8)
+            if self.probe and (len(self.probe) >= target or end_of_speech or len(self.held) >= MAX_PCM_MESSAGE):
+                if outgoing:
+                    await self._forward_audio(outgoing)
+                    outgoing.clear()
+                await self._finish_probe()
+            if end_of_speech:
+                self._reset_gate()
+        if outgoing:
+            await self._forward_audio(outgoing)
+
+    async def _forward_audio(self, pcm):
+        if not pcm:
+            return
         item = self.speech_item
-        await super()._append_audio(data)
+        await self._send({'type': 'input_audio_buffer.append', 'audio': base64.b64encode(pcm).decode('ascii')})
+        self.received_audio = True
         now = asyncio.get_running_loop().time()
         # Server VAD needs audio from this speech turn before its first image.
-        if (item and self.speech_item == item and self.pending_image
+        if (item and self.speech_item == item and self.share_camera and self.pending_image
+                and (not self.gate_required or self.gate_state == 'open')
                 and now - self.frame_time < 2.5 and now - self.sent_at >= 1):
             frame, self.pending_image = self.pending_image, None
             self.sent_at = now
@@ -728,7 +1079,7 @@ class VideoDuplexBridge(DuplexBridge):
 
 
 async def video_chat_page(_request):
-    raise web.HTTPFound(location='/?activity=video')
+    raise web.HTTPFound(location='/?tab=chat&mode=video')
 
 
 def request_settings(request):
@@ -743,19 +1094,23 @@ async def child_audio(http, settings, voice, text):
     return pcm
 
 
-async def omni_sample(http, settings):
+async def _omni_pcm(http, settings, text):
+    if not settings.ready:
+        raise UserError(settings.reason or '实时配音服务尚未配置。')
     headers = {'Authorization': 'Bearer ' + settings.key}
     if settings.workspace_id:
         headers['X-DashScope-WorkSpace'] = settings.workspace_id
     async with http.ws_connect(with_model(settings.url, settings.model), headers=headers) as ws:
         if (await ws.receive_json()).get('type') != 'session.created':
             raise UserError('声音服务没有就绪。')
-        update = VideoDuplexBridge.configure(settings)
-        update['session'].update(turn_detection=None, instructions='你是试听配音员。只朗读给定的一句台词，保留原文。')
+        update = DuplexBridge.configure(settings)
+        update['session'].update(turn_detection=None, instructions='只朗读给定的台词，保留原文。' + VOICE_STYLE)
         await ws.send_json(update)
-        if (await ws.receive_json()).get('type') != 'session.updated':
+        ack = await ws.receive_json()
+        if ack.get('type') != 'session.updated':
             raise UserError('声音服务没有确认该音色。')
-        script = f'请只逐字朗读引号中的台词，不要回应台词，也不要添加称呼或开场白：“{PREVIEW_TEXT}”'
+        DuplexBridge.check_voice_ack(ack, update)
+        script = f'请只逐字朗读引号中的台词，不要回应台词，也不要添加称呼或开场白：“{text}”'
         await ws.send_json({'type': 'conversation.item.create', 'item': {'type': 'message', 'role': 'user',
                             'content': [{'type': 'input_text', 'text': script}]}})
         await ws.send_json({'type': 'response.create', 'response': {'instructions': script}})
@@ -765,19 +1120,38 @@ async def omni_sample(http, settings):
             event = await ws.receive_json()
             if event['type'] == 'response.audio.delta':
                 pcm.extend(base64.b64decode(event['delta'], validate=True))
-                if len(pcm) > OUTPUT_RATE * 2 * 15:
-                    raise UserError('试听语音过长。')
+                if len(pcm) > OUTPUT_RATE * 2 * 120:
+                    raise UserError('合成语音过长。')
             elif event['type'] == 'response.audio_transcript.delta':
                 transcript += event.get('delta', '')
             elif event['type'] == 'response.audio_transcript.done':
                 transcript = event.get('transcript') or transcript
             elif event['type'] == 'response.done' and pcm:
                 normalized = ''.join(char for char in transcript if char.isalnum()).replace('玩儿', '玩')
-                if normalized == ''.join(char for char in PREVIEW_TEXT if char.isalnum()):
+                if (normalized == ''.join(char for char in text if char.isalnum()).replace('玩儿', '玩')
+                        and len(pcm) % 2 == 0 and event.get('response', {}).get('status', 'completed') == 'completed'):
                     return pcm
-                raise UserError('云端没有按试听台词朗读，请重试。')
+                raise UserError('云端没有按台词朗读，请重试。')
             elif event['type'] in {'response.done', 'error'}:
-                raise UserError('未能生成该音色的试听。')
+                raise UserError('未能生成该音色的语音。')
+
+
+async def omni_sample(http, settings):
+    return await _omni_pcm(http, settings, PREVIEW_TEXT)
+
+
+def _wav(pcm):
+    buf = io.BytesIO()
+    with wave.open(buf, 'wb') as wav:
+        wav.setparams((1, 2, OUTPUT_RATE, 0, 'NONE', ''))
+        wav.writeframes(pcm)
+    return buf.getvalue()
+
+
+async def synthesize_omni_tts(http, settings, voice, text):
+    async with asyncio.timeout(30):
+        pcm = await _omni_pcm(http, replace(settings, voice=voice), spoken_text(text))
+    return _wav(pcm)
 
 
 async def voice_preview(request):
@@ -791,18 +1165,19 @@ async def voice_preview(request):
                 pcm = await child_audio(http, settings, voice, PREVIEW_TEXT)
             else:
                 pcm = await omni_sample(http, replace(settings, voice=voice))
-        buf = io.BytesIO()
-        with wave.open(buf, 'wb') as wav:
-            wav.setparams((1, 2, OUTPUT_RATE, 0, 'NONE', ''))
-            wav.writeframes(pcm)
-        return web.Response(body=buf.getvalue(), content_type='audio/wav',
+        return web.Response(body=_wav(pcm), content_type='audio/wav',
                             headers={'Cache-Control': 'no-store'})
     except (aiohttp.ClientError, RuntimeError, ValueError, TimeoutError, UserError):
         raise web.HTTPBadGateway(text='试听暂时不可用，请再试一次。') from None
 
 
 async def realtime_status(request):
+    from .embodied import EMBODIED_SERVICE
+
     settings = request_settings(request)
+    service = request.app.get(EMBODIED_SERVICE)
+    if service and service.active_voice in video_voices(settings):
+        settings = replace(settings, voice=service.active_voice)
     voices = video_voices(settings)
     # The bundled Omni samples were recorded with this exact realtime model.
     samples = {voice: f'/static/voice-samples/{voice}.wav' for voice in voices
@@ -815,8 +1190,15 @@ async def realtime_status(request):
 async def realtime_ws(request):
     socket = web.WebSocketResponse(heartbeat=20, max_msg_size=2_000_000)
     await socket.prepare(request)
-    bridge_type = VideoDuplexBridge if request.path == '/ws/video-chat' else DuplexBridge
-    bridge = bridge_type(socket, request_settings(request))
+    settings = request_settings(request)
+    if request.path == '/ws/video-chat':
+        from .embodied import EMBODIED_SERVICE
+        service = request.app.get(EMBODIED_SERVICE)
+        bridge = VideoDuplexBridge(socket, settings, embodied_service=service)
+        if service and service.active_voice in bridge.voices:
+            bridge.settings = bridge.with_voice(service.active_voice)
+    else:
+        bridge = DuplexBridge(socket, settings)
     await bridge.emit({'type': 'status', **bridge.settings.public()})
     try:
         async for msg in socket:

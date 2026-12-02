@@ -21,6 +21,8 @@ export const PREVIEW_ROTATION = 90;
 export const SCREEN_UVS = Object.freeze([1, 0, 1, 1, 0, 1, 1, 0, 0, 1, 0, 0]);
 
 // 素材编号及待机权重来自固件 pickRandomAnim。
+// 4 惊讶 / 6 哭泣 / 7 无语 / 8 犯困仍留在表里，供显式播放和旧版待机抽签。
+// 温和待机只抽 1/2/3，避免没事突然大哭、惊讶或无语。
 export const ANIMS = Object.freeze([
     {id: 1, name: 'idle1', weight: 15},
     {id: 2, name: 'idle2', weight: 30},
@@ -31,6 +33,8 @@ export const ANIMS = Object.freeze([
     {id: 7, name: 'speechless', weight: 5},
     {id: 8, name: 'boring', weight: 10}
 ]);
+
+export const CALM_IDLE_IDS = Object.freeze([1, 2, 3]);
 
 const SMILE_URL = '/static/expressions/smile.webp';
 
@@ -53,6 +57,22 @@ export function pickWeighted(ids, weights, roll) {
         if (roll < cursor) return ids[i];
     }
     return ids[ids.length - 1];
+}
+
+// calmIdle 为真时，待机抽签只保留眨眼 1/2/3。池子里没有这三帧时退回目录里的温和帧，
+// 绝不把惊讶、哭泣、无语、犯困放回随机循环。
+export function idleCandidates(pool = ANIMS, calmIdle = false) {
+    const source = Array.isArray(pool) && pool.length ? pool : ANIMS;
+    if (!calmIdle) return source;
+    const calm = source.filter(item => CALM_IDLE_IDS.includes(item.id));
+    if (calm.length) return calm;
+    return ANIMS.filter(item => CALM_IDLE_IDS.includes(item.id));
+}
+
+export function pickIdleId(roll, options = {}) {
+    const calm = options.calmIdleOnly === true || options.calmIdle === true;
+    const pool = idleCandidates(options.pool || ANIMS, calm);
+    return pickWeighted(pool.map(item => item.id), pool.map(item => item.weight), roll);
 }
 
 // frame 是刚画上的帧。单次片段结束时 expressionDone，随后固件会进入待机循环。
@@ -93,6 +113,7 @@ export function createFacePlayer(options = {}) {
 
     let token = 0;
     let available = ANIMS;
+    let calmIdle = options.calmIdleOnly === true || options.calmIdle === true;
     let mode = 'smile';
     let waiter = null;
     let endFade = null;
@@ -179,8 +200,13 @@ export function createFacePlayer(options = {}) {
         return pickWeighted(ids, weights, roll);
     }
 
+    function setCalmIdle(enabled) {
+        calmIdle = enabled !== false;
+        return calmIdle;
+    }
+
     function pickIdle() {
-        return pickFrom(available);
+        return pickFrom(idleCandidates(available, calmIdle));
     }
 
     function evictExcept(anim) {
@@ -342,8 +368,10 @@ export function createFacePlayer(options = {}) {
         const allow = availableIds == null ? null : new Set([].concat(availableIds).map(Number));
         const pool = allow ? ANIMS.filter(item => allow.has(item.id)) : ANIMS;
         const idleStart = id == null || id === '';
-        const anim = idleStart ? pickFrom(pool) : Number(id);
-        if (!pool.some(item => item.id === anim)) {
+        const idlePool = idleCandidates(pool, calmIdle);
+        const anim = idleStart ? pickFrom(idlePool) : Number(id);
+        const permitted = idleStart ? idlePool : pool;
+        if (!permitted.some(item => item.id === anim)) {
             return Promise.reject(new Error('表情资源不存在'));
         }
         available = pool;
@@ -417,7 +445,13 @@ export function createFacePlayer(options = {}) {
 
     reset();
 
-    return {canvas: () => canvas, ready: () => ready, play, stop, reset, showColor, showText};
+    return {
+        canvas: () => canvas,
+        ready: () => ready,
+        play, stop, reset, showColor, showText,
+        setCalmIdle,
+        calmIdle: () => calmIdle
+    };
 }
 
 function takeCanvas(given) {

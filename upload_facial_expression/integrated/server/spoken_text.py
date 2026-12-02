@@ -1,9 +1,12 @@
 """Formatting shared by the robot's spoken replies and classroom narration."""
 
+NATURAL_SPEECH = '说话自然温和，不要使用“喵”等猫叫拟声词或刻意卖萌口癖。'
+
 VOICE_STYLE = (
+    NATURAL_SPEECH +
     '每次都按可以直接朗读的口语作答。用声音表达亲切，用逗号停顿，用句号、问号或感叹号收尾。'
-    '例如说“喵，你好呀！”，或“我们一起数三到五只小猫。”'
-    '不要写或念波浪号，模仿猫叫或复述原话时也要省去拖音符号。数字范围用“到”连接。'
+    '例如说“你好呀！”，或“我们一起数三到五只小猫。”'
+    '不要写或念波浪号，复述原话时也要省去拖音符号。数字范围用“到”连接。'
 )
 
 
@@ -17,6 +20,8 @@ class SpokenText:
     def feed(self, text):
         out = []
         for char in text:
+            if char == '喵':
+                continue
             if char in '～~〜':
                 self.range_pending = self.after_number
                 continue

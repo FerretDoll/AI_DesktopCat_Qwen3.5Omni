@@ -2,7 +2,10 @@ const api = '/api/ai-settings';
 const index = document.querySelector('#index'), panels = document.querySelector('#panels');
 const form = document.querySelector('#form'), feedback = document.querySelector('#feedback');
 const save = document.querySelector('#save'), reload = document.querySelector('#reload');
-let revision = '', busy = false, stale = false;
+const dialog = document.querySelector('#settingsDialog');
+const close = document.querySelector('#closeSettings');
+let revision = '', busy = false, stale = false, generation = 0;
+let selectedGroup = 'access';
 const editors = new Map();
 
 function element(tag, text, className) {
@@ -49,7 +52,7 @@ function addField(field) {
   let clear;
   let hint = '';
   if (field.secret) {
-    input.placeholder = field.configured ? '已配置，可输入新的 Key' : '输入 API Key';
+    input.placeholder = field.configured ? '••••••••（已配置，可输入新 Key）' : '输入 API Key';
     if (field.name === 'QWEN_COMPAT_API_KEY') hint = '百炼接口可使用通用密钥。自定义地址使用该提供商的密钥。';
     else if (!field.configured && field.name !== 'DASHSCOPE_API_KEY') hint = '留空时使用通用密钥。';
     if (field.configured && !field.managed) {
@@ -76,14 +79,12 @@ function addField(field) {
   return row;
 }
 
-function showPanel() {
-  const selected = [...index.children].find(a => a.hash === location.hash) || index.firstElementChild;
-  if (!selected) return;
-  for (const link of index.children) {
-    const current = link === selected;
-    if (current) link.setAttribute('aria-current', 'page');
-    else link.removeAttribute('aria-current');
-    document.getElementById(link.hash.slice(1)).hidden = !current;
+function showPanel(group) {
+  selectedGroup = group;
+  for (const button of index.children) {
+    const current = button.dataset.group === group;
+    button.setAttribute('aria-pressed', String(current));
+    document.getElementById(button.getAttribute('aria-controls')).hidden = !current;
   }
 }
 
@@ -93,12 +94,15 @@ function display(data) {
   index.replaceChildren();
   panels.replaceChildren();
   for (const group of data.groups) {
-    const link = element('a', group.title);
-    link.href = '#' + group.id;
-    index.append(link);
     const panel = document.createElement('section');
-    panel.id = group.id;
-    const title = element('h2', group.title);
+    panel.id = 'settings-' + group.id;
+    const button = element('button', group.title);
+    button.type = 'button';
+    button.dataset.group = group.id;
+    button.setAttribute('aria-controls', panel.id);
+    button.onclick = () => showPanel(group.id);
+    index.append(button);
+    const title = element('h3', group.title);
     title.id = 'title-' + group.id;
     panel.setAttribute('aria-labelledby', title.id);
     const fields = element('div', '', 'fields');
@@ -108,50 +112,85 @@ function display(data) {
   }
   stale = false;
   reload.hidden = true;
-  showPanel();
+  showPanel(selectedGroup);
 }
 
 async function load() {
+  const request = ++generation;
+  form.inert = true;
+  save.disabled = true;
+  reload.hidden = true;
+  status('正在读取本机配置…');
   try {
     const response = await fetch(api, {cache: 'no-store'});
     if (!response.ok) throw new Error();
-    display(await response.json());
+    const data = await response.json();
+    if (request !== generation) return;
+    display(data);
     updateControls();
     status('已读取本机设置');
   } catch {
+    if (request !== generation) return;
+    stale = true;
     status('未能读取本机配置。', true);
     reload.hidden = false;
+  } finally {
+    if (request === generation) form.inert = false;
   }
 }
 form.addEventListener('input', updateControls);
 form.addEventListener('submit', async event => {
   event.preventDefault();
   if (save.disabled) return;
+  const request = generation;
   const patch = changes();
   busy = true;
+  close.disabled = true;
   form.inert = true;
   save.disabled = true;
   status('正在保存…');
   try {
     const response = await fetch(api, {method: 'PATCH', headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({revision, changes: patch})});
+    if (request !== generation) return;
     if (response.status === 409) {
       stale = true;
       reload.hidden = false;
       throw new Error('其他窗口已修改设置。重新载入会放弃本页的待保存更改。');
     }
     const data = await response.json();
+    if (request !== generation) return;
     if (!response.ok) throw new Error(data.error || '保存失败，请重试。');
     display(data);
     status('设置已保存到本机');
+    dialog.dispatchEvent(new Event('settingssaved'));
   } catch (error) {
-    status(error.message || '无法连接本机服务。', true);
+    if (request === generation) status(error.message || '无法连接本机服务。', true);
   } finally {
-    busy = false;
-    form.inert = false;
-    save.disabled = stale || !Object.keys(changes()).length;
+    if (request === generation) {
+      busy = false;
+      close.disabled = false;
+      form.inert = false;
+      save.disabled = stale || !Object.keys(changes()).length;
+    }
   }
 });
 reload.onclick = load;
-window.addEventListener('hashchange', showPanel);
-load();
+
+export function openSettings() {
+  if (dialog.open) return;
+  dialog.showModal();
+  load();
+}
+
+close.onclick = () => dialog.close();
+dialog.addEventListener('cancel', event => { if (busy) event.preventDefault(); });
+dialog.addEventListener('close', () => {
+  generation++;
+  busy = stale = false;
+  close.disabled = false;
+  selectedGroup = 'access';
+  editors.clear();
+  index.replaceChildren();
+  panels.replaceChildren();
+});

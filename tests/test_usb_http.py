@@ -15,11 +15,41 @@ class HTTPTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         await self.client.close()
 
+    async def test_hardware_status_is_read_only_and_tab_scoped(self):
+        response = await self.client.get('/api/hardware/status')
+        self.assertEqual(response.status, 200)
+        self.assertEqual(await response.json(), {'connected': False, 'owned_by_tab': False, 'port': None})
+
+        class OpenPort:
+            is_open = True
+            port = '/dev/cu.usbmodem'
+
+        previous = server.device.port
+        service = self.client.server.app[server.SERVICE]
+        server.device.port = OpenPort()
+        try:
+            service.debug_tab = 'tab-a'
+            other = await self.client.get('/api/hardware/status?tab_id=tab-b')
+            self.assertEqual(await other.json(), {
+                'connected': True, 'owned_by_tab': False, 'port': '/dev/cu.usbmodem'})
+            mine = await self.client.get('/api/hardware/status?tab_id=tab-a')
+            self.assertTrue((await mine.json())['owned_by_tab'])
+            service.debug_tab = None
+            service.debug_owner_tab_id = 'tab-a'
+            fallback = await self.client.get('/api/hardware/status?tab_id=tab-a')
+            self.assertTrue((await fallback.json())['owned_by_tab'])
+        finally:
+            server.device.port = previous
+            service.debug_tab = None
+            if hasattr(service, 'debug_owner_tab_id'):
+                del service.debug_owner_tab_id
+
     async def test_hardware_page_available_without_connecting_a_device(self):
         with patch.object(server.device, 'connect') as connect:
             response = await self.client.get('/hardware')
             self.assertEqual(response.status, 200)
-            self.assertIn('USB 硬件测试', await response.text())
+            self.assertEqual(response.url.query['tab'], 'hardware')
+            self.assertIn('id="view-hardware"', await response.text())
             connect.assert_not_called()
 
     async def test_workbench_serves_the_original_print_source_and_assembled_parts(self):

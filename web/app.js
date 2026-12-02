@@ -1,4 +1,4 @@
-import {pcm16Wav} from './media.js';
+import {cameraJpeg, captureCameraImage, pcm16Wav} from './media.js';
 import {drawTrackedFrame} from './twin/vision-preview.js';
 const $ = id => document.getElementById(id);
 const debugTab = crypto.randomUUID();
@@ -25,6 +25,12 @@ let mode = 'laptop';
 let changingConnection = false;
 let laptopIO = null;
 let laptopFollowing = false;
+let trackTarget = 'hand';
+let laptopTrackIntent = 'idle';
+let faceToken = 0;
+let faceActive = false;
+let faceFollow = false;
+let servoWritePending = false;
 // Names follow pickRandomAnim / expressionToAnim in the executable sketch.
 const expressions = ['待机一', '待机二', '待机三', '惊讶', '开心', '哭泣', '无语', '无聊'];
 const results = {},
@@ -489,16 +495,227 @@ on('stop', async () => {
     log('设备确认停止，舵机保持当前位置。');
 });
 
+function faceVisionPath(yaw, pitch) {
+    const query = new URLSearchParams({
+        track: 'face',
+        aruco: '0',
+        posture: '0',
+        yaw: String(Math.round(Number(yaw) || 90)),
+        pitch: String(Math.round(Number(pitch) || 90))
+    });
+    return `/api/embodied/vision?${query}`;
+}
+
+function stopFaceLoop(hide = true) {
+    faceToken += 1;
+    faceActive = false;
+    faceFollow = false;
+    if (!hide) return;
+    const overlay = $('overlay');
+    if (overlay) overlay.hidden = true;
+}
+
+function drawFaceOverlay(canvas, frame, face) {
+    const width = frame.naturalWidth || frame.width;
+    const height = frame.naturalHeight || frame.height;
+    if (!canvas || !width || !height) return;
+    if (canvas.width !== width) canvas.width = width;
+    if (canvas.height !== height) canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    ctx.drawImage(frame, 0, 0, width, height);
+    const box = face?.detected ? face.box : null;
+    if (Array.isArray(box) && box.length >= 4 && box.every(value => Number.isFinite(Number(value)))) {
+        const [bx, by, bw, bh] = box.map(Number);
+        const x = bx * width;
+        const y = by * height;
+        const w = bw * width;
+        const h = bh * height;
+        ctx.lineWidth = Math.max(2, Math.min(width, height) / 180);
+        ctx.strokeStyle = '#1f9d55';
+        ctx.strokeRect(x, y, w, h);
+        const name = String(face.name || '新朋友');
+        const fontSize = Math.max(13, Math.round(Math.min(width, height) / 28));
+        ctx.font = `700 ${fontSize}px "PingFang SC", "Microsoft YaHei", sans-serif`;
+        const labelH = fontSize + 10;
+        const labelW = Math.min(Math.max(0, width - x), ctx.measureText(name).width + 16);
+        const labelY = y >= labelH ? y - labelH : y;
+        ctx.fillStyle = 'rgba(23, 100, 87, 0.92)';
+        ctx.fillRect(x, labelY, labelW, labelH);
+        ctx.fillStyle = '#f4fff6';
+        ctx.fillText(name, x + 8, labelY + fontSize);
+    }
+    canvas.hidden = false;
+}
+
+function noteFace(face, following) {
+    if (face?.detected) {
+        const name = face.name || '新朋友';
+        $('trackingMeta').textContent = `识别到 ${name} · ${following ? '跟随中' : '仅识别'}`;
+        return;
+    }
+    $('trackingMeta').textContent = '未检测到人脸 · 保持当前位置';
+}
+
+function currentHeadAngles() {
+    const live = CatTwin.angles();
+    return {
+        yaw: lastStatus?.angles?.[2] ?? live[2] ?? 90,
+        pitch: lastStatus?.angles?.[3] ?? live[3] ?? 90
+    };
+}
+
+async function waitForVideoFrame(video, token) {
+    for (let i = 0; i < 40; i++) {
+        if (token !== faceToken) return false;
+        if (video?.videoWidth && video.videoHeight) return true;
+        await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    return !!(video?.videoWidth && video.videoHeight) && token === faceToken;
+}
+
+async function runLaptopFace(id) {
+    const generation = controlGeneration;
+    const token = ++faceToken;
+    faceActive = false;
+    faceFollow = false;
+    laptopFollowing = false;
+    $('overlay').hidden = true;
+    if (id === 'trackingStop') {
+        laptopTrackIntent = 'idle';
+        await laptopIO.start('trackingStop');
+        return;
+    }
+    laptopTrackIntent = id === 'follow' ? 'follow' : 'detect';
+    await laptopIO.start('trackingStop');
+    if (token !== faceToken || mode !== 'laptop' || generation !== controlGeneration || trackTarget !== 'face') return;
+    if ($('cameraStart').textContent !== '停止预览') await laptopIO.start('cameraStart');
+    const video = $('laptopCamera');
+    const ready = await waitForVideoFrame(video, token);
+    if (token !== faceToken || mode !== 'laptop' || generation !== controlGeneration || trackTarget !== 'face') return;
+    if (!ready) {
+        laptopTrackIntent = 'idle';
+        $('trackingMeta').textContent = $('cameraMeta')?.textContent || '请先打开摄像头';
+        return;
+    }
+    if (id === 'follow') {
+        clearTimeout(motionTimer);
+        motion = null;
+        $('autoIdle').checked = false;
+        setMotionLabel('', '手动控制 · 保持当前角度');
+    }
+    faceActive = true;
+    faceFollow = id === 'follow';
+    $('trackingMeta').textContent = faceFollow
+        ? '人脸跟随已开启，未检测到人脸时保持当前位置'
+        : '人脸识别：不会带动舵机';
+    log($('trackingMeta').textContent);
+    while (token === faceToken && faceActive && mode === 'laptop' && trackTarget === 'face') {
+        const started = performance.now();
+        try {
+            const frame = captureCameraImage(video);
+            const blob = await cameraJpeg(frame);
+            if (token !== faceToken || trackTarget !== 'face') return;
+            const angles = CatTwin.angles();
+            const data = await api(faceVisionPath(angles[2], angles[3]), blob, true);
+            if (token !== faceToken || mode !== 'laptop' || trackTarget !== 'face') return;
+            frameBlob = blob;
+            drawFaceOverlay($('overlay'), frame, data.face);
+            $('cameraEmpty').hidden = true;
+            $('cameraMeta').textContent = `同步追踪画面 · ${frame.width} × ${frame.height} · 人脸（端侧 LBPH）`;
+            noteFace(data.face, faceFollow);
+            if (faceFollow && data.face?.angles) {
+                const next = CatTwin.angles();
+                next[2] = Math.round(data.face.angles.yaw);
+                next[3] = Math.round(data.face.angles.pitch);
+                CatTwin.previewAll(next);
+                syncSliders();
+            }
+        } catch (error) {
+            if (token !== faceToken) return;
+            faceActive = false;
+            faceFollow = false;
+            laptopTrackIntent = 'idle';
+            $('overlay').hidden = true;
+            $('trackingMeta').textContent = `人脸识别不可用：${error.message}`;
+            log(error.message);
+            return;
+        }
+        await new Promise(resolve => setTimeout(resolve, Math.max(0, 140 - (performance.now() - started))));
+    }
+}
+
+async function trackUsbFace(blob, run, generation) {
+    const img = $('preview');
+    const head = currentHeadAngles();
+    const [data] = await Promise.all([
+        api(faceVisionPath(head.yaw, head.pitch), blob, true),
+        img.decode()
+    ]);
+    if (generation !== controlGeneration || run !== visionRun || trackTarget !== 'face') return;
+    drawFaceOverlay($('overlay'), img, data.face);
+    noteFace(data.face, follow);
+    const angles = data.face?.angles;
+    if (!angles || !follow || !connected || run !== visionRun || generation !== controlGeneration || CatTwin.mode() !== 'confirmed') return;
+    servoWritePending = true;
+    const yawData = await cmd('SERVO', {channel: 2, angle: Math.round(angles.yaw)});
+    if (connected && generation === controlGeneration && yawData?.result?.firmware) status(yawData.result);
+    if (follow && connected && run === visionRun && generation === controlGeneration && trackTarget === 'face' && CatTwin.mode() === 'confirmed') {
+        const pitchData = await cmd('SERVO', {channel: 3, angle: Math.round(angles.pitch)});
+        if (connected && generation === controlGeneration && pitchData?.result?.firmware) status(pitchData.result);
+    }
+    servoWritePending = false;
+}
+
+function selectTrackTarget(next) {
+    if (next !== 'hand' && next !== 'face' || trackTarget === next) return;
+    trackTarget = next;
+    $('trackHand').setAttribute('aria-pressed', String(next === 'hand'));
+    $('trackFace').setAttribute('aria-pressed', String(next === 'face'));
+    if (mode === 'laptop') {
+        if (laptopTrackIntent === 'idle') {
+            $('trackingMeta').textContent = next === 'face'
+                ? '人脸识别：先打开摄像头，再点识别或跟随。跟随会按人脸角度带动模型。'
+                : '先在摄像头画面中确认关键点，再开启跟随。使用电脑上的 MediaPipe，需安装可选依赖。';
+            return;
+        }
+        return useLaptopMedia(laptopTrackIntent);
+    }
+    if (!tracking) {
+        $('trackingMeta').textContent = next === 'face'
+            ? '人脸识别：先打开摄像头，再点识别或跟随。跟随会按人脸角度带动舵机。'
+            : '先在摄像头画面中确认关键点，再开启跟随。使用电脑上的 MediaPipe，需安装可选依赖。';
+        return;
+    }
+    invalidateVision();
+    $('trackingMeta').textContent = next === 'face'
+        ? (follow ? '人脸跟随已开启，未检测到人脸时保持当前位置' : '人脸识别：不会带动舵机')
+        : (follow ? '跟随已开启，未检测到手时保持当前位置' : '仅识别：不会带动舵机');
+}
+
 async function useLaptopMedia(id) {
     const generation = controlGeneration;
     const {createLaptopIO} = await import('./twin/laptop-io.js');
     if (mode !== 'laptop' || generation !== controlGeneration) return;
     if (!laptopIO) laptopIO = createLaptopIO({onFollow: followInSimulator, log});
+    if (id === 'cameraStart' && $('cameraStart').textContent === '停止预览') {
+        stopFaceLoop();
+        laptopTrackIntent = 'idle';
+    }
+    if (trackTarget === 'face' && (id === 'detect' || id === 'follow' || id === 'trackingStop')) {
+        await runLaptopFace(id);
+        return;
+    }
+    if (id === 'detect' || id === 'follow' || id === 'trackingStop') stopFaceLoop(faceActive || faceFollow);
     if (id === 'follow') {
         interruptLocalMotion();
         laptopFollowing = true;
-    } else if (id === 'detect' || id === 'trackingStop') {
+        laptopTrackIntent = 'follow';
+    } else if (id === 'detect') {
         laptopFollowing = false;
+        laptopTrackIntent = 'detect';
+    } else if (id === 'trackingStop') {
+        laptopFollowing = false;
+        laptopTrackIntent = 'idle';
     }
     await laptopIO.start(id);
 }
@@ -588,8 +805,14 @@ function setMotionLabel(action, detail) {
 }
 
 function stopFollowing() {
+    if (faceFollow) {
+        stopFaceLoop();
+        laptopTrackIntent = 'idle';
+        $('trackingMeta').textContent = '跟随已停止，舵机保持当前位置';
+    }
     if (!laptopFollowing) return;
     laptopFollowing = false;
+    laptopTrackIntent = 'idle';
     laptopIO?.start('trackingStop');
 }
 
@@ -605,6 +828,8 @@ function stopLocalSimulation() {
     clearTimeout(motionTimer);
     motion = null;
     laptopFollowing = false;
+    stopFaceLoop();
+    laptopTrackIntent = 'idle';
     if (laptopIO) {
         // stop releases tracks synchronously. A permission prompt may still
         // be pending; its eventual answer belongs to this discarded instance.
@@ -748,7 +973,7 @@ onMedia('detect', () => {
     cameraCount = 0;
     $('cameraStart').textContent = '停止预览';
     result('tracking', '测试中');
-    $('trackingMeta').textContent = '仅识别：不会带动舵机';
+    $('trackingMeta').textContent = trackTarget === 'face' ? '人脸识别：不会带动舵机' : '仅识别：不会带动舵机';
 });
 onMedia('follow', () => {
     if (!devicePose()) {
@@ -759,7 +984,9 @@ onMedia('follow', () => {
     preview = tracking = follow = true;
     $('cameraStart').textContent = '停止预览';
     result('tracking', '测试中');
-    $('trackingMeta').textContent = '跟随已开启，未检测到手时保持当前位置';
+    $('trackingMeta').textContent = trackTarget === 'face'
+        ? '人脸跟随已开启，未检测到人脸时保持当前位置'
+        : '跟随已开启，未检测到手时保持当前位置';
     syncSliders();
 });
 onMedia('trackingStop', () => {
@@ -768,6 +995,8 @@ onMedia('trackingStop', () => {
     $('trackingMeta').textContent = '跟随已停止，舵机保持当前位置';
     result('tracking', '待确认');
 });
+on('trackHand', () => selectTrackTarget('hand'));
+on('trackFace', () => selectTrackTarget('face'));
 on('clear', () => {
     logs.length = 0;
     $('log').textContent = '';
@@ -799,7 +1028,26 @@ async function poll() {
                     $('cameraEmpty').hidden = true;
                     cameraCount++;
                     $('cameraMeta').textContent = `已收到 ${cameraCount} 帧 · ${(cameraCount*1000/Math.max(1,performance.now()-cameraAt)).toFixed(1)} fps · ${(blob.size/1024).toFixed(1)} KB`;
-                    if (tracking) {
+                    if (tracking && trackTarget === 'face') {
+                        try {
+                            await trackUsbFace(blob, run, generation);
+                        } catch (e) {
+                            if (generation !== controlGeneration || run !== visionRun) return;
+                            invalidateVision();
+                            tracking = follow = false;
+                            if (servoWritePending) {
+                                CatTwin.rejectCommand();
+                                syncSliders();
+                                servoWritePending = false;
+                                result('tracking', '失败');
+                                $('trackingMeta').textContent = `跟随命令未确认：${e.message}`;
+                            } else {
+                                result('tracking', '失败');
+                                $('trackingMeta').textContent = `人脸识别不可用：${e.message}`;
+                            }
+                            log(e.message);
+                        }
+                    } else if (tracking) {
                         try {
                             const img = $('preview');
                             const [{points}] = await Promise.all([api('/api/detect', blob, true), img.decode()]);
@@ -873,7 +1121,10 @@ async function poll() {
         if (generation !== controlGeneration) return;
         log(`通信失败：${e.message}`);
         controlGeneration++;
-        if (writingPose) CatTwin.rejectCommand();
+        if (writingPose || servoWritePending) {
+            servoWritePending = false;
+            CatTwin.rejectCommand();
+        }
         CatTwin.close();
         syncSliders();
         resetStreams();

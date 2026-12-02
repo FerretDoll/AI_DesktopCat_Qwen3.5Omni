@@ -25,6 +25,9 @@ env/
 # Runtime outputs and logs
 snapshots/
 *.log
+output/*.db
+output/*.db-shm
+output/*.db-wal
 
 # Mouth frames and flashing headers are build outputs. The ordinary expression
 # JPEGs also ship as the offline digital twin's screen assets.

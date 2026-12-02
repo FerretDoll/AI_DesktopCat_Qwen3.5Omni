@@ -6,6 +6,7 @@
 
   for (const [href, label] of [
     ['/', '互动课堂'],
+    ['/embodied', '楚灵具身智控台'],
     ['/hardware', '数字孪生调试台'],
     ['/settings', '大模型设置'],
   ]) {

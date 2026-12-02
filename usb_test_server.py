@@ -109,12 +109,37 @@ async def detect(request):
     return web.json_response({'points': points})
 
 
+async def hardware_status(request):
+    """Read-only USB link: connected, port name, and whether this tab owns it."""
+    tab_id = request.query.get('tab_id') or ''
+    serial_port = device.port
+    connected = bool(serial_port is not None and getattr(serial_port, 'is_open', False))
+    port_name = None
+    if connected:
+        for attr in ('port', 'name'):
+            raw = getattr(serial_port, attr, None)
+            if isinstance(raw, str) and raw:
+                port_name = raw
+                break
+    service = request.app[SERVICE]
+    owner = service.debug_tab if isinstance(service.debug_tab, str) and service.debug_tab else None
+    if owner is None:
+        fallback = getattr(service, 'debug_owner_tab_id', None)
+        if isinstance(fallback, str) and fallback:
+            owner = fallback
+    return web.json_response({
+        'connected': connected,
+        'owned_by_tab': bool(connected and tab_id and owner == tab_id),
+        'port': port_name,
+    })
+
+
 async def index(request):
-    return web.FileResponse(ROOT / 'web/classroom.html')
+    return web.FileResponse(ROOT / 'web/embodied.html', headers={'X-Frame-Options': 'DENY'})
 
 
 async def hardware(request):
-    return web.FileResponse(ROOT / 'web/index.html')
+    raise web.HTTPFound('/?tab=hardware')
 
 
 async def print_source(request):
@@ -129,19 +154,25 @@ async def cleanup(app):
             device.tracker.close()
 
 
-def create_app(*, settings_file=None):
-    from desktopcat import ai_settings, qwen
+def create_app(*, settings_file=None, memory_db=None):
+    from desktopcat import ai_settings, embodied, qwen
 
     app = web.Application(middlewares=[errors], client_max_size=2_000_000)
     app[SERVICE] = ClassroomService(device)
     app.router.add_get('/', index)
+    app.router.add_get('/embodied', index)
+    app.router.add_get('/static/classroom.html', index)
+    app.router.add_get('/static/embodied.html', index)
+    app.router.add_get('/static/index.html', hardware)
     app.router.add_get('/hardware', hardware)
     app.router.add_get('/hardware/3Dprint.3mf', print_source)
     app.router.add_static('/hardware/frames/', ROOT / 'upload_facial_expression/data')
     app.router.add_get('/ws/classroom', app[SERVICE].websocket)
     qwen.register(app)
     ai_settings.register(app, settings_file)
+    embodied.register(app, device, memory_db=memory_db)
     app.router.add_get('/api/ports', ports)
+    app.router.add_get('/api/hardware/status', hardware_status)
     app.router.add_post('/api/connect', connect)
     app.router.add_post('/api/disconnect', disconnect)
     app.router.add_post('/api/command', command)
