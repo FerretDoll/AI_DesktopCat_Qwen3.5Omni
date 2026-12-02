@@ -12,7 +12,7 @@ from desktopcat.bio_life import BioLifeEngine, read_system_battery
 
 NOON = datetime(2026, 12, 1, 12)
 WEATHER_KEYS = {"city", "latitude", "longitude", "temp_c", "apparent_c", "humidity",
-                "condition", "weather_code", "advice", "source", "updated_at"}
+                "condition", "weather_code", "advice", "forecast", "source", "updated_at"}
 
 
 class BioLifeTests(unittest.TestCase):
@@ -119,6 +119,8 @@ class WeatherTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(parse_qs(url.query), {
                 "latitude": ["30.5928"], "longitude": ["114.3055"], "timezone": ["auto"],
                 "current": ["temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m"],
+                "daily": ["weather_code,temperature_2m_max,temperature_2m_min"],
+                "forecast_days": ["3"],
             })
             self.assertEqual(set(weather), WEATHER_KEYS)
             self.assertEqual([weather[k] for k in ("temp_c", "apparent_c", "humidity", "condition", "source")],
@@ -160,6 +162,25 @@ class WeatherTests(unittest.IsolatedAsyncioTestCase):
         release.set()
         await pending
         self.assertEqual(engine.snapshot()["weather"], simulated)
+
+    async def test_daily_forecast_appears_in_weather_and_context_summary(self):
+        payload = {
+            **observation(),
+            "daily": {
+                "time": ["2026-12-02", "2026-12-03", "2026-12-04"],
+                "weather_code": [61, 0, 2],
+                "temperature_2m_min": [2.0, 4.0, 5.5],
+                "temperature_2m_max": [9.0, 15.0, 14.0],
+            },
+        }
+        engine = BioLifeEngine(fetcher=AsyncMock(return_value=payload))
+        weather = await engine.fetch_weather()
+        self.assertEqual(len(weather["forecast"]), 3)
+        self.assertEqual(weather["forecast"][1]["day"], "明天")
+        self.assertEqual(weather["forecast"][1]["condition"], "晴")
+        summary = engine.snapshot()["context_summary"]
+        self.assertIn("明天晴，4~15°C", summary)
+        self.assertIn("后天多云，5.5~14°C", summary)
 
 
 class SystemBatteryTests(unittest.TestCase):

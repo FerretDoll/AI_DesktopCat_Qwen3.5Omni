@@ -1,15 +1,15 @@
 class Pcm16k extends AudioWorkletProcessor {
-  constructor() {
+  constructor(options) {
     super();
     this.step = sampleRate / 16000;
     this.offset = 0;
     this.pending = [];
+    this.chunkSamples = options?.processorOptions?.chunkSamples ?? 1600;
   }
 
   flush() {
     if (!this.pending.length) return;
-    const pcm = Int16Array.from(this.pending);
-    this.pending.length = 0;
+    const pcm = Int16Array.from(this.pending.splice(0, this.chunkSamples));
     this.port.postMessage(pcm.buffer, [pcm.buffer]);
   }
 
@@ -34,7 +34,7 @@ class Pcm16k extends AudioWorkletProcessor {
       this.offset += this.step;
     }
     this.offset -= frames;
-    if (this.pending.length >= 1600) this.flush();
+    if (this.pending.length >= this.chunkSamples) this.flush();
     return true;
   }
 }

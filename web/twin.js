@@ -473,7 +473,7 @@
                     gl.depthMask(part.gizmo == null);
                     if (part.gizmo != null) gl.disable(gl.DEPTH_TEST);
                     paint(gl, compiled, part, mul(vp, part.world), eye, texture,
-                        selected != null && part.gizmo == null && part.joint === selected);
+                        selected != null && part.gizmo == null && !part.tex && part.joint === selected);
                     if (part.gizmo != null) gl.enable(gl.DEPTH_TEST);
                 }
                 gl.depthMask(true);

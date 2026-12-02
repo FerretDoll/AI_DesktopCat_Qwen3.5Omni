@@ -1,7 +1,11 @@
+import asyncio
 import hashlib
 import json
 import struct
+import tempfile
 import unittest
+from pathlib import Path
+from threading import Event
 from unittest.mock import patch
 from aiohttp.test_utils import TestClient, TestServer
 import usb_test_server as server
@@ -52,6 +56,23 @@ class HTTPTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn('id="view-hardware"', await response.text())
             connect.assert_not_called()
 
+    @unittest.skipUnless(server.os.name == 'posix', 'USB device node is POSIX-specific')
+    async def test_hardware_status_sees_unplug_with_open_serial_handle(self):
+        with tempfile.TemporaryDirectory() as directory:
+            node = Path(directory) / 'usb-device'
+            node.touch()
+
+            class OpenSerial:
+                is_open = True
+                port = str(node)
+
+            with patch.object(server.serial, 'Serial', OpenSerial), patch.object(server.device, 'port', OpenSerial()):
+                connected = await self.client.get('/api/hardware/status')
+                self.assertTrue((await connected.json())['connected'])
+                node.unlink()
+                unplugged = await self.client.get('/api/hardware/status')
+                self.assertEqual(await unplugged.json(), {'connected': False, 'owned_by_tab': False, 'port': None})
+
     async def test_workbench_serves_the_original_print_source_and_assembled_parts(self):
         source = await self.client.get('/hardware/3Dprint.3mf')
         original = (server.ROOT / '3Dprint.3mf').read_bytes()
@@ -83,6 +104,25 @@ class HTTPTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status, 400)
         self.assertIn('连接', (await response.json())['error'])
 
+    async def test_stop_audio_is_tab_scoped_and_full_duplex_is_advertised(self):
+        service = self.client.server.app[server.SERVICE]
+        service.debug_tab = 'owner'
+        port = type('OpenPort', (), {'is_open': True, 'port': 'test'})()
+        with patch.multiple(server.device, port=port, buffered_media=True, full_duplex=True, _playback_epoch=0), \
+                patch.object(server.device, 'exchange', return_value=('OK', b'stopped')) as exchange:
+            status = await self.client.get('/api/hardware/status?tab_id=owner')
+            self.assertIs((await status.json())['full_duplex'], True)
+            denied = await self.client.post('/api/command', json={'action': 'STOPAUDIO', 'tab_id': 'other'})
+            self.assertEqual(denied.status, 409)
+            exchange.assert_not_called()
+            stopped = await self.client.post('/api/command',
+                                             json={'action': 'STOPAUDIO', 'tab_id': 'owner', 'playback_epoch': 1})
+            self.assertEqual(await stopped.json(), {'confirmed': True, 'result': 'stopped'})
+            exchange.assert_called_once_with('STOPAUDIO', None)
+            late = await self.client.post('/api/play', data=b'ab',
+                                          headers={'X-USB-Tab': 'owner', 'X-USB-Playback-Epoch': '0'})
+            self.assertEqual(late.status, 400)
+
     async def test_late_tab_cleanup_does_not_disconnect_the_new_workbench(self):
         with patch.object(server.device, 'connect', return_value={}), patch.object(server.device, 'close') as close:
             await self.client.post('/api/connect', json={'port': 'fixture', 'tab_id': 'second'})
@@ -109,13 +149,68 @@ class HTTPTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response.content_type, 'image/jpeg')
             self.assertEqual(await response.read(), b'\xff\xd8binary\xff\xd9')
 
+    async def test_slow_detection_does_not_lock_usb_or_allow_another_tab(self):
+        started, release = Event(), Event()
+
+        def detect(_):
+            started.set()
+            if not release.wait(2):
+                raise AssertionError('detect fixture did not resume')
+            return [[.1, .2]]
+
+        service = self.client.app[server.SERVICE]
+        service.debug_tab = 'owner'
+        with patch.object(server.device, 'detect', side_effect=detect), \
+             patch.object(server.device, 'exchange', return_value=('JPEG', b'picture')) as exchange:
+            detection = asyncio.create_task(self.client.post('/api/detect?tab_id=owner', data=b'JPEG'))
+            try:
+                self.assertTrue(await asyncio.to_thread(started.wait, 1))
+                camera = await asyncio.wait_for(self.client.post(
+                    '/api/command', json={'action': 'CAMERA', 'tab_id': 'owner'}), 1)
+                self.assertEqual(await camera.read(), b'picture')
+                denied = await self.client.post('/api/play', data=b'\x00\x00', headers={'X-USB-Tab': 'other'})
+                self.assertEqual(denied.status, 409)
+                exchange.assert_called_once_with('CAMERA', None)
+            finally:
+                release.set()
+            self.assertEqual(await (await detection).json(), {'points': [[.1, .2]]})
+
     async def test_cross_origin_command_rejected(self):
         response = await self.client.post('/api/command', json={'action': 'CENTER'}, headers={'Origin': 'https://example.com'})
         self.assertEqual(response.status, 403)
 
     async def test_play_rejects_bad_chunk(self):
-        response = await self.client.post('/api/play', data=b'odd')
-        self.assertEqual(response.status, 400)
+        with patch.object(server.device, '_exchange') as exchange:
+            for pcm in (b'', b'odd', bytes(3202)):
+                response = await self.client.post('/api/play', data=pcm)
+                self.assertEqual(response.status, 400)
+            exchange.assert_not_called()
+
+    async def test_play_batched_pcm_is_split_under_the_device_lock(self):
+        pcm = bytes(range(200)) * 16
+        chunks = []
+
+        def serial_play(command, chunk):
+            self.assertTrue(server.device.lock.locked())
+            self.assertEqual(command, f'PLAY {len(chunk)}')
+            self.assertLessEqual(len(chunk) + len(f'123456789 {command}\n'), 256)
+            chunks.append(chunk)
+            return 'OK', b'played'
+
+        with patch.object(server.device, '_exchange', side_effect=serial_play):
+            response = await self.client.post('/api/play', data=pcm)
+        self.assertEqual(response.status, 200)
+        self.assertEqual(await response.json(), {'confirmed': True})
+        self.assertEqual(len(chunks), 17)
+        self.assertEqual(b''.join(chunks), pcm)
+
+    async def test_binary_microphone_response_preserves_pcm_bytes(self):
+        pcm = b'\x37\x05\x55\x05'
+        with patch.object(server.device, 'exchange', return_value=('PCM', pcm)) as exchange:
+            response = await self.client.post('/api/command', json={'action': 'MIC'})
+        self.assertEqual(response.content_type, 'application/octet-stream')
+        self.assertEqual(await response.read(), pcm)
+        exchange.assert_called_once_with('MIC', None)
 
     async def test_unknown_command_rejected(self):
         response = await self.client.post('/api/command', json={'action': 'UNKNOWN'})

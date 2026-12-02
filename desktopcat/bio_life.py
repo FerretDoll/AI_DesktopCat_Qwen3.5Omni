@@ -66,7 +66,7 @@ def _rhythm(hour):
     return "night", "夜间，准备安睡"
 
 
-def _weather(city, lat, lon, temp, feels, humidity, condition, code, source, now=None):
+def _weather(city, lat, lon, temp, feels, humidity, condition, code, source, now=None, forecast=None):
     if temp <= 8:
         advice = "出门记得穿厚外套。"
     elif temp >= 30:
@@ -77,7 +77,35 @@ def _weather(city, lat, lon, temp, feels, humidity, condition, code, source, now
         advice = "气温温和，可以适当活动。"
     return dict(city=city, latitude=lat, longitude=lon, temp_c=temp, apparent_c=feels,
                 humidity=humidity, condition=condition, weather_code=code, advice=advice,
+                forecast=list(forecast or []),
                 source=source, updated_at=_local_time(now).isoformat(timespec="seconds"))
+
+
+def _parse_forecast(daily):
+    if not isinstance(daily, dict):
+        return []
+    dates = daily.get("time") or []
+    codes = daily.get("weather_code") or []
+    tmax = daily.get("temperature_2m_max") or []
+    tmin = daily.get("temperature_2m_min") or []
+    labels = ("今天", "明天", "后天")
+    items = []
+    for idx in range(min(len(dates), len(codes), len(tmax), len(tmin), 3)):
+        try:
+            hi, lo, code = float(tmax[idx]), float(tmin[idx]), int(codes[idx])
+        except (TypeError, ValueError):
+            continue
+        if not (math.isfinite(hi) and math.isfinite(lo)):
+            continue
+        items.append(dict(
+            day=labels[idx],
+            date=str(dates[idx]),
+            condition=CONDITIONS.get(code, "未知"),
+            weather_code=code,
+            temp_min=round(lo, 1),
+            temp_max=round(hi, 1),
+        ))
+    return items
 
 
 async def _open_meteo(url):
@@ -151,7 +179,9 @@ class BioLifeEngine:
             return self.weather.copy()
 
         query = urlencode(dict(latitude=lat, longitude=lon, timezone="auto",
-                               current="temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m"))
+                               current="temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m",
+                               daily="weather_code,temperature_2m_max,temperature_2m_min",
+                               forecast_days=3))
         try:
             async with asyncio.timeout(3):
                 payload = self._fetcher("https://api.open-meteo.com/v1/forecast?" + query)
@@ -164,8 +194,9 @@ class BioLifeEngine:
             if not all(map(math.isfinite, (temp, feels))) or not 0 <= humidity <= 100:
                 raise ValueError("Invalid weather reading")
             code = int(current["weather_code"])
+            forecast = _parse_forecast(payload.get("daily"))
             weather = _weather(city, lat, lon, temp, feels, humidity, CONDITIONS.get(code, "未知"),
-                               code, "open_meteo")
+                               code, "open_meteo", forecast=forecast)
             previous = self._weather_cache.get(key)
             if previous is None or request > previous[2]:
                 self._weather_cache[key] = time.monotonic(), weather, request
@@ -237,10 +268,15 @@ class BioLifeEngine:
         weather = self.weather.copy()
         power = "充电中" if self.charging else "未充电"
         origin = {"simulated": "演示", "offline_default": "离线默认", "open_meteo": "实况"}
+        forecast_parts = [
+            f"{item['day']}{item['condition']}，{item['temp_min']:g}~{item['temp_max']:g}°C"
+            for item in (weather.get("forecast") or [])[1:]
+        ]
+        forecast_text = ("未来预报：" + "；".join(forecast_parts) + "。") if forecast_parts else ""
         summary = (f"{label}。电量 {self.battery}%（{power}），饱食状态{HUNGER_LABELS[self.hunger_level]}，"
                    f"精力 {self.vitality}，亲密度 {self.affection}。"
                    f"{weather['city']}天气（{origin[weather['source']]}）{weather['condition']}，"
-                   f"{weather['temp_c']:g}°C。{weather['advice']}")
+                   f"{weather['temp_c']:g}°C。{weather['advice']}{forecast_text}")
         return dict(battery=self.battery, charging=self.charging, hunger_level=self.hunger_level,
                     vitality=self.vitality, affection=self.affection, circadian=phase,
                     circadian_label=label, weather=weather, context_summary=summary)

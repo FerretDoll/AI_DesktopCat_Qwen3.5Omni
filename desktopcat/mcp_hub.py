@@ -7,6 +7,7 @@ from collections import deque
 from datetime import datetime, timezone
 
 from . import safety
+from .companion_profile import PROFILE_OPTIONS, _audit, _checked_text
 
 PROTOCOL_VERSION = "2024-11-05"
 SERVER_INFO = {"name": "zhitu-embodied-mcp", "version": "1.0.0"}
@@ -17,6 +18,24 @@ SERVO_LIMITS = {
     2: (50, 130, "转头"),
     3: (70, 96, "点头"),
 }
+
+_PROFILE_PROPERTIES = {
+    field: {"type": "integer", "minimum": PROFILE_OPTIONS[field]["min"],
+            "maximum": PROFILE_OPTIONS[field]["max"]}
+    for field in ("volume", "max_reply_chars")
+}
+_PROFILE_PROPERTIES.update({
+    "sound_enabled": {"type": "boolean"},
+    "owner_only_voice": {"type": "boolean"},
+    "persona_id": {"type": "integer", "minimum": 0, "maximum": 3},
+    "interests": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 16},
+                  "maxItems": 8},
+    "custom_persona_note": {"type": "string", "maxLength": 80},
+    "owner_name": {"type": "string", "maxLength": 24},
+    **{field: {"type": "string", "enum": [option["id"] for option in PROFILE_OPTIONS[options]]}
+       for field, options in (("age_group", "age_groups"), ("speaking_style", "speaking_styles"),
+                              ("reply_length", "reply_lengths"))},
+})
 
 TOOL_SCHEMAS = [
     {
@@ -112,6 +131,12 @@ TOOL_SCHEMAS = [
         },
     },
     {
+        "name": "settings.update_profile",
+        "description": "部分更新伙伴设置，只传入要修改的字段。",
+        "inputSchema": {"type": "object", "properties": _PROFILE_PROPERTIES,
+                        "additionalProperties": False, "minProperties": 1},
+    },
+    {
         "name": "classroom.get_telemetry",
         "description": "读取当前设备状态、PAD 情绪、人格、护眼与记忆综合遥测。",
         "inputSchema": {
@@ -139,6 +164,40 @@ def _int_param(arguments, name):
     return value
 
 
+def _profile_patch(arguments):
+    if not arguments or arguments.keys() - _PROFILE_PROPERTIES.keys():
+        raise GuardBlockedError("设置更新不能为空或包含不支持的字段")
+    patch = dict(arguments)
+    try:
+        for field, value in patch.items():
+            schema = _PROFILE_PROPERTIES[field]
+            kind = schema["type"]
+            if kind == "integer":
+                if type(value) is not int or not schema["minimum"] <= value <= schema["maximum"]:
+                    raise ValueError(f"{field} 必须是 {schema['minimum']} 到 {schema['maximum']} 的整数")
+            elif kind == "boolean":
+                if type(value) is not bool:
+                    raise ValueError(f"{field} 必须是布尔值")
+            elif kind == "array":
+                if not isinstance(value, list) or len(value) > schema["maxItems"]:
+                    raise ValueError(f"{field} 必须是最多 {schema['maxItems']} 项的数组")
+                items = [_checked_text(item, field, schema["items"]["maxLength"]) for item in value]
+                if not all(items):
+                    raise ValueError("兴趣不能为空")
+                for item in items:
+                    _audit(item, field, None)
+                patch[field] = items
+            elif "enum" in schema:
+                if value not in schema["enum"]:
+                    raise ValueError(f"无效的 {field}")
+            else:
+                patch[field] = value = _checked_text(value, field, schema["maxLength"])
+                _audit(value, field, None)
+    except ValueError as exc:
+        raise GuardBlockedError(str(exc)) from exc
+    return patch
+
+
 class EmbodiedMCPHub:
     """In-process MCP JSON-RPC 2.0 server & trace auditor for embodied desktop robot tools."""
 
@@ -152,6 +211,7 @@ class EmbodiedMCPHub:
         on_emotion_impulse=None,
         on_get_telemetry=None,
         on_feed=None,
+        on_update_profile=None,
         max_traces=50,
     ):
         self.memory_store = memory_store
@@ -161,6 +221,7 @@ class EmbodiedMCPHub:
         self.on_emotion_impulse = on_emotion_impulse
         self.on_get_telemetry = on_get_telemetry
         self.on_feed = on_feed
+        self.on_update_profile = on_update_profile
         self._lock = threading.RLock()
         self._traces = deque(maxlen=max_traces)
 
@@ -183,7 +244,10 @@ class EmbodiedMCPHub:
             "timestamp": _iso_now(),
             "source": source,
             "tool": tool,
-            "arguments": dict(arguments or {}),
+            # Settings may contain names or rejected private text. Audit fields, never values.
+            "arguments": ({field: "[已隐藏]" for field in _PROFILE_PROPERTIES if field in arguments}
+                          if tool == "settings.update_profile" and isinstance(arguments, dict)
+                          else dict(arguments) if isinstance(arguments, dict) else {}),
             "guard_check": guard_check,
             "ok": bool(ok),
             "latency_ms": round(float(latency_ms), 2),
@@ -293,17 +357,31 @@ class EmbodiedMCPHub:
         if name == "safety.audit_input":
             text = str(arguments.get("text", ""))
             risk = safety.safety_redirect(text)
+            visitor_probe = not risk and arguments.get("trusted") is False and safety.private_inquiry(text)
+            if visitor_probe:
+                risk = "privacy"
             if risk:
                 res = {
                     "allowed": False,
                     "risk": risk,
-                    "reply": safety.LINES.get(risk, safety.LINES["privacy"]),
+                    "reply": safety.VISITOR_PRIVACY_REPLY if visitor_probe else safety.LINES[risk],
                     "cloud_upload": False,
                     "memory_write": False,
                 }
                 return res, "BLOCKED", f"输入前安全拦截：{risk}（不上云、不入库）"
             res = {"allowed": True, "risk": None, "reply": "", "cloud_upload": True, "memory_write": True}
             return res, "PASS", "安全审查放行"
+
+        if name == "settings.update_profile":
+            patch = _profile_patch(arguments)
+            summary = "更新伙伴设置：" + "、".join(sorted(patch))
+            try:
+                res = self.on_update_profile(patch) if self.on_update_profile is not None else patch
+            except GuardBlockedError:
+                raise
+            except ValueError as exc:
+                raise GuardBlockedError("伙伴设置更新被拒绝") from exc
+            return res, "PASS", summary
 
         if name == "classroom.get_telemetry":
             res = self.on_get_telemetry() if self.on_get_telemetry else {"status": "ready"}

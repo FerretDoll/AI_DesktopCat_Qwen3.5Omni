@@ -1,21 +1,59 @@
 import './embodied-expression.js';
 import './focus-companion.js';
 import {Booth, pcm16Wav, toBase64} from './media.js';
-import {openSettings} from './ai-settings.js';
+import {openSettings} from './ai-settings.js?v=2';
 import {createVideoChat} from './classroom-cloud.js';
 import {createLaptopIO} from './twin/laptop-io.js';
+import {createUsbMedia, decodeUsbAudio, pcmRms, usbAmbientPcm, usbCameraPreview, USB_AUDIO_RATE} from './usb-media.js';
 
 (() => {
   'use strict';
   const $ = s => document.querySelector(s);
   const $$ = s => Array.from(document.querySelectorAll(s));
 
+  const PROFILE_DEFAULTS = {
+    owner_name: '', age_group: '6-8', persona_id: 0, speaking_style: 'warm',
+    reply_length: 'balanced', max_reply_chars: 240, volume: 80, sound_enabled: true,
+    owner_only_voice: true, interests: [], custom_persona_note: '', configured: false,
+  };
+  const PERSONAS = [
+    ['cat', '知学侠 · 萌猫', '生活故事与趣味启蒙', '#cc9c66', '#c99966', '#176457', '#fff7e8', 1],
+    ['crane', '黄鹤灵伴', '唐诗和荆楚文化', '#d4a017', '#c84b31', '#b86b11', '#fff9eb', 1],
+    ['porpoise', '长江江豚', '长江生态与自然科学', '#2b8cbe', '#4eb3d3', '#136f8a', '#f0f9fc', 17],
+    ['chime', '楚韵编钟', '成语典故与传统礼乐', '#2f6f62', '#b8963e', '#1e564a', '#f3f8f5', 19],
+  ].map(([slug, name, desc, ear, paw, accent, bg, action_id], id) =>
+    ({id, slug, name, desc, theme: {ear, paw, accent, bg}, action_id}));
+  const PROFILE_OPTIONS = {
+    age_groups: [
+      ['3-5', '3–5 岁', '启蒙萌芽', '柔和短句、童趣比喻'],
+      ['6-8', '6–8 岁', '小学低段', '生活小故事与趣味提问'],
+      ['9-12', '9–12 岁', '小学高段', '讲清理由，引导独立思考'],
+      ['13-17', '13–17 岁', '青少年', '平等交流，讨论观点与证据'],
+      ['18+', '18 岁以上', '成年人', '结论先行，深入讨论'],
+    ].map(([id, label, badge, desc]) => ({id, label, badge, desc})),
+    speaking_styles: [['warm', '温柔鼓励'], ['playful', '活泼幽默'], ['scholarly', '博学严谨'], ['concise', '简洁高效']]
+      .map(([id, label]) => ({id, label})),
+    reply_lengths: [['short', '精简短句'], ['balanced', '适中自然'], ['detailed', '详细展开']]
+      .map(([id, label]) => ({id, label})),
+    max_reply_chars: {presets: {short: 80, balanced: 240, detailed: 500}},
+    interest_presets: ['诗词国学', '自然科学', '故事绘本', '逻辑数学', '英语启蒙', '编程科技', '日常闲聊'],
+  };
+  let personaCatalog = PERSONAS;
+  const profileDraft = {};
+  let profileWrites = Promise.resolve();
+  let volumePreview;
+  let lengthPreview;
+  let lastAudibleVolume = PROFILE_DEFAULTS.volume;
+
   const state = {
     view: 'chat',
     activeVoice: '',
     callPhase: 'idle',
     scene: 'companion', // 'companion' | 'study' (护眼守护仅在专注学习开启)
+    ownerOnlyVoice: true,
     soundOn: true,
+    volume: PROFILE_DEFAULTS.volume,
+    profile: {...PROFILE_DEFAULTS},
     track: 'hand',
     aruco: true,
     posture: false,
@@ -24,8 +62,15 @@ import {createLaptopIO} from './twin/laptop-io.js';
     timer: null,
     busy: false,
     angles: [90, 90, 90, 90],
-    persona: {id: 0, name: '知学侠 · 萌猫'},
+    persona: PERSONAS[0],
     activeUser: {user_id: 'guest', name: '访客'},
+    faceCount: 0,
+    speakerCount: 0,
+    faceUsers: [],
+    speakersList: [],
+    enrollCameraOn: false,
+    enrollStream: null,
+    settingsTab: 'identity',
     lastOverlay: null,
     usbConnected: false,
     usbTabId: crypto.randomUUID(),
@@ -35,9 +80,82 @@ import {createLaptopIO} from './twin/laptop-io.js';
   const governor = window.ExpressionGovernor.createExpressionGovernor({minDwellMs: 3500});
   const focus = window.FocusCompanion;
   const soundscape = focus.createAmbientSoundscape();
+  const usbMedia = createUsbMedia(state.usbTabId);
+  const robotVolume = () => state.soundOn ? state.volume / 100 : 0;
+  const voiceReady = () => !state.soundOn || (state.usbConnected && !state.volume) ? '语音已静音'
+    : state.usbConnected ? '机器人扬声器 · 千问语音就绪' : '千问在线语音就绪';
+  let ambientPreset = 'off', ambientRun;
   const cloud = focus.createThoughtCloudEngine({cooldownMs: 32000, displayMs: 4200});
-  const booth = new Booth();
+  const VOICEPRINT_MS = 5000;
+  const voiceLevels = Array(36).fill(0);
+  const liveVoiceLevels = Array(14).fill(0);
+  let liveVoiceHoldUntil = 0;
   let capture = null;
+  let releaseHardwareMeter = () => {};
+  function paintVoiceBars(canvas, levels, live) {
+    if (!canvas?.getContext) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.fillStyle = getComputedStyle(canvas).color || '#2c7a7b';
+    ctx.globalAlpha = live ? .9 : .32;
+    const step = canvas.width / levels.length;
+    const pad = step >= 8 ? 2 : 1;
+    const barW = Math.max(2, step - pad * 2);
+    const maxBar = Math.max(6, canvas.height - 4);
+    levels.forEach((level, i) => {
+      const clamped = Math.max(0, Math.min(1, level));
+      const height = live ? 2 + clamped * maxBar : 2 + 2 * Math.abs(Math.sin(i * .75));
+      ctx.fillRect(i * step + pad, (canvas.height - height) / 2, barW, height);
+    });
+    ctx.globalAlpha = 1;
+  }
+  function setLiveVoiceprintState(mode, statusText, _badgeText = '', holdMs = 0) {
+    const card = $('#liveVoiceprintCard');
+    if (card) card.dataset.state = mode;
+    const statusEl = $('#callStatus');
+    if (statusEl && statusText) statusEl.textContent = statusText;
+    if (holdMs > 0) liveVoiceHoldUntil = Date.now() + holdMs;
+  }
+  function paintLiveVoiceprint(live) {
+    paintVoiceBars($('#liveVoiceprintViz'), liveVoiceLevels, live);
+  }
+  function pushLiveVoiceLevel(level, {active = true, paused = false} = {}) {
+    if (!active || paused) {
+      liveVoiceLevels.shift();
+      liveVoiceLevels.push(0);
+      paintLiveVoiceprint(active && !paused);
+      return;
+    }
+    liveVoiceLevels.shift();
+    liveVoiceLevels.push(level);
+    paintLiveVoiceprint(true);
+    if (Date.now() >= liveVoiceHoldUntil) {
+      const card = $('#liveVoiceprintCard');
+      if (card) card.dataset.state = state.callPhase === 'speaking' ? 'speaking' : 'listening';
+    }
+  }
+  const booth = new Booth(level => {
+    if (capture?.enroll && capture.phase === 'recording') {
+      voiceLevels.shift();
+      voiceLevels.push(level);
+    } else if (capture && !capture.enroll && capture.phase === 'recording') {
+      pushLiveVoiceLevel(level, {active: true, paused: false, source: usbMedia.mode === 'robot' ? 'robot' : 'browser'});
+    }
+  });
+  const selectedFaces = new Set();
+  let faceMultiSelect = false;
+  const roleLabel = item => ({owner: '主人', family: '家庭成员', guest: '普通访客'})[
+    item?.role || (item?.is_owner ? 'owner' : item?.is_family ? 'family' : 'guest')
+  ] || '普通访客';
+  const isOwner = item => roleLabel(item) === '主人';
+  const identityName = item => (isOwner(item) && (state.profile.owner_name || shownOwnerName)) || item?.name || '访客';
+  const activeIdentity = () => state.faceUsers.find(item => item.user_id === state.activeUser.user_id) || state.activeUser;
+  const ownerChatLabels = new Map();
+
+  function defaultRole(select, profiles) {
+    if (!select.dataset.changed) select.value = profiles.some(item => item.role === 'owner' || item.is_owner) ? 'family' : 'owner';
+  }
   let chatBusy = false;
   let speaking = false;
   let auditioning = false;
@@ -48,6 +166,7 @@ import {createLaptopIO} from './twin/laptop-io.js';
   let insightRequest = 0;
   let memoryCount = 0;
   let liveAngleTransition;
+  let liveAngleQueue = [];
   let bond = focus.computeBondLevel({});
   const motion = window.FirmwareMotion;
   const offscreen = document.createElement('canvas');
@@ -64,6 +183,7 @@ import {createLaptopIO} from './twin/laptop-io.js';
   let currentAudioUrl = null;
   let speakSeq = 0;
   let audioCtx = null;
+  let toneGain;
 
   const EXPR_TO_ID = {
     idle1: 1, listening: 1,
@@ -106,11 +226,24 @@ import {createLaptopIO} from './twin/laptop-io.js';
   }
 
   function playTone(freq = 660, durationMs = 130, type = 'sine') {
-    if (!state.soundOn) return;
+    if (usbMedia.mode === 'robot') {
+      if (!robotVolume()) {
+        $('#voiceState').textContent = '机器人扬声器已静音，未播放提示音。';
+        return;
+      }
+      usbMedia.tone(freq, robotVolume).catch(() => {});
+      return;
+    }
+    if (usbMedia.mode !== 'laptop' || !state.soundOn || !state.volume) return;
     try {
       const Ctx = window.AudioContext || window.webkitAudioContext;
       if (!Ctx) return;
-      if (!audioCtx) audioCtx = new Ctx();
+      if (!audioCtx) {
+        audioCtx = new Ctx();
+        toneGain = audioCtx.createGain();
+        toneGain.gain.value = state.volume / 100;
+        toneGain.connect(audioCtx.destination);
+      }
       if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
       const osc = audioCtx.createOscillator();
       const gain = audioCtx.createGain();
@@ -120,7 +253,7 @@ import {createLaptopIO} from './twin/laptop-io.js';
       gain.gain.exponentialRampToValueAtTime(0.12, audioCtx.currentTime + 0.02);
       gain.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + durationMs / 1000);
       osc.connect(gain);
-      gain.connect(audioCtx.destination);
+      gain.connect(toneGain);
       osc.start();
       osc.stop(audioCtx.currentTime + durationMs / 1000 + 0.02);
     } catch (_) {}
@@ -146,7 +279,7 @@ import {createLaptopIO} from './twin/laptop-io.js';
       URL.revokeObjectURL(currentAudioUrl);
       currentAudioUrl = null;
     }
-    $('#voiceState').textContent = state.soundOn ? '千问在线语音就绪' : '语音已静音';
+    $('#voiceState').textContent = voiceReady();
     $('#voiceState').classList.remove('speaking');
   }
 
@@ -158,11 +291,45 @@ import {createLaptopIO} from './twin/laptop-io.js';
   }
 
   function updateDucking() {
-    soundscape.setDucking(speaking || auditioning || state.callPhase !== 'idle' || Boolean(capture));
+    const busy = speaking || auditioning || state.callPhase !== 'idle' || Boolean(capture);
+    soundscape.setDucking(busy);
+    if (usbMedia.mode !== 'robot' || busy || ambientPreset === 'off' || !robotVolume()) {
+      ambientRun?.abort();
+      ambientRun = null;
+    } else if (!ambientRun) {
+      const run = ambientRun = new AbortController();
+      const pcm = usbAmbientPcm(ambientPreset);
+      (async () => {
+        try {
+          while (!run.signal.aborted) await usbMedia.play(pcm, robotVolume, run.signal, {ambient: true});
+        } catch (err) {
+          if (!run.signal.aborted) {
+            selectAmbient('off');
+            setSpeech('机器人扬声器', err.message);
+          }
+        }
+      })();
+    }
+  }
+
+  function selectAmbient(preset) {
+    if (usbMedia.mode === 'unavailable') preset = 'off';
+    if (ambientPreset !== preset) {
+      ambientRun?.abort();
+      ambientRun = null;
+    }
+    ambientPreset = preset;
+    if (usbMedia.mode === 'laptop') soundscape.setPreset(preset);
+    else updateDucking();
+    $$('[data-noise]').forEach(btn => {
+      const active = btn.dataset.noise === preset;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', String(active));
+    });
   }
 
   async function speakOnline(text, opts = {}) {
-    if (!text || !state.soundOn) return;
+    if (!text || !state.soundOn || usbMedia.mode === 'unavailable') return;
     if (capture || ['connecting', 'thinking', 'speaking'].includes(state.callPhase)) {
       videoChat?.stopSample();
       deferredCue = {text, opts};
@@ -170,7 +337,7 @@ import {createLaptopIO} from './twin/laptop-io.js';
     }
     stopVoice();
     const seq = speakSeq;
-    speechRequest = new AbortController();
+    const request = speechRequest = new AbortController();
     const label = $('#voiceState');
     label.textContent = '正在合成语音…';
     const started = source => {
@@ -179,7 +346,7 @@ import {createLaptopIO} from './twin/laptop-io.js';
       label.textContent = source;
       setSpeaking(true);
     };
-    const finish = (message = '千问在线语音就绪') => {
+    const finish = (message = voiceReady()) => {
       if (seq !== speakSeq) return;
       stopVoice();
       label.textContent = message;
@@ -188,7 +355,7 @@ import {createLaptopIO} from './twin/laptop-io.js';
     try {
       const response = await fetch('/api/embodied/tts', {
         method: 'POST', headers: {'Content-Type': 'application/json'},
-        signal: speechRequest.signal,
+        signal: request.signal,
         body: JSON.stringify({text, voice: state.activeVoice, persona_id: opts.personaId ?? state.persona.id}),
       });
       if (!response.ok) throw new Error();
@@ -199,8 +366,19 @@ import {createLaptopIO} from './twin/laptop-io.js';
       return;
     }
     if (seq !== speakSeq) return;
+    if (usbMedia.mode === 'robot') {
+      try {
+        const pcm = await decodeUsbAudio(await blob.arrayBuffer());
+        if (request.signal.aborted) return;
+        started('机器人扬声器 · 千问正在说话');
+        await usbMedia.play(pcm, robotVolume, request.signal);
+        finish();
+      } catch { finish('机器人扬声器播放失败'); }
+      return;
+    }
     currentAudioUrl = URL.createObjectURL(blob);
     const audio = currentAudio = new Audio(currentAudioUrl);
+    audio.volume = state.volume / 100;
     audio.onplaying = () => started('千问正在说话');
     audio.onended = () => finish();
     audio.onerror = () => finish('语音播放失败');
@@ -240,7 +418,17 @@ import {createLaptopIO} from './twin/laptop-io.js';
       const {from, target, start} = liveAngleTransition;
       const progress = Math.min(1, (now - start) / 220);
       cat?.previewAll(from.map((v, i) => v + (target[i] - v) * progress));
-      if (progress >= 1) liveAngleTransition = null;
+      if (progress >= 1) {
+        if (liveAngleQueue.length) {
+          const nextAngles = liveAngleQueue.shift();
+          const prev = state.angles.slice();
+          state.angles = nextAngles;
+          liveAngleTransition = {from: prev, target: state.angles, start: now};
+          updateAngleHud();
+        } else {
+          liveAngleTransition = null;
+        }
+      }
     } else if (motion && cat && !isTracking && !isManual && !state.usbConnected) {
       const pose = motion.tick(dt);
       if (pose.angles.some((angle, i) => angle !== state.angles[i])) {
@@ -269,6 +457,206 @@ import {createLaptopIO} from './twin/laptop-io.js';
     });
   }
 
+  const profileOption = key => state.profile.options?.[key] || PROFILE_OPTIONS[key];
+  const replyPresets = () => ({...PROFILE_OPTIONS.max_reply_chars.presets, ...profileOption('max_reply_chars').presets});
+  function replyLengthFor(chars) {
+    return Object.keys(replyPresets()).reduce((best, key, _, keys) => {
+      const presets = replyPresets();
+      return Math.abs(chars - presets[key]) < Math.abs(chars - presets[best || keys[0]]) ? key : best || keys[0];
+    }, '');
+  }
+  const profileValue = key => profileDraft[key] ??
+    (key === 'max_reply_chars' ? lengthPreview : undefined) ?? state.profile[key];
+  function setProfileDraft(key, value) {
+    if (JSON.stringify(value) === JSON.stringify(state.profile[key])) delete profileDraft[key];
+    else profileDraft[key] = value;
+    $('#profileFeedback').textContent = Object.keys(profileDraft).length ? '有未保存的更改' : '';
+  }
+
+  function renderProfileChoices(host, options, create) {
+    const key = JSON.stringify(options);
+    if (host.dataset.options === key) return;
+    host.replaceChildren(...options.map(create));
+    host.dataset.options = key;
+  }
+
+  function renderProfileEditor() {
+    const presets = replyPresets();
+    const interests = [...new Set([...profileOption('interest_presets'), ...profileValue('interests')])];
+    const groups = {
+      age_group: profileOption('age_groups'),
+      persona_id: PERSONAS.map(p => ({id: p.id, label: p.name, desc: p.desc})),
+      speaking_style: profileOption('speaking_styles'),
+      reply_length: profileOption('reply_lengths').map(item => ({...item, label: item.label + ' · ' + presets[item.id] + ' 字'})),
+      interests: interests.map(interest => ({id: interest, label: interest})),
+    };
+    for (const [field, options] of Object.entries(groups)) {
+      const host = $(`[data-profile-choices="${field}"]`);
+      const multiple = field === 'interests';
+      renderProfileChoices(host, options, option => {
+        const label = document.createElement('label');
+        const input = document.createElement('input');
+        const caption = document.createElement('span');
+        label.className = 'profile-option';
+        input.name = field;
+        input.type = multiple ? 'checkbox' : 'radio';
+        input.value = option.id;
+        caption.textContent = option.badge ? `${option.label} · ${option.badge}` : option.label;
+        if (option.desc) {
+          const description = document.createElement('small');
+          description.textContent = option.desc;
+          caption.append(description);
+        }
+        label.append(input, caption);
+        return label;
+      });
+      const value = profileValue(field);
+      for (const input of host.querySelectorAll('input')) {
+        input.checked = multiple ? value.includes(input.value) : String(value) === input.value;
+      }
+    }
+    for (const id of ['profileOwnerName', 'profilePersonaNote', 'profileReplyChars']) {
+      const input = $('#' + id);
+      const value = String(profileValue(input.name));
+      if (input.value !== value) input.value = value;
+    }
+    $('#profileReplyValue').textContent = `${profileValue('max_reply_chars')} 字`;
+  }
+
+  function renderProfilePreferences() {
+    const p = state.profile;
+    const chars = lengthPreview ?? p.max_reply_chars;
+    const replyLength = lengthPreview == null ? p.reply_length : replyLengthFor(chars);
+    const presets = replyPresets();
+    const host = $('#settingsReplyPresets');
+    renderProfileChoices(host, profileOption('reply_lengths').map(({id, label}) => ({id, label, chars: presets[id]})),
+      ({id, label, chars}) => {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.dataset.replyPreset = id;
+        button.textContent = `${label} · ${chars} 字`;
+        return button;
+      });
+    for (const button of host.children) button.setAttribute('aria-pressed', String(button.dataset.replyPreset === replyLength));
+    $('#settingsReplyChars').value = chars;
+    $('#settingsReplyValue').textContent = `${chars} 字`;
+    for (const id of ['profileVolume', 'profileEditorVolume', 'usbVolume']) {
+      $('#' + id).value = state.volume;
+      $('#' + id + 'Value').textContent = `${state.volume}%`;
+    }
+    const buttons = [
+      ['btnSound', state.soundOn, '语音播报', '播报已静音'],
+      ['btnMuteVolume', state.volume === 0, '🔇 恢复音量', '🔊 静音'],
+      ['btnOwnerOnly', state.ownerOnlyVoice, '只听主人', '听所有人'],
+    ];
+    for (const [id, active, on, off] of buttons) {
+      const button = $('#' + id);
+      button.classList.toggle('active', active);
+      button.setAttribute('aria-pressed', String(active));
+      button.textContent = active ? on : off;
+    }
+    $('#btnOwnerOnly').title = state.ownerOnlyVoice ? '当前只听主人，点击可听所有人' : '当前可听所有人，点击可切回只听主人';
+    const optionLabel = (key, id) => profileOption(key).find(item => item.id === id)?.label || id;
+    $('#profileSummaryName').textContent = p.owner_name || identityName(state.faceUsers.find(isOwner) || state.speakersList.find(isOwner) || {name: '未设置'});
+    $('#profileSummaryAge').textContent = optionLabel('age_groups', p.age_group);
+    $('#profileSummaryPersona').textContent = state.persona.name;
+    $('#profileSummaryStyle').textContent = optionLabel('speaking_styles', p.speaking_style);
+    $('#profileSummaryVolume').textContent = `${state.volume}%${state.soundOn ? '' : ' · 播报静音'}`;
+    $('#profileSummaryLength').textContent = `${optionLabel('reply_lengths', replyLength)} · ${chars} 字`;
+  }
+
+  function applyVolume() {
+    state.volume = volumePreview ?? state.profile.volume;
+    if (state.volume > 0) lastAudibleVolume = state.volume;
+    const gain = state.volume / 100;
+    if (currentAudio) currentAudio.volume = gain;
+    if (toneGain) toneGain.gain.setTargetAtTime(gain, audioCtx.currentTime, .01);
+    videoChat?.setVolume(gain);
+    if (usbMedia.mode === 'robot') {
+      if (!speechRequest) $('#voiceState').textContent = voiceReady();
+      updateDucking();
+    }
+  }
+
+  function applyProfile(profile, animate) {
+    if (!profile) return;
+    const previous = state.profile;
+    const wasSoundOn = state.soundOn;
+    const wasOwnerOnly = state.ownerOnlyVoice;
+    state.profile = {...previous, ...profile};
+    for (const key of Object.keys(profileDraft)) {
+      if (JSON.stringify(previous[key]) !== JSON.stringify(state.profile[key])) delete profileDraft[key];
+    }
+    if (usbMedia.mode !== 'robot' && previous.volume !== state.profile.volume) volumePreview = undefined;
+    if (previous.max_reply_chars !== state.profile.max_reply_chars || previous.reply_length !== state.profile.reply_length) {
+      lengthPreview = undefined;
+    }
+    if (profile.sound_enabled != null) state.soundOn = profile.sound_enabled;
+    if (profile.owner_only_voice != null) state.ownerOnlyVoice = profile.owner_only_voice;
+    applyVolume();
+    if (wasOwnerOnly !== state.ownerOnlyVoice) videoChat?.setOwnerOnly(state.ownerOnlyVoice);
+    if (wasSoundOn !== state.soundOn) {
+      if (!state.soundOn) stopVoice();
+      else $('#voiceState').textContent = voiceReady();
+    }
+    const id = state.profile.persona_id;
+    if (id !== state.persona.id && (profile.persona_id != null)) applyPersona(personaCatalog[id] || PERSONAS[id], animate);
+    renderProfileEditor();
+  }
+
+  function applyCompanionUpdate(data, {animate = true, legacyFaceUsers, scoped = false} = {}) {
+    if (Array.isArray(data.personas) && data.personas.length) {
+      personaCatalog = PERSONAS.map(p => data.personas.find(item => item.id === p.id) || p);
+    }
+    if (data.persona && (data.persona.id !== state.persona.id ||
+        data.persona.name !== state.persona.name || JSON.stringify(data.persona.theme) !== JSON.stringify(state.persona.theme))) {
+      applyPersona(data.persona, animate);
+    } else if (data.persona) state.persona = {...state.persona, ...data.persona};
+    if (data.profile) applyProfile(data.profile, animate);
+    else if (data.persona) {
+      state.profile.persona_id = data.persona.id;
+      renderProfileEditor();
+    }
+    let faceUsers = data.face_users ?? legacyFaceUsers;
+    const active = data.active_user;
+    if (scoped && Array.isArray(faceUsers) && (active?.role === 'guest' || active?.user_id === 'guest') &&
+        faceUsers.every(user => user.user_id === active.user_id)) {
+      // Guest turns can return only the current face, not the device's full enrollment list.
+      if (faceUsers.length) {
+        const [face] = faceUsers;
+        faceUsers = state.faceUsers.some(user => user.user_id === face.user_id)
+          ? state.faceUsers.map(user => user.user_id === face.user_id ? face : user)
+          : [...state.faceUsers, face];
+      } else faceUsers = state.faceUsers;
+    }
+    syncActiveIdentityUI({...data, face_users: faceUsers});
+  }
+
+  function saveProfile(patch, feedback, onSaved) {
+    const status = $(feedback);
+    status.textContent = '正在保存…';
+    const write = profileWrites.then(async () => {
+      const data = await post('/api/embodied/profile', patch);
+      onSaved?.();
+      applyCompanionUpdate({...data, profile: {...patch, ...data.profile}});
+      renderMemory(data.memory);
+      if (['owner_name', 'age_group', 'persona_id', 'speaking_style', 'reply_length', 'max_reply_chars',
+        'interests', 'custom_persona_note'].some(key => key in patch)) videoChat?.refreshContext();
+      status.textContent = '已保存';
+    });
+    profileWrites = write.catch(err => {
+      status.textContent = '未保存 · ' + err.message;
+      if (!$('#settingsDialog').open) $('#voiceHint').textContent = status.textContent;
+    });
+    return write;
+  }
+
+  function setChatLabel(label, meta) {
+    if (typeof meta === 'function') ownerChatLabels.set(label, meta);
+    else ownerChatLabels.delete(label);
+    label.textContent = typeof meta === 'function' ? meta() : meta;
+  }
+
   function appendChat(role, text, meta = '', blocked = false) {
     const log = $('#chatLog');
     const div = document.createElement('div');
@@ -276,7 +664,7 @@ import {createLaptopIO} from './twin/laptop-io.js';
     if (meta) {
       const label = document.createElement('span');
       label.className = 'msg-meta';
-      label.textContent = meta;
+      setChatLabel(label, meta);
       div.append(label);
     }
     const body = document.createElement('span');
@@ -381,15 +769,196 @@ import {createLaptopIO} from './twin/laptop-io.js';
     });
   }
 
-  function updateUser(user, faceUsers) {
-    if (user) {
-      state.activeUser = user;
-      $('#userTag').textContent = user.name;
+  function isIdentityReady() {
+    return state.faceCount > 0 && state.speakerCount > 0;
+  }
+
+  function syncIdentityStatus() {
+    const hasFace = state.faceCount > 0;
+    const hasVoice = state.speakerCount > 0;
+    const ready = hasFace && hasVoice;
+    const dot = $('#settingsDot');
+    if (dot) dot.hidden = ready && state.profile.configured;
+    const faceBadge = $('#badgeFaceState');
+    if (faceBadge) {
+      faceBadge.textContent = hasFace ? `人脸 · 已录入 ${state.faceCount} 人` : '人脸 · 未录入';
+      faceBadge.className = 'status-badge' + (hasFace ? ' active' : '');
     }
-    if (faceUsers) {
-      $('#faceUserList').textContent = faceUsers.length ? '已记住 · ' + faceUsers.map(u => u.name).join('、') : '尚未录入人脸';
+    const voiceBadge = $('#badgeVoiceState');
+    if (voiceBadge) {
+      voiceBadge.textContent = hasVoice ? `声纹 · 已录入 ${state.speakerCount} 人` : '声纹 · 未录入';
+      voiceBadge.className = 'status-badge' + (hasVoice ? ' active' : '');
+    }
+    const title = $('#onboardingTitle');
+    const desc = $('#onboardingDesc');
+    if (title && desc) {
+      if (ready) {
+        title.textContent = '人脸与声纹均已录入完成';
+        desc.textContent = '知学侠已经认识你的脸和声音了，现在可以点击下方按钮开始互动体验。';
+      } else {
+        title.textContent = '初次见面，先录入人脸和声纹吧';
+        desc.textContent = '完成人脸和声纹录入后，即可解锁对话、语音与专注门禁功能（本机持久化保存，不会丢失）。';
+      }
+    }
+    const doneBtn = $('#btnIdentityDone');
+    if (doneBtn) doneBtn.textContent = ready ? '完成并开始体验' : '稍后再说';
+    const clearFacesBtn = $('#btnClearFaces');
+    if (clearFacesBtn) clearFacesBtn.disabled = !hasFace;
+
+    const faceSummary = $('#settingsFaceSummary');
+    if (faceSummary) {
+      faceSummary.textContent = hasFace
+        ? `人脸（${state.faceCount}人）：` + state.faceUsers.map(u => roleLabel(u) + '·' + identityName(u)).join('、')
+        : '人脸：尚未录入';
+    }
+    const voiceSummary = $('#settingsVoiceSummary');
+    if (voiceSummary) {
+      voiceSummary.textContent = hasVoice
+        ? `声纹（${state.speakerCount}人）：` + state.speakersList.map(s => roleLabel(s) + '·' + identityName(s)).join('、')
+        : '声纹：尚未录入';
+    }
+
+    const gateBanner = $('#identityGateBanner');
+    const gateText = $('#identityGateText');
+    if (gateBanner) gateBanner.hidden = ready;
+    if (gateText && !ready) {
+      gateText.textContent = !hasFace && !hasVoice
+        ? '还需录入人脸和声纹，完成后即可使用文字对话、单句语音与实时对话功能。'
+        : !hasFace
+          ? '声纹已录入，还需录入人脸即可解锁全部对话功能。'
+          : '人脸已录入，还需录入声纹即可解锁全部对话功能。';
+    }
+    const chatInput = $('#chatInput');
+    if (chatInput) {
+      chatInput.disabled = !ready;
+      chatInput.placeholder = ready ? '输入消息…' : '请先点击上方「先去录入」完成人脸与声纹录入…';
+    }
+    const chatBtn = $('#chatForm button');
+    if (chatBtn) chatBtn.disabled = !ready || chatBusy || Boolean(capture);
+    const voiceBtn = $('#btnVoiceChat');
+    if (voiceBtn) voiceBtn.disabled = !ready || state.callPhase !== 'idle';
+    videoChat?.syncControls?.();
+  }
+
+  let shownOwnerName;
+  let activeIdentityKey;
+  let reloadMemoryGraph;
+  let syncGraphIdentity;
+  function syncEnrollmentNames() {
+    const ownerName = profileValue('owner_name') || shownOwnerName || '';
+    for (const [selector, role, placeholder] of [
+      ['#faceNameInput', '#faceRole', '输入称呼（如：小明）'],
+      ['#speakerName', '#speakerRole', '声纹称呼'],
+    ]) {
+      const input = $(selector);
+      const name = $(role).value === 'owner' ? ownerName : '';
+      input.placeholder = name || placeholder;
+      if (!input.value.trim() || input.value === input.dataset.autofill) {
+        input.value = name;
+        input.dataset.autofill = name;
+      }
+    }
+  }
+
+  function syncActiveIdentityUI({active_user: user, face_users: faceUsers, speakers}) {
+    const facesChanged = Array.isArray(faceUsers) && JSON.stringify(faceUsers) !== JSON.stringify(state.faceUsers);
+    const speakersChanged = Array.isArray(speakers) && JSON.stringify(speakers) !== JSON.stringify(state.speakersList);
+    if (facesChanged) {
+      state.faceUsers = faceUsers.slice();
+      state.faceCount = faceUsers.length;
+      for (const uid of selectedFaces) {
+        if (!faceUsers.some(item => item.user_id === uid)) selectedFaces.delete(uid);
+      }
+      defaultRole($('#faceRole'), faceUsers);
       $('#faceUserCount').textContent = `${faceUsers.length}人`;
     }
+    const ownerName = state.profile.owner_name ||
+      (state.faceUsers.find(isOwner)?.name || (speakers ?? state.speakersList).find(isOwner)?.name || '');
+    const ownerChanged = ownerName !== shownOwnerName;
+    shownOwnerName = ownerName;
+    if (facesChanged || ownerChanged) renderFaceSelection();
+    if (speakersChanged || ownerChanged) renderSpeakers(speakers ?? state.speakersList);
+    if (user) state.activeUser = user;
+    const active = state.activeUser;
+    const activeName = activeIdentityName();
+    $('#userTag').textContent = activeName;
+    $('#memoryIdentity').textContent = activeName;
+    const topOwner = $('#topOwnerName');
+    topOwner.hidden = !ownerName;
+    topOwner.textContent = ownerName ? '主人 · ' + ownerName : '';
+    const ownerBadge = $('#stageOwnerName');
+    ownerBadge.hidden = !ownerName || isOwner(activeIdentity());
+    ownerBadge.textContent = topOwner.textContent;
+    if (ownerChanged) {
+      for (const [label, display] of ownerChatLabels) label.textContent = display();
+      if (state.cameraOn && state.lastOverlay) renderVisionLegend();
+      syncGraphIdentity?.();
+    }
+    const key = JSON.stringify([active.user_id, activeName]);
+    if (activeIdentityKey !== key || ownerChanged) {
+      const switched = activeIdentityKey != null;
+      activeIdentityKey = key;
+      $('#insightStatus').textContent = activeName + ' · 正在更新陪伴记录…';
+      refreshInsightsSoon();
+      if (switched && state.view === 'cognition') refreshMemory().catch(err => setSpeech('记忆', err.message));
+      reloadMemoryGraph?.();
+    }
+    syncEnrollmentNames();
+    syncIdentityStatus();
+    renderProfilePreferences();
+  }
+
+  function activeIdentityName() {
+    return identityName(activeIdentity());
+  }
+
+  function labelIdentity(identity, prefix = '') {
+    const display = () => prefix + identityName(identity);
+    return isOwner(identity) ? display : display();
+  }
+
+  function renderFaceSelection() {
+    const host = $('#faceUserList');
+    host.replaceChildren();
+    if (!state.faceUsers.length) host.textContent = '尚未录入人脸';
+    for (const item of state.faceUsers) {
+      const selected = selectedFaces.has(item.user_id);
+      const chip = document.createElement('span');
+      chip.className = 'identity-chip' + (selected ? ' selected' : '');
+      const pick = document.createElement('button');
+      pick.type = 'button';
+      pick.className = 'face-pick';
+      pick.dataset.pickFace = item.user_id;
+      pick.setAttribute('aria-pressed', String(selected));
+      pick.textContent = identityName(item);
+      const role = document.createElement('span');
+      role.className = 'identity-role ' + (item.role || '');
+      role.textContent = roleLabel(item);
+      pick.append(role);
+      const samples = document.createElement('span');
+      samples.className = 'chip-meta';
+      samples.textContent = `${item.embedding_count || item.samples || 0} 帧样本`;
+      samples.title = item.embedding_count ? '已保留的多角度深度特征' : '已保留的灰度特征模板';
+      pick.append(samples);
+      const del = document.createElement('button');
+      del.type = 'button';
+      del.className = 'chip-del';
+      del.dataset.faceUser = item.user_id;
+      del.textContent = '×';
+      del.setAttribute('aria-label', '删除人脸 ' + identityName(item));
+      chip.append(pick, del);
+      host.append(chip);
+    }
+    const count = selectedFaces.size;
+    const all = count > 0 && count === state.faceUsers.length;
+    $('#faceSingleMode').setAttribute('aria-pressed', String(!faceMultiSelect));
+    $('#faceMultiMode').setAttribute('aria-pressed', String(faceMultiSelect));
+    $('#faceSelectAll').hidden = !faceMultiSelect;
+    $('#faceSelectAll').disabled = !state.faceUsers.length;
+    $('#faceSelectAll').textContent = all ? '取消全选' : '全选';
+    $('#faceSelectionCount').textContent = count ? `已选 ${count} 人` : '未选择';
+    $('#faceActivate').disabled = faceMultiSelect || count !== 1;
+    for (const id of ['faceSetOwner', 'faceSetFamily', 'faceDeleteSelected']) $('#' + id).disabled = !count;
   }
 
   async function api(url, opts) {
@@ -416,13 +985,15 @@ import {createLaptopIO} from './twin/laptop-io.js';
 
   async function refreshMemory() {
     const uid = state.activeUser.user_id;
+    const key = activeIdentityKey;
     const data = await api(`/api/embodied/memory?user_id=${encodeURIComponent(uid)}`);
-    if (state.activeUser.user_id === uid) renderMemory(data.snapshot);
+    if (activeIdentityKey === key) renderMemory(data.snapshot);
   }
 
   // --- Camera & Vision HUD ---
   function drawHud() {
-    const video = $('#camVideo');
+    const robot = Boolean(visionUsbCamera);
+    const video = robot ? $('#camRobotPreview') : $('#camVideo');
     const rect = visCanvas.getBoundingClientRect();
     if (!rect.width || !rect.height) return;
     const dpr = window.devicePixelRatio || 1;
@@ -432,10 +1003,13 @@ import {createLaptopIO} from './twin/laptop-io.js';
     if (visCanvas.height !== pixelsH) visCanvas.height = pixelsH;
     visCtx.setTransform(pixelsW / rect.width, 0, 0, pixelsH / rect.height, 0, 0);
     visCtx.clearRect(0, 0, rect.width, rect.height);
-    if (!state.cameraOn || !video.videoWidth || !video.videoHeight || video.readyState < 2) return;
-    // Match object-fit: contain, then mirror normalized points while leaving labels upright.
-    const fit = Math.min(rect.width / video.videoWidth, rect.height / video.videoHeight);
-    const W = video.videoWidth * fit, H = video.videoHeight * fit;
+    const width = robot ? video.naturalWidth : video.videoWidth;
+    const height = robot ? video.naturalHeight : video.videoHeight;
+    if (!state.cameraOn || !width || !height || (!robot && video.readyState < 2)) return;
+    // Match object-fit: contain. The laptop preview alone is mirrored.
+    const fit = Math.min(rect.width / width, rect.height / height);
+    const W = width * fit, H = height * fit;
+    const xAt = (x, w = 0) => (robot ? x : 1 - x - w) * W;
     visCtx.translate((rect.width - W) / 2, (rect.height - H) / 2);
 
     const ov = state.lastOverlay;
@@ -445,7 +1019,7 @@ import {createLaptopIO} from './twin/laptop-io.js';
       visCtx.fillStyle = '#38ef7d';
       ov.hand_points.forEach(([x, y]) => {
         visCtx.beginPath();
-        visCtx.arc((1 - x) * W, y * H, 4, 0, Math.PI * 2);
+        visCtx.arc(xAt(x), y * H, 4, 0, Math.PI * 2);
         visCtx.fill();
       });
     }
@@ -454,25 +1028,33 @@ import {createLaptopIO} from './twin/laptop-io.js';
       const [x, y] = ov.hand_angles.center;
       visCtx.strokeStyle = '#fff';
       visCtx.beginPath();
-      visCtx.arc((1 - x) * W, y * H, 10, 0, 2 * Math.PI);
+      visCtx.arc(xAt(x), y * H, 10, 0, 2 * Math.PI);
       visCtx.stroke();
     }
-    if (state.track === 'face' && ov.face?.detected && ov.face.box) {
-      const [bx, by, bw, bh] = ov.face.box;
-      visCtx.strokeStyle = ov.face.confirmed ? '#4ade80' : '#facc15';
-      visCtx.lineWidth = 2.5;
-      visCtx.strokeRect((1 - bx - bw) * W, by * H, bw * W, bh * H);
-      const label = ov.face.user_id
-        ? `已识别 · ${ov.face.name} (${Math.round(ov.face.confidence || 0)})`
-        : '陌生人';
-      visCtx.fillStyle = 'rgba(15, 25, 22, 0.82)';
-      visCtx.font = 'bold 13px sans-serif';
-      const width = visCtx.measureText(label).width + 12;
-      const left = Math.max(0, Math.min(W - width, (1 - bx - bw) * W));
-      visCtx.fillRect(left, Math.max(0, by * H - 24), width, 22);
-      visCtx.fillStyle = '#fff';
-      visCtx.font = 'bold 13px sans-serif';
-      visCtx.fillText(label, left + 6, Math.max(15, by * H - 8));
+    if (state.track === 'face' && ov.face?.detected) {
+      const faceList = ov.face.faces?.length ? ov.face.faces : (ov.face.box ? [ov.face] : []);
+      const palette = ['#4ade80', '#38bdf8', '#a78bfa', '#fb923c'];
+      faceList.forEach((f, idx) => {
+        if (!f.box) return;
+        const [bx, by, bw, bh] = f.box;
+        const color = f.user_id ? (f.confirmed ? palette[idx % palette.length] : '#facc15') : '#f87171';
+        visCtx.strokeStyle = color;
+        visCtx.lineWidth = 2.5;
+        visCtx.strokeRect(xAt(bx, bw), by * H, bw * W, bh * H);
+        const score = f.match_metric === 'cosine' ? `相似度 ${Math.round(f.confidence * 100)}%` : `距离 ${Math.round(f.confidence || 0)}`;
+        const identity = state.faceUsers.find(item => item.user_id === f.user_id) || f;
+        const label = f.user_id
+          ? `${roleLabel(identity)} · ${identityName(identity)} (${score})`
+          : '陌生人';
+        visCtx.fillStyle = 'rgba(15, 25, 22, 0.84)';
+        visCtx.font = 'bold 13px sans-serif';
+        const width = visCtx.measureText(label).width + 12;
+        const left = Math.max(0, Math.min(W - width, xAt(bx, bw)));
+        visCtx.fillRect(left, Math.max(0, by * H - 24), width, 22);
+        visCtx.fillStyle = '#fff';
+        visCtx.font = 'bold 13px sans-serif';
+        visCtx.fillText(label, left + 6, Math.max(15, by * H - 8));
+      });
     }
 
     if (state.aruco && ov.aruco?.markers) {
@@ -481,13 +1063,13 @@ import {createLaptopIO} from './twin/laptop-io.js';
         visCtx.strokeStyle = m.known ? '#00f5a0' : '#f97316';
         visCtx.lineWidth = 3;
         visCtx.beginPath();
-        m.corners.forEach(([x, y], i) => (i === 0 ? visCtx.moveTo((1 - x) * W, y * H) : visCtx.lineTo((1 - x) * W, y * H)));
+        m.corners.forEach(([x, y], i) => (i === 0 ? visCtx.moveTo(xAt(x), y * H) : visCtx.lineTo(xAt(x), y * H)));
         visCtx.closePath();
         visCtx.stroke();
         const [cx, cy] = m.center;
         visCtx.fillStyle = '#00f5a0';
         visCtx.font = 'bold 14px monospace';
-        visCtx.fillText(`ArUco #${m.id} ${m.persona_name || ''}`, Math.max(4, Math.min(W - 118, (1 - cx) * W - 40)), cy * H - 12);
+        visCtx.fillText(`ArUco #${m.id} ${m.persona_name || ''}`, Math.max(4, Math.min(W - 118, xAt(cx) - 40)), cy * H - 12);
       });
     }
 
@@ -495,7 +1077,7 @@ import {createLaptopIO} from './twin/laptop-io.js';
       if (ov.posture.face_box) {
         const [x, y, w, h] = ov.posture.face_box;
         visCtx.strokeStyle = ov.posture.status === 'good' ? '#38bdf8' : '#ef4444';
-        visCtx.strokeRect((1 - x - w) * W, y * H, w * W, h * H);
+        visCtx.strokeRect(xAt(x, w), y * H, w * W, h * H);
       }
       const bad = ov.posture.status !== 'good' && ov.posture.status !== 'absent';
       if (ov.posture.eye_centers?.length === 2) {
@@ -503,8 +1085,8 @@ import {createLaptopIO} from './twin/laptop-io.js';
         visCtx.strokeStyle = bad ? '#ef4444' : '#38bdf8';
         visCtx.lineWidth = 2.5;
         visCtx.beginPath();
-        visCtx.moveTo((1 - x1) * W, y1 * H);
-        visCtx.lineTo((1 - x2) * W, y2 * H);
+        visCtx.moveTo(xAt(x1), y1 * H);
+        visCtx.lineTo(xAt(x2), y2 * H);
         visCtx.stroke();
       }
       if (bad) {
@@ -518,10 +1100,10 @@ import {createLaptopIO} from './twin/laptop-io.js';
     }
   }
 
-  function renderLoop() {
-    if (state.cameraOn) {
+  function renderLoop(request) {
+    if (state.cameraOn && request === cameraRequest) {
       drawHud();
-      requestAnimationFrame(renderLoop);
+      requestAnimationFrame(() => renderLoop(request));
     }
   }
 
@@ -532,13 +1114,13 @@ import {createLaptopIO} from './twin/laptop-io.js';
     return new Promise(resolve => offscreen.toBlob(resolve, 'image/jpeg', 0.78));
   }
 
-  async function visionStep() {
+  async function visionStep(robotBlob) {
     if (!state.cameraOn || state.busy) return;
     const request = cameraRequest;
-    const blob = await captureJpegBlob();
-    if (!blob || request !== cameraRequest) return;
     state.busy = true;
     try {
+      const blob = robotBlob || await captureJpegBlob();
+      if (!blob || request !== cameraRequest) return;
       const scene = state.scene;
       const track = state.track;
       const qs = new URLSearchParams({
@@ -560,30 +1142,26 @@ import {createLaptopIO} from './twin/laptop-io.js';
       const marker = data.aruco?.markers?.[0];
       $('#arucoStatus').textContent = !state.aruco ? '文创卡识别已关闭' : marker ? `ArUco #${marker.id} · ${marker.persona_name || '未知卡片'}` : '等待文创卡片';
       if (data.proactive_event) showEvent(data.proactive_event);
-      if (data.active_user?.user_id !== state.activeUser.user_id) {
-        updateUser(data.active_user);
-        refreshMemory().then(refreshInsightsSoon).catch(err => setSpeech('记忆', err.message));
-      }
+      const previousUserId = state.activeUser.user_id;
+      if (data.active_user || data.profile) applyCompanionUpdate(data);
+      if (previousUserId !== state.activeUser.user_id) refreshMemory().catch(err => setSpeech('记忆', err.message));
 
       const followAngles = state.track === 'hand' ? data.hand_angles : (state.track === 'face' ? data.face?.angles : null);
-      if (followAngles && cat) {
+      if (followAngles && cat && Date.now() >= manualServoHoldUntil) {
         state.angles[2] = followAngles.yaw;
         state.angles[3] = followAngles.pitch;
         cat.previewAll(state.angles);
         updateAngleHud();
-        if (state.usbConnected) {
-          await sendUsbServo(2, followAngles.yaw);
-          await sendUsbServo(3, followAngles.pitch);
-        }
+        if (state.usbConnected) queueTracking(followAngles, request);
       }
 
       if (data.aruco?.switched && data.persona) {
-        applyPersona(data.persona);
         videoChat.refreshContext();
         setSpeech(`ArUco #${data.persona.id} 视觉换魂`, data.persona.greeting);
         speakOnline(data.persona.greeting, {personaId: data.persona.id});
         refreshMemory().catch(err => setSpeech('记忆', err.message));
       }
+      if (data.active_user?.user_id && data.active_user.user_id !== 'guest') $('#introBanner').hidden = true;
       if (data.reunion_greeting) {
         $('#introBanner').hidden = true;
         triggerFace(5, 1);
@@ -607,23 +1185,279 @@ import {createLaptopIO} from './twin/laptop-io.js';
           refreshMemory().catch(err => setSpeech('记忆', err.message));
         }
       }
-      updateUser(data.active_user);
       renderRadar(data.emotion);
       renderTraces(data.traces);
 
-      const modeText = state.track === 'hand' ? 'HAND 21-PT' : (state.track === 'face' ? 'FACE LBPH' : 'IDLE');
-      const sceneText = state.scene === 'study' ? '学习护眼ON' : '自由陪伴';
-      $('#camLegend').textContent = `${sceneText} | ${modeText} | ArUco:${state.aruco ? 'ON' : 'OFF'}`;
+      renderVisionLegend();
     } catch (err) {
       if (request === cameraRequest) $('#camLegend').textContent = err.message;
     } finally {
       state.busy = false;
+      scheduleVision();
     }
   }
 
-  let cameraRequest = 0;
-  function stopCamera() {
+  function renderVisionLegend() {
+    const face = state.lastOverlay?.face;
+    const faces = face?.faces?.length ? face.faces : face?.detected ? [face] : [];
+    const names = new Set(faces.filter(item => item.user_id)
+      .map(item => identityName(state.faceUsers.find(user => user.user_id === item.user_id) || item)));
+    const faceLegend = faces.length
+      ? `FACE ${faces.length}人` + (names.size ? `(${[...names].join('、')})` : '')
+      : 'FACE LBPH';
+    const mode = state.track === 'hand' ? 'HAND 21-PT' : state.track === 'face' ? faceLegend : 'IDLE';
+    const scene = state.scene === 'study' ? '学习护眼ON' : '自由陪伴';
+    const source = visionUsbCamera ? '机器人摄像头 | ' : '';
+    $('#camLegend').textContent = `${source}${scene} | ${mode} | ArUco:${state.aruco ? 'ON' : 'OFF'}`;
+  }
+
+  let faceEnrollment = null;
+
+  function showFaceBackend(backend = 'haar+lbph') {
+    const label = backend === 'yunet+sface' ? '端侧深度' : '端侧基础';
+    $('#faceBackend').textContent = `${backend} · ${label}`;
+  }
+
+  function faceEnrollControls(active) {
+    for (const id of ['btnEnrollFace', 'btnQuickEnrollFace', 'faceRole', 'faceNameInput']) {
+      $('#' + id).disabled = active;
+    }
+    $('#btnCancelFaceEnroll').hidden = !active;
+    if (!active) $('#faceEnrollGuide').hidden = true;
+  }
+
+  function cancelFaceEnrollment() {
+    if (!faceEnrollment) return;
+    const controller = faceEnrollment.controller;
+    faceEnrollment = null;
+    controller.abort();
+    faceEnrollControls(false);
+    $('#faceEnrollHint').textContent = '已取消本轮采集。';
+  }
+
+  function faceEnrollWait(ms, signal) {
+    return new Promise((resolve, reject) => {
+      if (signal.aborted) return reject(signal.reason);
+      const timer = setTimeout(() => {
+        signal.removeEventListener('abort', abort);
+        resolve();
+      }, ms);
+      function abort() {
+        clearTimeout(timer);
+        reject(signal.reason);
+      }
+      signal.addEventListener('abort', abort, {once: true});
+    });
+  }
+
+  async function enrollFace(guided) {
+    if (faceEnrollment) return;
+    const nameInput = $('#faceNameInput');
+    const roleSelect = $('#faceRole');
+    const name = nameInput.value.trim();
+    const hint = $('#faceEnrollHint');
+    if (!name) {
+      hint.textContent = '请先填写称呼（例如：小禾）。';
+      nameInput.focus();
+      return;
+    }
+    const role = roleSelect.dataset.changed ? roleSelect.value : undefined;
+    const run = {controller: new AbortController()};
+    const {signal} = run.controller;
+    faceEnrollment = run;
+    faceEnrollControls(true);
+    try {
+      const needsCamera = !state.enrollCameraOn;
+      hint.textContent = needsCamera ? '正在打开摄像头…' : '准备采集人脸…';
+      if (!(await startEnrollCamera()) || signal.aborted) return;
+      const video = $('#enrollCamVideo');
+      const robot = Boolean(enrollUsbCamera);
+      let ctx, canvas, lastFrame;
+      if (!robot) {
+        for (let tries = 0; tries < 20 && (video.readyState < 2 || !video.videoWidth); tries++) {
+          await faceEnrollWait(80, signal);
+        }
+        signal.throwIfAborted();
+        if (!video.videoWidth || !video.videoHeight || video.readyState < 2) {
+          throw new Error('还没有收到摄像头画面，请重试。');
+        }
+        // Preserve the camera's aspect ratio for landmark detection and alignment.
+        canvas = document.createElement('canvas');
+        canvas.width = Math.min(640, video.videoWidth);
+        canvas.height = Math.round(canvas.width * video.videoHeight / video.videoWidth);
+        ctx = canvas.getContext('2d');
+      }
+      const poses = guided ? ['请正视镜头', '请微微向左转头', '请微微向右转头'] : ['请保持当前角度'];
+      const images = [];
+      const step = $('#faceGuideStep'), count = $('#faceGuideCountdown'), progress = $('#faceGuideProgress');
+      progress.max = guided ? 6 : 1;
+      progress.value = 0;
+      $('#faceEnrollGuide').hidden = false;
+      for (const [index, pose] of poses.entries()) {
+        step.textContent = `${index + 1} / ${poses.length}`;
+        $('#faceGuidePose').textContent = pose;
+        for (let remaining = guided ? 3 : 1; remaining > 0; remaining--) {
+          count.textContent = `${remaining}s`;
+          await faceEnrollWait(1000, signal);
+        }
+        count.textContent = '抓拍';
+        if (robot) lastFrame = enrollUsbFrame; // Wait for a frame taken after the pose countdown.
+        for (let frame = 0; frame < (guided ? 2 : 1); frame++) {
+          signal.throwIfAborted();
+          if (robot) {
+            for (let tries = 0; tries < 50 && (!enrollUsbFrame || enrollUsbFrame === lastFrame); tries++) {
+              await faceEnrollWait(80, signal);
+            }
+            if (!enrollUsbFrame || enrollUsbFrame === lastFrame) throw new Error('未收到机器人摄像头的新画面，请重试。');
+            lastFrame = enrollUsbFrame;
+            images.push('data:image/jpeg;base64,' + toBase64(new Uint8Array(await lastFrame.arrayBuffer())));
+          } else {
+            ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+            images.push(canvas.toDataURL('image/jpeg', .82));
+          }
+          progress.value = images.length;
+          await faceEnrollWait(180, signal);
+        }
+      }
+      $('#faceGuidePose').textContent = '正在本机提取特征…';
+      count.textContent = '';
+      // No more frames to cancel once the server starts writing the profile.
+      $('#btnCancelFaceEnroll').hidden = true;
+      const res = await post('/api/embodied/face/enroll', {name, images, role}, signal);
+      if (signal.aborted) return;
+      videoChat.refreshContext();
+      showFaceBackend(res.backend);
+      delete roleSelect.dataset.changed;
+      nameInput.value = '';
+      if (isOwner(res)) delete profileDraft.owner_name;
+      applyCompanionUpdate(res, {legacyFaceUsers: res.users});
+      renderMemory(res.memory);
+      renderRadar(res.emotion);
+      renderTraces(res.traces);
+      refreshInsightsSoon();
+      const retained = res.accepted_samples < images.length ? `本次保留 ${res.accepted_samples}/${images.length} 帧。` : '';
+      const msg = res.updated
+        ? `已为 ${res.name} 补充${guided ? '多角度' : '当前角度'}特征，未新增重复档案。`
+        : `已经记住你啦，${res.name}！`;
+      hint.textContent = msg + retained;
+      setSpeech('人脸录入成功', msg);
+      speakOnline(msg);
+    } catch (err) {
+      if (!signal.aborted) {
+        hint.textContent = err.message;
+        setSpeech('人脸录入提示', err.message);
+      }
+    } finally {
+      if (faceEnrollment === run) {
+        faceEnrollment = null;
+        faceEnrollControls(false);
+      }
+    }
+  }
+
+  let enrollCameraRequest = 0, enrollUsbCamera, enrollUsbFrame;
+  const enrollPreview = usbCameraPreview($('#enrollCamVideo'), $('#enrollRobotPreview'));
+  function stopEnrollCamera(message) {
+    cancelFaceEnrollment();
+    enrollCameraRequest++;
+    enrollUsbCamera?.abort();
+    enrollUsbCamera = enrollUsbFrame = null;
+    enrollPreview.clear();
+    state.enrollCameraOn = false;
+    state.enrollStream?.getTracks().forEach(t => t.stop());
+    state.enrollStream = null;
+    const video = $('#enrollCamVideo');
+    if (video) video.srcObject = null;
+    const empty = $('#enrollCamEmpty');
+    if (empty) {
+      empty.hidden = false;
+      empty.textContent = message || '可先开启摄像头，也可以直接开始录入';
+    }
+    const btn = $('#btnEnrollCamToggle');
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = usbMedia.mode === 'robot' ? '开启机器人摄像头' : '开启摄像头';
+    }
+  }
+  async function startEnrollCamera() {
+    if (state.enrollCameraOn) return true;
+    stopCamera();
+    videoChat?.setCamera(false);
+    const request = ++enrollCameraRequest;
+    const btn = $('#btnEnrollCamToggle');
+    const hint = $('#faceEnrollHint');
+    if (btn) btn.disabled = true;
+    try {
+      if (usbMedia.mode === 'unavailable') throw new Error('机器人 USB 已被其他页面占用');
+      const robot = usbMedia.mode === 'robot';
+      const empty = $('#enrollCamEmpty');
+      if (robot) {
+        const controller = enrollUsbCamera = new AbortController();
+        empty.textContent = '正在读取机器人摄像头…';
+        usbMedia.camera(controller.signal, async blob => {
+          await enrollPreview.show(blob);
+          controller.signal.throwIfAborted();
+          enrollUsbFrame = blob;
+          empty.hidden = true;
+        }).catch(err => {
+          if (controller.signal.aborted || request !== enrollCameraRequest) return;
+          const message = '机器人摄像头不可用 · ' + err.message;
+          stopEnrollCamera(message);
+          hint.textContent = message;
+        });
+      } else {
+        const stream = await navigator.mediaDevices.getUserMedia({video: {facingMode: 'user', width: 640, height: 480}, audio: false});
+        if (request !== enrollCameraRequest) { stream.getTracks().forEach(t => t.stop()); return false; }
+        state.enrollStream = stream;
+        const video = $('#enrollCamVideo');
+        if (video) {
+          video.srcObject = stream;
+          await video.play();
+        }
+      }
+      if (request !== enrollCameraRequest) return false;
+      state.enrollCameraOn = true;
+      if (empty && !robot) empty.hidden = true;
+      if (btn) { btn.disabled = false; btn.textContent = robot ? '关闭机器人摄像头' : '关闭摄像头'; }
+      if (hint) hint.textContent = robot ? '请正对机器人摄像头，可多角度录入或单帧补采。' : '请正对镜头，可以多角度录入，也可以单帧补采。';
+      return true;
+    } catch (err) {
+      if (request === enrollCameraRequest) {
+        stopEnrollCamera();
+        if (hint) hint.textContent = usbMedia.mode === 'unavailable' ? err.message : '无法开启摄像头，请检查浏览器权限。';
+      }
+      return false;
+    }
+  }
+
+  let cameraRequest = 0, visionUsbCamera, latestVisionFrame, visionTimer, nextVisionAt = 0;
+  function scheduleVision() {
+    if (state.busy || !latestVisionFrame || visionTimer !== undefined) return;
+    const run = () => {
+      visionTimer = undefined;
+      const frame = latestVisionFrame;
+      latestVisionFrame = null;
+      if (!frame || !state.cameraOn) return;
+      nextVisionAt = performance.now() + 220;
+      void visionStep(frame);
+    };
+    const delay = nextVisionAt - performance.now();
+    if (delay > 0) visionTimer = setTimeout(run, delay);
+    else run();
+  }
+  const visionPreview = usbCameraPreview($('#camVideo'), $('#camRobotPreview'));
+  function stopCamera(message) {
     cameraRequest++;
+    visionUsbCamera?.abort();
+    visionUsbCamera = null;
+    latestVisionFrame = null;
+    clearTimeout(visionTimer);
+    visionTimer = undefined;
+    nextVisionAt = 0;
+    trackingTarget = null;
+    clearTimeout(trackingTimer);
+    trackingTimer = undefined;
+    visionPreview.clear();
     state.cameraOn = false;
     clearInterval(state.timer);
     state.stream?.getTracks().forEach(t => t.stop());
@@ -632,38 +1466,58 @@ import {createLaptopIO} from './twin/laptop-io.js';
     state.lastOverlay = null;
     visCtx.resetTransform();
     visCtx.clearRect(0, 0, visCanvas.width, visCanvas.height);
-    $('#camEmpty').hidden = false;
-    $('#camLegend').textContent = '摄像头未开启';
+    const empty = $('#camEmpty');
+    empty.hidden = false;
+    empty.textContent = message || (usbMedia.mode === 'robot' ? '开启机器人摄像头，查看实机画面。' : '开启摄像头，查看镜像预览。');
+    $('#camLegend').textContent = message || '摄像头未开启';
     const btn = $('#btnCamera');
     btn.disabled = false;
-    btn.textContent = '开启摄像头';
+    btn.textContent = usbMedia.mode === 'robot' ? '开启机器人摄像头' : '开启摄像头';
     btn.classList.remove('stop');
   }
   async function toggleCamera() {
     if (state.cameraOn) return stopCamera();
+    stopEnrollCamera();
     videoChat.setCamera(false);
     const request = ++cameraRequest;
     const btn = $('#btnCamera');
     btn.disabled = true;
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({video: {width: 640, height: 360}, audio: false});
-      if (request !== cameraRequest) { stream.getTracks().forEach(t => t.stop()); return; }
-      state.stream = stream;
-      const video = $('#camVideo');
-      video.srcObject = stream;
-      await video.play();
+      if (usbMedia.mode === 'unavailable') throw new Error('机器人 USB 已被其他页面占用');
+      const robot = usbMedia.mode === 'robot';
+      if (robot) {
+        const controller = visionUsbCamera = new AbortController();
+        $('#camEmpty').textContent = '正在读取机器人摄像头…';
+        renderVisionLegend();
+        usbMedia.camera(controller.signal, async blob => {
+          await visionPreview.show(blob);
+          controller.signal.throwIfAborted();
+          $('#camEmpty').hidden = true;
+          latestVisionFrame = blob;
+          scheduleVision();
+        }).catch(err => {
+          if (!controller.signal.aborted && request === cameraRequest) stopCamera('机器人摄像头不可用 · ' + err.message);
+        });
+      } else {
+        const stream = await navigator.mediaDevices.getUserMedia({video: {width: 640, height: 360}, audio: false});
+        if (request !== cameraRequest) { stream.getTracks().forEach(t => t.stop()); return; }
+        state.stream = stream;
+        const video = $('#camVideo');
+        video.srcObject = stream;
+        await video.play();
+      }
       if (request !== cameraRequest) return;
       btn.disabled = false;
       state.cameraOn = true;
-      $('#camEmpty').hidden = true;
-      btn.textContent = '关闭摄像头';
+      if (!robot) $('#camEmpty').hidden = true;
+      btn.textContent = robot ? '关闭机器人摄像头' : '关闭摄像头';
       btn.classList.add('stop');
-      renderLoop();
-      state.timer = setInterval(visionStep, 220);
-    } catch (_) {
+      renderLoop(request);
+      if (!robot) state.timer = setInterval(visionStep, 220);
+    } catch (err) {
       if (request !== cameraRequest) return;
       stopCamera();
-      setSpeech('摄像头权限提示', '无法开启摄像头，请检查浏览器权限。');
+      setSpeech('摄像头提示', usbMedia.mode === 'unavailable' ? err.message : '无法开启摄像头，请检查浏览器权限。');
     }
   }
 
@@ -687,7 +1541,40 @@ import {createLaptopIO} from './twin/laptop-io.js';
   }
 
   function sendUsbServo(ch, angle) {
-    return usbCommand({action: 'SERVO', channel: ch, angle: Math.round(angle)});
+    const target = Math.round(angle);
+    return usbCommand({action: 'SERVO', channel: ch, angle: target}).then(data => {
+      lastServoTarget[ch] = target;
+      return data;
+    });
+  }
+
+  const lastServoTarget = [];
+  let trackingTarget, trackingBusy = false, trackingTimer, nextTrackingAt = 0;
+  function queueTracking(angles, request) {
+    trackingTarget = {angles, request, track: state.track};
+    pumpTracking();
+  }
+  function pumpTracking() {
+    if (trackingBusy || !trackingTarget || trackingTimer !== undefined) return;
+    const delay = nextTrackingAt - performance.now();
+    if (delay > 0) {
+      trackingTimer = setTimeout(() => { trackingTimer = undefined; pumpTracking(); }, delay);
+      return;
+    }
+    const {angles, request, track} = trackingTarget;
+    trackingTarget = null;
+    const current = () => state.usbConnected && request === cameraRequest && track === state.track &&
+      Date.now() >= manualServoHoldUntil;
+    if (!current()) return;
+    trackingBusy = true;
+    nextTrackingAt = performance.now() + 150;
+    void (async () => {
+      for (const [ch, angle] of [[2, angles.yaw], [3, angles.pitch]]) {
+        if (!current()) break;
+        if (lastServoTarget[ch] == null || Math.abs(Math.round(angle) - lastServoTarget[ch]) >= 2)
+          await sendUsbServo(ch, angle);
+      }
+    })().catch(() => {}).finally(() => { trackingBusy = false; pumpTracking(); });
   }
 
   function buildServoControls() {
@@ -709,6 +1596,7 @@ import {createLaptopIO} from './twin/laptop-io.js';
       host.appendChild(row);
     });
 
+    let servoSelectTimer = null;
     const applyCh = async (ch, angle, commit) => {
       const spec = SERVOS[ch];
       const clamped = Math.max(spec.min, Math.min(spec.max, Math.round(angle)));
@@ -725,7 +1613,14 @@ import {createLaptopIO} from './twin/laptop-io.js';
         }
       }
       state.angles[ch] = clamped;
-      if (cat) { cat.select(ch); cat.previewAll(state.angles); }
+      if (cat) {
+        cat.select(ch);
+        cat.previewAll(state.angles);
+        clearTimeout(servoSelectTimer);
+        servoSelectTimer = setTimeout(() => {
+          if (cat && cat.selected() === ch) cat.select(null);
+        }, commit ? 900 : 1400);
+      }
       updateAngleHud();
     };
 
@@ -762,7 +1657,12 @@ import {createLaptopIO} from './twin/laptop-io.js';
   function speakerLabel(speaker) {
     if (!speaker?.recognized) return '访客' + (speaker?.name && speaker.name !== '访客' ? ' · ' + speaker.name : '');
     const score = Number.isFinite(speaker.similarity) ? ' ' + Math.round(speaker.similarity * 100) + '%' : '';
-    return `${speaker.is_owner ? '主人' : '伙伴'} · ${speaker.name}${score}`;
+    return `${roleLabel(speaker)} · ${identityName(speaker)}${score}`;
+  }
+
+  function chatSpeakerLabel(speaker, prefix = '') {
+    const display = () => prefix + speakerLabel(speaker);
+    return speaker?.recognized && isOwner(speaker) ? display : display();
   }
 
   function addChatDetails(row, data) {
@@ -783,19 +1683,18 @@ import {createLaptopIO} from './twin/laptop-io.js';
   }
 
   function showReply(data, announce = true) {
+    applyCompanionUpdate(data, {scoped: true});
     const gate = data.allowed === false;
     const engine = {agno: 'Agno / ' + data.model, local_fallback: '本地伴侣', proactive_intro: '初次相识', safety_guard: '隐私守护'};
     const identity = speakerLabel(data.speaker);
     const meta = gate ? '声纹拦停 · ' + identity : engine[data.engine] || data.persona?.name || state.persona.name;
     if (data.speaker && data.transcript) {
-      appendChat('user', data.transcript, identity);
+      appendChat('user', data.transcript, chatSpeakerLabel(data.speaker));
     }
     const row = appendChat('bot', data.reply, meta, data.blocked);
     addChatDetails(row, data);
-    if (data.persona && data.persona.id !== state.persona.id) applyPersona(data.persona);
     if (data.tool_calls?.includes('robot.move_joint')) applyAngles(data.angles);
     if (data.engine === 'proactive_intro') $('#introBanner').hidden = true;
-    updateUser(data.active_user, data.face_users);
     renderBio(data.bio);
     if (announce) {
       setSpeech(meta, data.reply);
@@ -809,6 +1708,11 @@ import {createLaptopIO} from './twin/laptop-io.js';
   }
 
   async function sendChat(text) {
+    if (!isIdentityReady()) {
+      setSpeech('身份录入提示', '请先录入人脸和声纹后再开始对话。');
+      openSettingsModal('identity', {onboarding: true});
+      return;
+    }
     const clean = text.trim();
     if (!clean || chatBusy || capture) return;
     chatBusy = true;
@@ -816,7 +1720,7 @@ import {createLaptopIO} from './twin/laptop-io.js';
     $('#chatInput').value = '';
     stopVoice();
     displayFace(governor.fromDialogue('thinking'));
-    appendChat('user', clean, state.activeUser.name);
+    appendChat('user', clean, labelIdentity(activeIdentity()));
     try {
       const version = activityVersion;
       const data = await post('/api/embodied/chat', {text: clean, scene: state.scene});
@@ -826,7 +1730,7 @@ import {createLaptopIO} from './twin/laptop-io.js';
       appendChat('bot', err.message, '对话提示', true);
     } finally {
       chatBusy = false;
-      $('#chatForm button').disabled = false;
+      $('#chatForm button').disabled = !isIdentityReady();
     }
   }
 
@@ -875,22 +1779,32 @@ import {createLaptopIO} from './twin/laptop-io.js';
   }
 
   function renderSpeakers(speakers = []) {
+    state.speakersList = speakers.slice();
+    state.speakerCount = speakers.length;
+    defaultRole($('#speakerRole'), speakers);
     const list = $('#speakers');
     list.replaceChildren();
     for (const speaker of speakers) {
-      const btn = document.createElement('button');
-      btn.className = 'ghost-btn';
-      btn.dataset.speaker = speaker.speaker_id;
-      btn.textContent = `${speaker.is_owner ? '主人 · ' : ''}${speaker.name} ×`;
-      btn.setAttribute('aria-label', '删除声纹 ' + speaker.name);
-      list.append(btn);
+      const chip = document.createElement('span');
+      chip.className = 'identity-chip' + (speaker.is_owner ? ' owner' : '');
+      const label = document.createElement('span');
+      label.textContent = `${roleLabel(speaker)} · ${identityName(speaker)}`;
+      chip.append(label);
+      const del = document.createElement('button');
+      del.type = 'button';
+      del.className = 'chip-del';
+      del.dataset.speaker = speaker.speaker_id;
+      del.textContent = '×';
+      del.setAttribute('aria-label', '删除声纹 ' + identityName(speaker));
+      chip.append(del);
+      list.append(chip);
     }
     if (!speakers.length) list.textContent = '尚未录入声纹';
     $('#clearSpeakers').disabled = !speakers.length;
   }
 
   async function reloadSpeakers() {
-    try { renderSpeakers((await api('/api/embodied/voiceprint/speakers')).speakers); }
+    try { applyCompanionUpdate(await api('/api/embodied/voiceprint/speakers')); }
     catch (err) { $('#speakerHint').textContent = err.message; }
   }
 
@@ -906,23 +1820,47 @@ import {createLaptopIO} from './twin/laptop-io.js';
     return $('#voiceprintPhrase')?.textContent?.trim() || VOICEPRINT_PROMPTS[voiceprintPromptIdx];
   }
 
+  function paintVoiceprint(seconds, live, label) {
+    $('#voiceprintTime').value = seconds.toFixed(1) + 's';
+    $('#voiceprintProgress').value = 5 - seconds;
+    $('#voiceprintVizStatus').textContent = label;
+    paintVoiceBars($('#voiceprintViz'), voiceLevels, live);
+  }
+
+  function resetVoiceprintViz() {
+    voiceLevels.fill(0);
+    $('#cancelVoiceprint').hidden = true;
+    paintVoiceprint(5, false, '准备录制 5 秒声纹');
+  }
+
   function resetCaptureControls() {
     $('#btnVoiceChat span:last-child').textContent = '单句语音';
     $('#btnVoiceChat').setAttribute('aria-pressed', 'false');
-    $('#btnVoiceChat').disabled = state.callPhase !== 'idle';
+    $('#btnVoiceChat').disabled = !isIdentityReady() || state.callPhase !== 'idle';
     $('#enrollVoice').disabled = false;
     $('#enrollVoice').classList.remove('recording');
-    $('#enrollVoice').textContent = '录制 2.5 秒声纹';
+    $('#enrollVoice').textContent = '录制 5 秒声纹';
     $('#voiceprintPrompt')?.classList.remove('recording');
-    $('#chatForm button').disabled = chatBusy;
+    $('#chatForm button').disabled = !isIdentityReady() || chatBusy;
+    resetVoiceprintViz();
+    if (state.callPhase === 'idle') {
+      liveVoiceLevels.fill(0);
+      paintLiveVoiceprint(false);
+      if (Date.now() >= liveVoiceHoldUntil) {
+        const card = $('#liveVoiceprintCard');
+        if (card) card.dataset.state = 'idle';
+      }
+    }
   }
 
   function cancelCapture() {
     if (!capture) return;
-    const {timer, controller, hint, resumeMic} = capture;
+    const {timer, controller, hint, resumeMic, vizFrame, usbMic} = capture;
+    cancelAnimationFrame(vizFrame);
     capture = null;
     clearTimeout(timer);
     controller.abort();
+    usbMic?.abort();
     booth.abandonMic();
     resumeMic?.();
     hint.textContent = '录音已取消';
@@ -931,6 +1869,11 @@ import {createLaptopIO} from './twin/laptop-io.js';
   }
 
   async function startCapture(enroll) {
+    if (!enroll && !isIdentityReady()) {
+      setSpeech('身份录入提示', '请先录入人脸和声纹后再使用语音对话。');
+      openSettingsModal('identity', {onboarding: true});
+      return;
+    }
     if (chatBusy || state.callPhase === 'connecting' || (!enroll && state.callPhase !== 'idle')) return;
     if (capture) {
       if (!enroll && !capture.enroll && capture.phase === 'recording') capture.finish(booth.finishMic());
@@ -938,21 +1881,30 @@ import {createLaptopIO} from './twin/laptop-io.js';
     }
     const name = $('#speakerName').value.trim();
     const hint = $(enroll ? '#speakerHint' : '#voiceHint');
+    if (usbMedia.mode === 'unavailable') {
+      hint.textContent = '机器人 USB 已被其他页面占用。';
+      return;
+    }
     if (enroll && !name) { hint.textContent = '请先填写称呼'; $('#speakerName').focus(); return; }
     stopVoice();
+    releaseHardwareMeter();
     const session = {enroll, hint, phase: 'pending', controller: new AbortController()};
+    const robot = usbMedia.mode === 'robot';
     if (enroll) session.resumeMic = videoChat.pauseMicrophone();
     capture = session;
-    const owner = $('#speakerOwner').checked;
+    const role = $('#speakerRole').value;
+    if (enroll) $('#cancelVoiceprint').hidden = false;
     const scene = state.scene;
     const button = $(enroll ? '#enrollVoice' : '#btnVoiceChat');
     button.disabled = true;
     $('#chatForm button').disabled = true;
-    hint.textContent = '正在打开麦克风…';
+    hint.textContent = robot ? '正在打开机器人麦克风…' : '正在打开麦克风…';
     updateDucking();
     function release() {
       if (capture !== session) return;
+      session.usbMic?.abort();
       booth.abandonMic();
+      cancelAnimationFrame(session.vizFrame);
       capture = null;
       session.resumeMic?.();
       resetCaptureControls();
@@ -962,6 +1914,11 @@ import {createLaptopIO} from './twin/laptop-io.js';
       if (capture !== session || session.phase !== 'recording') return;
       clearTimeout(session.timer);
       session.phase = 'sending';
+      session.usbMic?.abort();
+      if (enroll) {
+        cancelAnimationFrame(session.vizFrame);
+        paintVoiceprint(0, false, '正在提取声纹…');
+      }
       button.disabled = true;
       $('#btnVoiceChat').setAttribute('aria-pressed', 'false');
       $('#enrollVoice').classList.remove('recording');
@@ -972,33 +1929,84 @@ import {createLaptopIO} from './twin/laptop-io.js';
         const wav = await pcm16Wav(pcm).arrayBuffer();
         const payload = {sample_rate: 16000, audio_b64: toBase64(new Uint8Array(wav))};
         const data = enroll
-          ? await post('/api/embodied/voiceprint/enroll', {...payload, name, is_owner: owner}, session.controller.signal)
-          : await post('/api/embodied/voice/chat', {...payload, scene}, session.controller.signal);
+          ? await post('/api/embodied/voiceprint/enroll', {...payload, name, role}, session.controller.signal)
+          : await post('/api/embodied/voice/chat', {...payload, scene, owner_only: state.ownerOnlyVoice}, session.controller.signal);
         if (capture !== session) return;
         release();
         if (enroll) {
           videoChat.refreshContext();
-          renderSpeakers(data.speakers);
-          hint.textContent = `已记住${name}的声音。`;
+          delete $('#speakerRole').dataset.changed;
+          if (isOwner(data) || role === 'owner') {
+            $('#speakerName').value = '';
+            delete profileDraft.owner_name;
+          }
+          applyCompanionUpdate(data);
+          renderMemory(data.memory);
+          hint.textContent = data.updated ? `已更新 ${name} 的声纹，没有重复添加。` : `已记住 ${name} 的声音。`;
         } else {
-          hint.textContent = data.allowed ? '录音完成，可以继续说话。' : '声纹拦停 · 请主人再试一次';
-          showReply(data, !deferredCue);
+          const spk = data.speaker || {};
+          const sim = typeof spk.similarity === 'number' && spk.similarity > 0 ? ` ${Math.round(spk.similarity * 100)}%` : '';
+          if (data.allowed) {
+            hint.textContent = '录音完成，可以继续说话。';
+            setLiveVoiceprintState(spk.recognized ? 'matched' : 'listening',
+              '声纹核验 · ' + speakerLabel(spk) + sim, spk.recognized ? `${roleLabel(spk)}${sim}` : '已收音', 2600);
+            showReply(data, !deferredCue);
+          } else {
+            const statusText = `声纹拦停 · ${speakerLabel(spk)}${sim}（只听主人模式）`;
+            hint.textContent = statusText;
+            setLiveVoiceprintState('blocked', statusText, `已拦截${sim}`, 3600);
+            if (data.profile || data.active_user) applyCompanionUpdate(data, {scoped: true});
+            triggerFace(7, 10, 'urgent');
+            renderTraces(data.traces);
+          }
         }
       } catch (err) {
         if (capture === session) hint.textContent = err.message;
       } finally { release(); flushCue(); }
     };
     try {
-      await booth.startMic(session.finish);
+      if (robot) {
+        const mic = session.usbMic = new AbortController();
+        booth.startPcm();
+        usbMedia.microphone(mic.signal, bytes => {
+          const remaining = enroll ? VOICEPRINT_MS * USB_AUDIO_RATE / 1000 - booth.samples : Infinity;
+          const pcm = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+          const samples = Int16Array.from({length: Math.min(remaining, bytes.length / 2)}, (_, i) => pcm.getInt16(i * 2, true));
+          booth.pushMicPcm(samples, session.finish);
+          if (enroll && samples.length >= remaining) session.finish(booth.finishMic());
+        }).catch(err => {
+          if (capture !== session || mic.signal.aborted) return;
+          hint.textContent = '机器人麦克风不可用 · ' + err.message;
+          clearTimeout(session.timer);
+          release();
+          flushCue();
+        });
+      } else {
+        await booth.startMic(session.finish);
+      }
       if (capture !== session) return;
       session.phase = 'recording';
-      hint.textContent = enroll ? `请大声朗读：「${currentVoiceprintPrompt()}」` : '正在聆听，再点一次结束。';
+      const source = robot ? '机器人麦克风 · ' : '';
+      hint.textContent = source + (enroll ? `请大声朗读：「${currentVoiceprintPrompt()}」` : '正在聆听，再点一次结束。');
       displayFace(governor.fromDialogue('listening'));
       if (enroll) {
         button.classList.add('recording');
         $('#voiceprintPrompt')?.classList.add('recording');
         button.textContent = '正在录制…';
-        session.timer = setTimeout(() => session.finish(booth.finishMic()), 2500);
+        const deadline = performance.now() + VOICEPRINT_MS;
+        const tick = now => {
+          if (capture !== session || session.phase !== 'recording') return;
+          const remaining = robot ? VOICEPRINT_MS / 1000 - booth.samples / USB_AUDIO_RATE
+            : Math.max(0, deadline - now) / 1000;
+          paintVoiceprint(remaining, true, '请朗读提示词');
+          session.vizFrame = requestAnimationFrame(tick);
+        };
+        tick(performance.now());
+        session.timer = robot ? setTimeout(() => {
+          hint.textContent = '机器人麦克风未能录满 5 秒，请重试。';
+          release();
+          flushCue();
+        }, 2 * VOICEPRINT_MS) : setTimeout(() => session.finish(booth.finishMic()), VOICEPRINT_MS);
       } else {
         button.disabled = false;
         button.setAttribute('aria-pressed', 'true');
@@ -1022,7 +2030,8 @@ import {createLaptopIO} from './twin/laptop-io.js';
     const ticket = ++insightRequest;
     const user = state.activeUser;
     const toggle = $('#demoHistory');
-    const current = () => ticket === insightRequest && user.user_id === state.activeUser.user_id;
+    const key = activeIdentityKey;
+    const current = () => ticket === insightRequest && key === activeIdentityKey;
     const load = demo => api('/api/embodied/insights?' + new URLSearchParams({
       user_id: user.user_id, demo: demo ? '1' : '0',
     }));
@@ -1047,7 +2056,7 @@ import {createLaptopIO} from './twin/laptop-io.js';
       $('#daysTogether').textContent = data.days_together;
       $('#streakDays').textContent = data.streak_days;
       $('#postureRate').textContent = data.posture_good_rate == null ? '—' : data.posture_good_rate + '%';
-      $('#insightStatus').textContent = user.name + (demo ? ' · 演示基线 · 今日为实时记录' : ' · 本机陪伴记录');
+      $('#insightStatus').textContent = activeIdentityName() + (demo ? ' · 演示基线 · 今日为实时记录' : ' · 本机陪伴记录');
       $('#ownerQuote').textContent = data.how_robot_sees_owner.monologue;
       const charts = window.InsightsCharts;
       charts.renderHeatmap($('#heatmap'), overview.heatmap);
@@ -1078,7 +2087,10 @@ import {createLaptopIO} from './twin/laptop-io.js';
     const dialog = $('#graphDialog');
     const layers = {owner: '主人', robot: '伙伴', core: '核心画像', episodic: '互动事件', persona: '文创角色', tag: '共享主题'};
     let graph;
+    let graphData;
+    let graphUserId;
     let nodes = [];
+    let graphRequest = 0;
     function select(node) {
       if (!node) return;
       $('#nodeSelect').value = node.id;
@@ -1088,18 +2100,39 @@ import {createLaptopIO} from './twin/laptop-io.js';
       $('#nodeTime').textContent = node.detail.time ? new Date(node.detail.time * 1000).toLocaleString('zh-CN') : '常驻节点';
       $('#nodeTags').textContent = node.detail.tags.join(' · ') || '—';
     }
-    $('#openGraph').onclick = async () => {
-      dialog.showModal();
-      const instance = graph = window.MemoryGraphCanvas.createMemoryGraph($('#memoryGraph'), {onSelect: select});
-      $('#nodeTitle').textContent = '正在读取记忆…';
+    syncGraphIdentity = () => {
+      if (!graphData || graphUserId !== state.activeUser.user_id) return false;
+      const center = nodes.find(node => node.id === 'user');
+      if (center) {
+        center.label = activeIdentityName();
+        center.detail.text = center.label;
+      }
+      const selected = $('#nodeSelect').value;
+      graph.setData(graphData);
+      $('#nodeSelect').replaceChildren(...nodes.map(n => new Option(n.label, n.id)));
+      select(nodes.find(node => node.id === selected) || nodes[0]);
+      return true;
+    };
+    reloadMemoryGraph = async () => {
+      if (!graph) return;
+      const instance = graph;
+      const ticket = ++graphRequest;
+      const current = () => graph === instance && ticket === graphRequest;
+      const userId = state.activeUser.user_id;
+      if (graphUserId !== userId) $('#nodeTitle').textContent = '正在读取记忆…';
       try {
-        const data = await api('/api/embodied/graph?user_id=' + encodeURIComponent(state.activeUser.user_id));
-        if (graph !== instance) return;
+        const data = await api('/api/embodied/graph?user_id=' + encodeURIComponent(userId));
+        if (!current()) return;
+        graphUserId = userId;
+        graphData = data;
         nodes = data.nodes;
-        instance.setData(data);
-        $('#nodeSelect').replaceChildren(...nodes.map(n => new Option(n.label, n.id)));
-        select(nodes[0]);
-      } catch (err) { if (graph === instance) $('#nodeTitle').textContent = err.message; }
+        syncGraphIdentity();
+      } catch (err) { if (current()) $('#nodeTitle').textContent = err.message; }
+    };
+    $('#openGraph').onclick = () => {
+      dialog.showModal();
+      graph = window.MemoryGraphCanvas.createMemoryGraph($('#memoryGraph'), {onSelect: select});
+      reloadMemoryGraph();
     };
     $('#nodeSelect').onchange = e => select(nodes.find(n => n.id === e.target.value));
     $('#resetGraph').onclick = () => graph?.resetView();
@@ -1107,6 +2140,8 @@ import {createLaptopIO} from './twin/laptop-io.js';
     dialog.onclose = () => {
       graph?.destroy();
       graph = null;
+      graphData = null;
+      graphUserId = undefined;
       nodes = [];
       $('#nodeSelect').replaceChildren();
       for (const id of ['nodeText', 'nodeTags', 'nodeLayer', 'nodeTime']) $('#' + id).textContent = '';
@@ -1143,7 +2178,7 @@ import {createLaptopIO} from './twin/laptop-io.js';
       if (!confirm(id ? '删除这个声纹？' : '清空本机所有声纹？')) return;
       try {
         const path = '/api/embodied/voiceprint/speakers' + (id ? '?speaker_id=' + encodeURIComponent(id) : '');
-        renderSpeakers((await api(path, {method: 'DELETE'})).speakers);
+        applyCompanionUpdate(await api(path, {method: 'DELETE'}));
         videoChat.refreshContext();
         $('#speakerHint').textContent = '声纹列表已更新';
       } catch (err) { $('#speakerHint').textContent = err.message; }
@@ -1186,13 +2221,7 @@ import {createLaptopIO} from './twin/laptop-io.js';
       timer.reset();
       drawTimer({remainingSec: Number($('#timerMinutes').value) * 60, running: false});
     };
-    $$('[data-noise]').forEach(btn => btn.onclick = () => {
-      const value = soundscape.setPreset(btn.dataset.noise);
-      $$('[data-noise]').forEach(b => {
-        b.classList.toggle('active', b.dataset.noise === value);
-        b.setAttribute('aria-pressed', String(b.dataset.noise === value));
-      });
-    });
+    $$('[data-noise]').forEach(btn => btn.onclick = () => selectAmbient(btn.dataset.noise));
 
     let lifeBusy = false;
     async function care(route, payload, manual = true) {
@@ -1212,28 +2241,32 @@ import {createLaptopIO} from './twin/laptop-io.js';
         }
         renderRadar(data.emotion);
         refreshInsightsSoon();
-      } catch (err) { setSpeech('伙伴照料', err.message); }
+      } catch (err) { if (manual) setSpeech('伙伴照料', err.message); }
       finally { lifeBusy = false; controls.forEach(el => el.disabled = false); }
     }
     $$('[data-battery]').forEach(btn => btn.onclick = () => care('battery',
       btn.dataset.battery === 'feed' ? {feed: true, amount: 85} : {level: 12, charging: false}));
-    async function localWeather() {
+    async function localWeather(manual = true) {
       const mode = $('#weatherMode');
-      mode.value = 'live';
+      if (mode) mode.value = 'live';
       const coords = await new Promise(resolve => {
         if (!navigator.geolocation) return resolve({});
         navigator.geolocation.getCurrentPosition(pos => resolve({lat: pos.coords.latitude, lon: pos.coords.longitude, city: '当地'}),
           () => resolve({}), {timeout: 4000, maximumAge: 600000});
       });
-      if (mode.value === 'live') await care('weather', coords);
+      if (!mode || mode.value === 'live') {
+        await care('weather', coords, manual);
+        videoChat?.refreshContext();
+      }
     }
-    $('#weatherPill').onclick = localWeather;
+    $('#weatherPill').onclick = () => localWeather(true);
     $('#weatherMode').onchange = e => {
       const demos = {cold: [-3, '阴'], hot: [37, '晴'], rain: [19, '小雨']};
       const pair = demos[e.target.value];
       if (pair) care('weather', {simulate: {temp_c: pair[0], condition: pair[1]}});
-      else localWeather();
+      else localWeather(true);
     };
+    localWeather(false);
     $('#clearLocal').onclick = async () => {
       if (!confirm('清除所有伙伴的本地记忆、成长记录、人脸、声纹和审计记录？此操作无法撤销。')) return;
       const button = $('#clearLocal');
@@ -1241,12 +2274,13 @@ import {createLaptopIO} from './twin/laptop-io.js';
       try {
         await api('/api/embodied/memory?user_id=all', {method: 'DELETE'});
         const face = await api('/api/embodied/face/users', {method: 'DELETE'});
-        updateUser(face.active_user, face.users);
-        renderSpeakers((await api('/api/embodied/voiceprint/speakers', {method: 'DELETE'})).speakers);
+        applyCompanionUpdate(face, {legacyFaceUsers: face.users});
+        applyCompanionUpdate(await api('/api/embodied/voiceprint/speakers', {method: 'DELETE'}));
         await api('/api/mcp/traces', {method: 'DELETE'});
         renderTraces([]);
         $('#introBanner').hidden = $('#memRecallBar').hidden = true;
         $('#chatLog').replaceChildren();
+        ownerChatLabels.clear();
         setSpeech('数据主权', '本机陪伴记录已清空。');
       } catch (err) { setSpeech('清除进度', '清除未全部完成，可重试。' + err.message); }
       finally {
@@ -1274,25 +2308,36 @@ import {createLaptopIO} from './twin/laptop-io.js';
     });
   }
 
-  async function loadInitial() {
+  let openSettingsModal = () => {};
+  function hasDismissedOnboarding() {
+    try { return globalThis.sessionStorage?.getItem('embodied_onboarding_seen') === '1'; }
+    catch { return false; }
+  }
+  function markOnboardingDismissed() {
+    try { globalThis.sessionStorage?.setItem('embodied_onboarding_seen', '1'); }
+    catch {}
+  }
+
+  async function initState() {
     try {
       const s = await api('/api/embodied/state');
       state.activeVoice = s.active_voice;
       videoChat.setVoice(state.activeVoice);
       state.angles = s.angles || [90, 90, 90, 90];
       updateAngleHud();
-      applyPersona(s.persona, false);
+      applyCompanionUpdate(s, {animate: false});
       renderRadar(s.emotion);
       renderMemory(s.memory);
       renderTraces(s.traces);
-      updateUser(s.active_user, s.face_users);
-      renderSpeakers(s.speakers);
       renderBio(s.bio);
       $('#introBanner').hidden = !s.awaiting_intro;
       refreshInsightsSoon();
-      $('#faceBackend').textContent = s.face_backend || 'haar+lbph';
+      showFaceBackend(s.face_backend);
       $('#mcpToolCount').textContent = (s.mcp_tools || []).length;
-      appendChat('bot', s.persona.greeting, s.persona.name);
+      if (state.persona.greeting) appendChat('bot', state.persona.greeting, state.persona.name);
+      if ((!isIdentityReady() || !state.profile.configured) && !$('#settingsDialog')?.open && !hasDismissedOnboarding()) {
+        openSettingsModal('identity', {onboarding: true});
+      }
     } catch (err) {
       setSpeech('初始化提示', err.message);
     }
@@ -1327,7 +2372,7 @@ import {createLaptopIO} from './twin/laptop-io.js';
     function updateLine(turn, role, text, label) {
       if (!turn[role]) turn[role] = appendChat(role, text, label);
       else {
-        turn[role].querySelector('.msg-meta').textContent = label;
+        setChatLabel(turn[role].querySelector('.msg-meta'), label);
         turn[role].querySelector('.msg-body').textContent = text;
       }
       return turn[role];
@@ -1338,7 +2383,11 @@ import {createLaptopIO} from './twin/laptop-io.js';
     };
     videoChat = createVideoChat($('#dialogue'), {
       video: $('#callPreview'), autoMic: true, startWithCamera: false,
-      beforeCamera: stopCamera, beforeStart: cancelCapture,
+      robotPreview: $('#callRobotPreview'), usbMedia, usbVolume: robotVolume,
+      ownerOnly: state.ownerOnlyVoice, volume: state.volume / 100,
+      canStart: isIdentityReady,
+      beforeCamera: () => { stopCamera(); stopEnrollCamera(); },
+      beforeStart: () => { cancelCapture(); resetHardwareAudio(); },
       async onSelectVoice(voice) {
         stopVoice();
         const previous = state.activeVoice;
@@ -1357,27 +2406,49 @@ import {createLaptopIO} from './twin/laptop-io.js';
         if (active) cancelSpeechPlayback();
         else updateDucking();
       },
-      onVoiceprintIdentified({speaker}) {
-        $('#callStatus').textContent = '声纹核验 · ' + speakerLabel(speaker);
+      onMicLevel(level, meta) {
+        pushLiveVoiceLevel(level, meta);
+      },
+      onVoiceprintIdentified({speaker, preview}) {
+        const sim = typeof speaker?.similarity === 'number' && speaker.similarity > 0
+          ? ` ${Math.round(speaker.similarity * 100)}%` : '';
+        const text = '声纹核验 · ' + speakerLabel(speaker) + sim;
+        $('#callStatus').textContent = text;
+        setLiveVoiceprintState(speaker?.recognized ? 'matched' : 'listening', text,
+          speaker?.recognized ? `${roleLabel(speaker)}${sim}` : '已收音', 2600);
+        if (preview) return;
         const row = [...liveRows.values()].find(turn => turn.started && !turn.speaker && !turn.refusal);
         if (!row) { waitingSpeakers.push(speaker); return; }
         row.speaker = speaker;
-        if (row.user) row.user.querySelector('.msg-meta').textContent = speakerLabel(speaker);
+        if (row.user) setChatLabel(row.user.querySelector('.msg-meta'), chatSpeakerLabel(speaker));
       },
       onVoiceprintBlocked(data) {
-        stopVoice();
-        pendingRefusal = appendChat('bot', data.reply, '声纹拦停 · ' + speakerLabel(data.speaker), true);
+        if (data.profile || data.active_user) applyCompanionUpdate(data, {scoped: true});
+        const sim = typeof data.speaker?.similarity === 'number' && data.speaker.similarity > 0
+          ? ` ${Math.round(data.speaker.similarity * 100)}%` : '';
+        const statusText = `声纹拦停 · ${speakerLabel(data.speaker)}${sim}（只听主人模式）`;
+        $('#callStatus').textContent = statusText;
+        setLiveVoiceprintState('blocked', statusText, `已拦截${sim}`, 3600);
         triggerFace(7, 10, 'urgent');
         renderTraces(data.traces);
-        setSpeech('声纹拦停', data.reply);
+        if (!data.silent) {
+          stopVoice();
+          // Swallow the accompanying local refusal turn so it never clutters chatLog;
+          // status is already displayed in the top-right voiceprint pill.
+          pendingRefusal = true;
+        }
       },
       onTurn(turn) {
+        if (turn.profile || turn.persona || turn.active_user || turn.face_users || turn.speakers) {
+          applyCompanionUpdate(turn, {scoped: true});
+        }
         const row = liveRow(turn.id);
         if (!row.started) {
           if (speechRequest) cancelSpeechPlayback();
           row.started = true;
           if (pendingRefusal) {
-            row.refusal = row.bot = pendingRefusal;
+            row.refusal = true;
+            if (pendingRefusal !== true) row.bot = pendingRefusal;
             pendingRefusal = null;
           } else row.speaker = waitingSpeakers.shift();
         }
@@ -1386,16 +2457,29 @@ import {createLaptopIO} from './twin/laptop-io.js';
         const atEnd = log.scrollHeight - log.clientHeight - log.scrollTop < 40;
         if (turn.user) {
           const lateTranscript = row.bot && !row.user;
-          updateLine(row, 'user', turn.user, row.speaker ? speakerLabel(row.speaker) : '实时语音');
+          updateLine(row, 'user', turn.user, row.speaker ? chatSpeakerLabel(row.speaker) : labelIdentity(activeIdentity(), '实时语音 · '));
           if (lateTranscript) row.bot.before(row.user);
         }
         if (turn.cat) updateLine(row, 'bot', turn.cat, state.persona.name);
         if (atEnd) log.scrollTop = log.scrollHeight;
       },
       onEmbodiedUpdate(data) {
-        applyPersona(data.persona, false);
-        if (Array.isArray(data.angles) && data.angles.length === 4 && data.angles.some((v, i) => v !== state.angles[i])) {
+        applyCompanionUpdate(data, {animate: false, scoped: true});
+        const currentTurn = liveRows.get(data.item_id);
+        if (currentTurn?.speaker && currentTurn.user) {
+          setChatLabel(currentTurn.user.querySelector('.msg-meta'), chatSpeakerLabel(currentTurn.speaker));
+        }
+        if (Array.isArray(data.angle_sequence) && data.angle_sequence.length >= 2) {
           const from = cat?.angles() || state.angles;
+          const seq = data.angle_sequence.map(frame => frame.slice());
+          state.angles = seq.shift();
+          liveAngleQueue = seq;
+          liveAngleTransition = {from, target: state.angles, start: performance.now()};
+          manualServoHoldUntil = Date.now() + 3500;
+          updateAngleHud();
+        } else if (Array.isArray(data.angles) && data.angles.length === 4 && data.angles.some((v, i) => v !== state.angles[i])) {
+          const from = cat?.angles() || state.angles;
+          liveAngleQueue = [];
           state.angles = data.angles.slice();
           liveAngleTransition = {from, target: state.angles, start: performance.now()};
           manualServoHoldUntil = Date.now() + 3500;
@@ -1406,7 +2490,6 @@ import {createLaptopIO} from './twin/laptop-io.js';
         if (face) triggerFace(face, undefined, data.blocked ? 'urgent' : 'normal');
         renderMemory(data.memory);
         renderTraces(data.traces);
-        updateUser(data.active_user, data.face_users);
         renderBio(data.bio);
         if (data.tool_calls?.length || data.action_notice) {
           const row = liveRow(data.item_id);
@@ -1419,12 +2502,24 @@ import {createLaptopIO} from './twin/laptop-io.js';
         refreshInsightsSoon();
       },
       onCameraChanged({enabled}) {
-        $('#callStatus').textContent = enabled ? '实时对话 · 视频已共享' : '实时对话 · 仅语音';
+        $('#callStatus').textContent = enabled
+          ? (state.usbConnected ? '实时对话 · 已共享机器人画面' : '实时对话 · 视频已共享')
+          : '实时对话 · 仅语音';
       },
       onSceneChanged({scene}) {
-        $('#callStatus').textContent = scene === 'study' ? '专注学习 · 声纹核验' : '自由陪伴 · 实时对话';
+        $('#callStatus').textContent = (scene === 'study' ? '专注学习' : '自由陪伴') + ' · ' + (state.ownerOnlyVoice ? '只听主人' : '听所有人');
+      },
+      onOwnerOnlyChanged({enabled}) {
+        $('#callStatus').textContent = enabled ? '声纹锁定 · 只听主人' : '开放收音 · 可听其他声音';
+      },
+      onPlaybackInterrupt() {
+        setLiveVoiceprintState('interrupted', '', '', 550);
+        paintLiveVoiceprint(true);
       },
       onChange(call) {
+        if (call.profile || call.persona || call.active_user || call.face_users || call.speakers) {
+          applyCompanionUpdate(call, {scoped: true});
+        }
         if (state.callPhase !== call.phase) {
           if (call.phase === 'connecting') {
             stopVoice();
@@ -1438,8 +2533,28 @@ import {createLaptopIO} from './twin/laptop-io.js';
             setSpeech('实时对话', label);
           }
           state.callPhase = call.phase;
-          $('#btnVoiceChat').disabled = call.phase !== 'idle';
+          $('#btnVoiceChat').disabled = !isIdentityReady() || call.phase !== 'idle';
           $('.nav-tab[data-view="chat"]').classList.toggle('live', call.phase !== 'idle');
+          if (call.phase === 'idle') {
+            liveVoiceLevels.fill(0);
+            liveVoiceHoldUntil = 0;
+            const card = $('#liveVoiceprintCard');
+            if (card) card.dataset.state = 'idle';
+            paintLiveVoiceprint(false);
+          } else if (call.phase === 'muted') {
+            liveVoiceLevels.fill(0);
+            const card = $('#liveVoiceprintCard');
+            if (card) card.dataset.state = 'paused';
+            paintLiveVoiceprint(false);
+          } else if (call.phase === 'speaking' && state.usbConnected && !usbMedia.fullDuplex) {
+            liveVoiceLevels.fill(0);
+            const card = $('#liveVoiceprintCard');
+            if (card) card.dataset.state = 'paused';
+            paintLiveVoiceprint(false);
+          } else if (['speaking', 'listening'].includes(call.phase) && Date.now() >= liveVoiceHoldUntil) {
+            const card = $('#liveVoiceprintCard');
+            if (card) card.dataset.state = call.phase;
+          }
           if (call.phase === 'speaking' && speechRequest) cancelSpeechPlayback();
           setSpeaking(call.phase === 'speaking');
           flushCue();
@@ -1447,7 +2562,7 @@ import {createLaptopIO} from './twin/laptop-io.js';
         if (call.text && call.phase === 'speaking') setSpeech('实时对话', call.text);
       },
     });
-    loadInitial().then(() => videoChat.open());
+    initState().then(() => videoChat.open());
 
     const laptopAudio = createLaptopIO({log(message) { $('#micMeta').textContent = message; }});
     let micSample = null;
@@ -1456,42 +2571,178 @@ import {createLaptopIO} from './twin/laptop-io.js';
       micSample = null;
       laptopAudio.stop();
       $('#micStart').disabled = false;
-      $('#micStart').textContent = state.usbConnected ? '采样测音量' : '开始测音量';
-      $('#audioDevice').textContent = state.usbConnected ? 'USB 实机' : '笔记本';
-      $('#micMeta').textContent = '对麦克风说话，可以查看输入电平。';
+      $('#micStart').textContent = '开始测音量';
+      $('#usbSpeakerStatus').textContent = '';
+      $('#level').style.width = '0%';
+      $('#usbVolumeControl').hidden = !state.usbConnected;
+      $('#audioDevice').textContent = state.usbConnected ? '机器人麦克风 / 扬声器'
+        : usbMedia.mode === 'unavailable' ? 'USB 已被其他页面占用' : '笔记本';
+      $('#micMeta').textContent = state.usbConnected ? '对机器人麦克风说话，查看高通去直流并增益后的输入电平。'
+        : '对麦克风说话，可以查看输入电平。';
     }
+    releaseHardwareMeter = resetHardwareAudio;
     $('#micStart').onclick = async () => {
-      if (!state.usbConnected) return laptopAudio.start('micStart');
+      if (usbMedia.mode === 'laptop') return laptopAudio.start('micStart');
+      if (!state.usbConnected) {
+        $('#micMeta').textContent = '机器人 USB 已被其他页面占用。';
+        return;
+      }
+      if (micSample) return resetHardwareAudio();
       const request = new AbortController();
       micSample = request;
-      $('#micStart').disabled = true;
+      $('#micStart').textContent = '停止测音量';
       try {
-        const response = await fetch('/api/command', {method: 'POST', headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({action: 'MIC'}), signal: request.signal});
-        if (!response.ok) throw new Error((await response.json()).error);
-        const bytes = new DataView(await response.arrayBuffer());
-        if (!bytes.byteLength || bytes.byteLength % 2) throw new Error('未收到有效的音频采样');
-        let energy = 0;
-        for (let i = 0; i < bytes.byteLength; i += 2) energy += (bytes.getInt16(i, true) / 32768) ** 2;
-        const rms = Math.sqrt(energy / (bytes.byteLength / 2));
-        $('#level').style.width = Math.min(100, rms * 500) + '%';
-        $('#micMeta').textContent = '板载麦克风 · ' + (20 * Math.log10(Math.max(rms, 1e-6))).toFixed(1) + ' dBFS';
+        await usbMedia.microphone(request.signal, bytes => {
+          const db = 20 * Math.log10(Math.max(pcmRms(bytes), 1e-6));
+          // Gated silence sits below -58 dBFS, so the bar rests near 0.
+          // Speech near -15 dBFS fills most of it. -42 dBFS is empty; -12 dBFS is full.
+          $('#level').style.width = Math.max(0, Math.min(100, (db + 42) * 100 / 30)) + '%';
+          $('#micMeta').textContent = '机器人麦克风 · ' + db.toFixed(1) + ' dBFS（高通去直流、增益后）';
+        });
       } catch (err) {
-        if (!request.signal.aborted) $('#micMeta').textContent = err.message;
-      } finally {
-        if (micSample === request) { micSample = null; $('#micStart').disabled = false; }
+        if (micSample !== request) return;
+        resetHardwareAudio();
+        $('#micMeta').textContent = '机器人麦克风不可用 · ' + err.message;
       }
     };
     $('#tone').onclick = async () => {
-      if (!state.usbConnected) return laptopAudio.start('tone');
+      if (usbMedia.mode === 'laptop') return laptopAudio.start('tone');
+      const speakerStatus = $('#usbSpeakerStatus');
+      if (!state.usbConnected) {
+        speakerStatus.textContent = '机器人 USB 已被其他页面占用。';
+        return;
+      }
       try {
-        await api('/api/command', {method: 'POST', headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({action: 'TONE', frequency: 440, volume: 15})});
-        $('#micMeta').textContent = '已发送板载扬声器测试音。';
-      } catch (err) { $('#micMeta').textContent = err.message; }
+        const played = await usbMedia.tone(440, robotVolume);
+        speakerStatus.textContent = played ? '已播放机器人扬声器测试音。' : '机器人扬声器已静音，未播放测试音。';
+      } catch (err) {
+        if (state.usbConnected) speakerStatus.textContent = err.message;
+      }
     };
 
     const settings = $('#settingsDialog');
+    const settingsTabs = $$('[data-settings-tab]');
+    const profileEditor = $('#profileEditor');
+    const profileFeedback = '#profileFeedback';
+    const preferencesFeedback = '#profilePreferencesFeedback';
+
+    profileEditor.addEventListener('input', ({target}) => {
+      const field = target.name;
+      if (field === 'owner_name' || field === 'custom_persona_note') {
+        setProfileDraft(field, target.value);
+        if (field === 'owner_name') syncEnrollmentNames();
+        return;
+      }
+      if (field === 'interests') {
+        const selected = Array.from(profileEditor.querySelectorAll('[name="interests"]:checked'), input => input.value);
+        setProfileDraft(field, selected);
+      } else if (field === 'reply_length') {
+        setProfileDraft(field, target.value);
+        setProfileDraft('max_reply_chars', replyPresets()[target.value]);
+      } else if (field === 'max_reply_chars') {
+        const chars = Number(target.value);
+        setProfileDraft(field, chars);
+        setProfileDraft('reply_length', replyLengthFor(chars));
+      } else if (field === 'age_group' || field === 'speaking_style' || field === 'persona_id') {
+        setProfileDraft(field, field === 'persona_id' ? Number(target.value) : target.value);
+      } else return;
+      renderProfileEditor();
+    });
+    profileEditor.addEventListener('submit', async event => {
+      event.preventDefault();
+      const button = $('#btnSaveProfile');
+      const draft = {...profileDraft};
+      const patch = {...draft, configured: true};
+      for (const field of ['owner_name', 'custom_persona_note']) {
+        if (field in patch) patch[field] = patch[field].trim();
+      }
+      button.disabled = true;
+      try {
+        await saveProfile(patch, profileFeedback, () => {
+          for (const field of Object.keys(draft)) {
+            if (profileDraft[field] === draft[field]) delete profileDraft[field];
+          }
+        });
+      } catch {} finally { button.disabled = false; }
+    });
+
+    function previewVolume(volume) {
+      volumePreview = volume;
+      applyVolume();
+      renderProfilePreferences();
+    }
+    function persistVolume(volume, feedback) {
+      previewVolume(volume);
+      const clearPreview = () => { if (volumePreview === volume) volumePreview = undefined; };
+      return saveProfile({volume}, feedback, clearPreview).catch(() => {
+        clearPreview();
+        applyVolume();
+        renderProfilePreferences();
+      });
+    }
+    for (const [id, feedback] of [['profileVolume', preferencesFeedback], ['profileEditorVolume', profileFeedback], ['usbVolume', preferencesFeedback]]) {
+      const input = $('#' + id);
+      input.oninput = () => previewVolume(Number(input.value));
+      input.onchange = () => persistVolume(Number(input.value), feedback);
+    }
+    $('#btnMuteVolume').onclick = () => persistVolume(state.volume ? 0 : lastAudibleVolume, preferencesFeedback);
+
+    function persistReplyLength(chars, length = replyLengthFor(chars)) {
+      const clearPreview = () => { if (lengthPreview === chars) lengthPreview = undefined; };
+      delete profileDraft.max_reply_chars;
+      delete profileDraft.reply_length;
+      return saveProfile({max_reply_chars: chars, reply_length: length}, preferencesFeedback, clearPreview).catch(() => {
+        clearPreview();
+        renderProfileEditor();
+        renderProfilePreferences();
+      });
+    }
+    const replySlider = $('#settingsReplyChars');
+    replySlider.oninput = () => {
+      lengthPreview = Number(replySlider.value);
+      renderProfileEditor();
+      renderProfilePreferences();
+    };
+    replySlider.onchange = () => persistReplyLength(Number(replySlider.value));
+    $('#settingsReplyPresets').onclick = event => {
+      const preset = event.target.dataset.replyPreset;
+      if (preset) return persistReplyLength(replyPresets()[preset], preset);
+    };
+
+    function switchSettingsTab(tab) {
+      const target = ['identity', 'general', 'ai'].includes(tab) ? tab : 'identity';
+      if (state.settingsTab === 'identity' && target !== 'identity') stopEnrollCamera();
+      state.settingsTab = target;
+      settingsTabs.forEach(btn => {
+        const on = btn.dataset.settingsTab === target;
+        btn.classList.toggle('active', on);
+        btn.setAttribute('aria-selected', String(on));
+      });
+      const panels = {
+        identity: $('#settingsPanelIdentity'),
+        general: $('#settingsPanelGeneral'),
+        ai: $('#settingsPanelAi'),
+      };
+      for (const [key, panel] of Object.entries(panels)) {
+        if (panel) panel.hidden = key !== target;
+      }
+      if (target === 'ai') openSettings();
+    }
+    openSettingsModal = (tab = 'identity', {onboarding = false} = {}) => {
+      if (typeof settings?.showModal !== 'function') return;
+      const titleEl = $('#settingsTitle');
+      if (titleEl) titleEl.textContent = onboarding ? '初次见面 · 个性化与身份录入' : '设置中心';
+      $('#profileTitle').textContent = onboarding ? '伙伴个性化初始化' : '伙伴个性化设置';
+      const banner = $('#onboardingBanner');
+      if (banner) banner.hidden = !onboarding && state.faceCount > 0 && state.speakerCount > 0;
+      syncIdentityStatus();
+      switchSettingsTab(tab);
+      if (!settings.open) settings.showModal();
+      writeRoute();
+    };
+    settingsTabs.forEach(btn => {
+      btn.onclick = () => switchSettingsTab(btn.dataset.settingsTab);
+    });
     const tabs = $$('.nav-tab');
     function switchView(name, announce = true) {
       const changed = name !== state.view;
@@ -1531,7 +2782,7 @@ import {createLaptopIO} from './twin/laptop-io.js';
       const params = new URLSearchParams(location.search);
       const name = tabs.find(tab => tab.dataset.view === params.get('tab'))?.dataset.view || 'chat';
       switchView(name, announce);
-      if (params.get('modal') === 'settings') openSettings();
+      if (params.get('modal') === 'settings') openSettingsModal('ai');
       else if (settings.open) settings.close();
     }
     tabs.forEach(b => b.onclick = () => { switchView(b.dataset.view); writeRoute(); });
@@ -1543,8 +2794,90 @@ import {createLaptopIO} from './twin/laptop-io.js';
       tabs[keys[e.key]].focus();
       tabs[keys[e.key]].click();
     });
-    $('#btnSettings').onclick = () => { openSettings(); writeRoute(); };
-    settings.addEventListener('close', writeRoute);
+    $('#btnSettings').onclick = () => {
+      openSettingsModal(!state.faceCount || !state.speakerCount ? 'identity' : 'general');
+    };
+    const openIdentityBtn = $('#btnOpenIdentity');
+    if (openIdentityBtn) openIdentityBtn.onclick = () => openSettingsModal('identity');
+    const goEnrollBtn = $('#btnGoEnroll');
+    if (goEnrollBtn) goEnrollBtn.onclick = () => openSettingsModal('identity', {onboarding: !isIdentityReady()});
+    const manageIdentityBtn = $('#btnManageIdentity');
+    if (manageIdentityBtn) manageIdentityBtn.onclick = () => switchSettingsTab('identity');
+    $('#btnEditProfile').onclick = () => {
+      switchSettingsTab('identity');
+      $('#profileOwnerName').focus();
+    };
+    for (const id of ['faceRole', 'speakerRole']) {
+      $('#' + id).onchange = e => { e.target.dataset.changed = 'true'; syncEnrollmentNames(); };
+    }
+    $('#cancelVoiceprint').onclick = cancelCapture;
+    resetVoiceprintViz();
+    function setFaceMode(multi) {
+      faceMultiSelect = multi;
+      if (!multi && selectedFaces.size > 1) selectedFaces.clear();
+      renderFaceSelection();
+    }
+    $('#faceSingleMode').onclick = () => setFaceMode(false);
+    $('#faceMultiMode').onclick = () => setFaceMode(true);
+    $('#faceSelectAll').onclick = () => {
+      const wasAll = selectedFaces.size === state.faceUsers.length;
+      selectedFaces.clear();
+      if (!wasAll) state.faceUsers.forEach(u => selectedFaces.add(u.user_id));
+      renderFaceSelection();
+    };
+    async function faceAction(method, ids, options, message) {
+      const hint = $('#faceEnrollHint');
+      try {
+        const result = await api('/api/embodied/face/users', {
+          method, headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({user_ids: ids, ...options}),
+        });
+        if (!result.result?.ok) throw new Error('档案已变化，请刷新后再试。');
+        applyCompanionUpdate(result, {legacyFaceUsers: result.users});
+        videoChat.refreshContext();
+        await refreshMemory();
+        refreshInsightsSoon();
+        hint.textContent = message;
+      } catch (err) { hint.textContent = err.message; }
+    }
+    $('#faceUserList').onclick = e => {
+      const pick = e.target.closest('button[data-pick-face]')?.dataset.pickFace;
+      if (pick) {
+        const wasSelected = selectedFaces.has(pick);
+        if (!faceMultiSelect) selectedFaces.clear();
+        if (wasSelected) selectedFaces.delete(pick);
+        else selectedFaces.add(pick);
+        renderFaceSelection();
+        [...$('#faceUserList').querySelectorAll('.face-pick')].find(btn => btn.dataset.pickFace === pick)?.focus();
+      }
+      const uid = e.target.closest('button[data-face-user]')?.dataset.faceUser;
+      if (uid && confirm('删除这个已录入的人脸？')) faceAction('DELETE', [uid], null, '已删除该人脸特征。');
+    };
+    $('#faceActivate').onclick = () => faceAction('PATCH', [...selectedFaces], {select: true},
+      '已切换对话档案。涉及个人信息时，请正对摄像头核验身份。');
+    $('#faceSetOwner').onclick = () => faceAction('PATCH', [...selectedFaces], {role: 'owner'}, '已将所选档案设为主人。');
+    $('#faceSetFamily').onclick = () => faceAction('PATCH', [...selectedFaces], {role: 'family'}, '已将所选档案设为家庭成员。');
+    $('#faceDeleteSelected').onclick = () => {
+      if (confirm(`删除已选的 ${selectedFaces.size} 张人脸档案？`)) {
+        faceAction('DELETE', [...selectedFaces], null, '已删除所选人脸特征。');
+      }
+    };
+    const identityDoneBtn = $('#btnIdentityDone');
+    if (identityDoneBtn) identityDoneBtn.onclick = () => {
+      markOnboardingDismissed();
+      settings.close?.();
+    };
+    const enrollCamBtn = $('#btnEnrollCamToggle');
+    if (enrollCamBtn) enrollCamBtn.onclick = () => {
+      if (state.enrollCameraOn) stopEnrollCamera();
+      else startEnrollCamera();
+    };
+    settings.addEventListener('close', () => {
+      stopEnrollCamera();
+      if (capture?.enroll) cancelCapture();
+      markOnboardingDismissed();
+      writeRoute();
+    });
     settings.addEventListener('settingssaved', async () => {
       try {
         const [snapshot] = await Promise.all([api('/api/embodied/state'), videoChat.refresh()]);
@@ -1553,9 +2886,34 @@ import {createLaptopIO} from './twin/laptop-io.js';
           state.activeVoice = snapshot.active_voice;
           videoChat.setVoice(state.activeVoice);
         }
+        applyCompanionUpdate(snapshot, {animate: false});
       } catch (err) { setSpeech('音色设置', err.message); }
     });
     window.addEventListener('popstate', readRoute);
+
+    const ownerOnlyBtn = $('#btnOwnerOnly');
+    function renderOwnerOnlyButton() {
+      if (!ownerOnlyBtn) return;
+      ownerOnlyBtn.classList.toggle('active', state.ownerOnlyVoice);
+      ownerOnlyBtn.setAttribute('aria-pressed', String(state.ownerOnlyVoice));
+      ownerOnlyBtn.textContent = state.ownerOnlyVoice ? '只听主人' : '听所有人';
+      ownerOnlyBtn.title = state.ownerOnlyVoice
+        ? '当前仅识别主人声音，点击可切换为允许听取其他声音'
+        : '当前可听取所有人声音，点击可切回只听主人声音';
+    }
+    if (ownerOnlyBtn) {
+      renderOwnerOnlyButton();
+      ownerOnlyBtn.onclick = () => {
+        state.ownerOnlyVoice = !state.ownerOnlyVoice;
+        renderOwnerOnlyButton();
+        videoChat.setOwnerOnly(state.ownerOnlyVoice);
+        const hint = state.ownerOnlyVoice
+          ? '已开启「只听主人」模式，现在只识别主人的声音。'
+          : '已切换为「听所有人」模式，现在可以听到其他人的声音了。';
+        $('#voiceHint').textContent = hint;
+        if (state.callPhase === 'idle') setSpeech('声音识别范围', hint);
+      };
+    }
 
     // Scene switcher: companion (no posture alert) <-> study (posture guard ON)
     function setSceneMode(mode, announce = true) {
@@ -1604,20 +2962,20 @@ import {createLaptopIO} from './twin/laptop-io.js';
     setSceneMode('companion', false);
 
     // Online sound toggle
-    $('#btnSound').addEventListener('click', () => {
-      state.soundOn = !state.soundOn;
-      const btn = $('#btnSound');
-      btn.classList.toggle('active', state.soundOn);
-      btn.setAttribute('aria-pressed', String(state.soundOn));
-      btn.textContent = state.soundOn ? '语音播报' : '播报已静音';
-      if (!state.soundOn) stopVoice();
-      else playTone(740, 100, 'sine');
+    $('#btnSound').addEventListener('click', async () => {
+      const button = $('#btnSound');
+      button.disabled = true;
+      try {
+        await saveProfile({sound_enabled: !state.soundOn}, preferencesFeedback);
+        if (state.soundOn) playTone(740, 100, 'sine');
+      } catch {} finally { button.disabled = false; }
     });
 
     // Stage buttons
     const doCenter = async () => {
       if (state.usbConnected) {
         await usbCommand({action: 'CENTER'});
+        lastServoTarget.length = 0;
         $('#usbCommandStatus').textContent = '设备已确认四路回中';
       }
       manualServoHoldUntil = Date.now() + 2000;
@@ -1655,7 +3013,7 @@ import {createLaptopIO} from './twin/laptop-io.js';
         if (version !== personaVersion) return;
         const data = await post('/api/embodied/persona', {persona: id});
         if (version !== personaVersion) return;
-        applyPersona(data.persona);
+        applyCompanionUpdate(data);
         videoChat.refreshContext();
         refreshInsightsSoon();
         renderRadar(data.emotion);
@@ -1693,46 +3051,22 @@ import {createLaptopIO} from './twin/laptop-io.js';
     $('#chkAruco').addEventListener('change', e => { state.aruco = e.target.checked; });
     $('#chkPosture').addEventListener('change', e => setSceneMode(e.target.checked ? 'study' : 'companion', true));
 
-    $('#btnEnrollFace').addEventListener('click', async () => {
-      const name = $('#faceNameInput').value.trim();
-      if (!name) return setSpeech('人脸录入提示', '请先填写称呼（例如：评委老师）。');
-      if (!state.cameraOn) return setSpeech('人脸录入提示', '请先开启摄像头，正对镜头后再录入。');
-      const request = cameraRequest;
-      const frames = [];
-      for (let i = 0; i < 5; i++) {
-        if (request !== cameraRequest || !state.cameraOn) return;
-        offCtx.drawImage($('#camVideo'), 0, 0, offscreen.width, offscreen.height);
-        frames.push(offscreen.toDataURL('image/jpeg', 0.85));
-        await new Promise(r => setTimeout(r, 110));
-      }
-      if (request !== cameraRequest) return;
-      try {
-        const res = await api('/api/embodied/face/enroll', {
-          method: 'POST',
-          headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({name, frames}),
-        });
-        videoChat.refreshContext();
-        updateUser(res.active_user, res.users);
-        renderMemory(res.memory);
-        renderRadar(res.emotion);
-        renderTraces(res.traces);
-        $('#faceNameInput').value = '';
-        refreshInsightsSoon();
-        const msg = `已经记住你啦，${name}！切换到人脸识别就能立刻认出你并召回记忆哦！`;
-        setSpeech('人脸录入成功', msg);
-        speakOnline(msg);
-      } catch (err) {
-        setSpeech('人脸录入提示', err.message);
-      }
-    });
+    $('#btnEnrollFace').onclick = () => enrollFace(true);
+    $('#btnQuickEnrollFace').onclick = () => enrollFace(false);
+    $('#btnCancelFaceEnroll').onclick = () => {
+      if (state.enrollCameraOn) cancelFaceEnrollment();
+      else stopEnrollCamera();
+    };
 
     onAction($('#btnClearFaces'), async () => {
       if (!confirm('忘记本机所有已录入的人脸？')) return;
       const res = await api('/api/embodied/face/users', {method: 'DELETE'});
-      updateUser(res.active_user, res.users);
+      applyCompanionUpdate(res, {legacyFaceUsers: res.users});
+      videoChat.refreshContext();
       await refreshMemory();
       refreshInsightsSoon();
+      const hint = $('#faceEnrollHint');
+      if (hint) hint.textContent = '已清除所有端侧人脸特征模型。';
       setSpeech('隐私数据主权', '已彻底清除所有端侧人脸特征模型。');
     });
 
@@ -1798,7 +3132,7 @@ import {createLaptopIO} from './twin/laptop-io.js';
         videoChat.refreshContext();
         $('#memInput').value = '';
         refreshInsightsSoon();
-        setSpeech('三层记忆写入', `已存入「${state.activeUser.name}」的本地记忆库。`);
+        setSpeech('三层记忆写入', `已存入「${activeIdentityName()}」的本地记忆库。`);
       }
     });
 
@@ -1857,12 +3191,25 @@ import {createLaptopIO} from './twin/laptop-io.js';
       $('#usbPortSelect').disabled = usbBusy || !usbAvailable;
     }
 
-    function renderUsbStatus({connected, owned_by_tab, port}) {
+    function renderUsbStatus({connected, owned_by_tab, port, buffered_media, full_duplex}) {
       const owned = Boolean(connected && owned_by_tab);
       usbAvailable = !connected;
       usbMayOwn = owned;
-      if (state.usbConnected !== owned) {
-        state.usbConnected = owned;
+      state.usbConnected = owned;
+      if (usbMedia.setMode(owned ? 'robot' : connected ? 'unavailable' : 'laptop', buffered_media, full_duplex)) {
+        lastServoTarget.length = 0;
+        manualServoHoldUntil = 0;
+        const message = owned ? '已切换到机器人媒体，请重新开启所需功能。'
+          : connected ? '机器人 USB 被其他页面占用，媒体已关闭。' : 'USB 已断开，请按需重新开启笔记本媒体。';
+        selectAmbient('off');
+        soundscape.stop();
+        audioCtx?.close().catch(() => {});
+        audioCtx = toneGain = null;
+        videoChat.resetMedia(message);
+        cancelCapture();
+        stopVoice();
+        stopCamera(message);
+        stopEnrollCamera(message);
         resetHardwareAudio();
         $('#usbCommandStatus').textContent = '';
       }
@@ -1929,7 +3276,7 @@ import {createLaptopIO} from './twin/laptop-io.js';
         const payload = {tab_id: state.usbTabId};
         if (connect) payload.port = port;
         const result = await post(connect ? '/api/connect' : '/api/disconnect', payload);
-        renderUsbStatus({connected: connect, owned_by_tab: connect, port});
+        renderUsbStatus({...result, connected: connect, owned_by_tab: connect, port});
         if (connect) applyAngles(result.angles);
       } catch (err) {
         $('#usbCommandStatus').textContent = (connect ? '连接失败 · ' : '断开失败 · ') + err.message;
@@ -1950,10 +3297,11 @@ import {createLaptopIO} from './twin/laptop-io.js';
     $('#btnUsbRefresh').onclick = refreshHardware;
     $('#btnUsbConnect').onclick = () => changeUsb(true);
     $('#btnUsbDisconnect').onclick = () => changeUsb(false);
-    setInterval(() => { if (!document.hidden && state.view === 'hardware') syncUsb(); }, 2500);
+    setInterval(() => { if (!document.hidden || state.usbConnected) syncUsb(); }, 2500);
     window.addEventListener('beforeunload', releaseUsb);
     window.addEventListener('pagehide', () => {
       releaseUsb();
+      selectAmbient('off');
       cancelCapture();
       soundscape.stop();
       videoChat.close();
@@ -1961,6 +3309,7 @@ import {createLaptopIO} from './twin/laptop-io.js';
       cancelAnimationFrame(animFrame);
       stopVoice();
       stopCamera();
+      stopEnrollCamera();
     });
     window.addEventListener('pageshow', event => {
       if (!event.persisted) return;
@@ -1972,5 +3321,6 @@ import {createLaptopIO} from './twin/laptop-io.js';
       readRoute(false);
     });
     readRoute(false);
+    syncUsb();
   });
 })();

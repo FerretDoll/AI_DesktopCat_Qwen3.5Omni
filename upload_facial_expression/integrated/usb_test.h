@@ -1,15 +1,245 @@
 #pragma once
 // USB request: <id> <command>\n[optional binary payload].
 // Response: @USB <id> <OK|ERR|JPEG|PCM> <byte count>\n<payload>\n.
-// Only loop() owns serial and hardware in USB mode; no network/capture tasks run.
+// Only loop() writes USB. The capture task never retains a sensor framebuffer
+// while the host reads a packet. I2S0 PDM RX and I2S1 STD TX have separate owners
+// unless the wiring requires the USB audio task to alternate between them.
+#include <freertos/stream_buffer.h>
+#include <driver/i2s_std.h>
+
 bool usbAnimate = false;
 String usbLine;
-bool usbDiscardLine = false;
+bool usbDiscardLine = false, usbLargeRx = false;
+
+constexpr size_t USB_PLAY_CAPACITY = 10240; // Up to 320 ms, independent of I2S DMA.
+constexpr size_t USB_MIC_BLOCK = 3200;    // 100 ms of mono PCM16.
+constexpr size_t USB_MIC_CAPACITY = USB_MIC_BLOCK * 5;
+constexpr size_t USB_CAMERA_LIMIT = JPEG_BUFFER_SIZE;
+StreamBufferHandle_t usbPlayQueue;
+SemaphoreHandle_t usbAudioMutex, usbCameraMutex;
+uint8_t *usbCameraLatest, *usbCameraSend;
+size_t usbCameraBytes;
+uint32_t usbCameraAt;
+uint8_t usbMicRing[USB_MIC_CAPACITY];
+size_t usbMicHead, usbMicBytes;
+uint32_t usbMicAt;
+bool usbMicRequested, usbAudioBusy, usbAudioFailed, usbStopRequested;
+constexpr uint32_t USB_TX_BLOCK_MS = 4;
+constexpr size_t USB_TX_SAMPLES = TTS_RATE * USB_TX_BLOCK_MS / 1000;
+constexpr size_t USB_TX_FADE = TTS_RATE * 3 / 1000;
+constexpr uint32_t USB_TX_TAIL_MS = 3 * USB_TX_BLOCK_MS; // DMA descriptors.
+i2s_chan_handle_t usbSpeakerTx;
+
+void usbCaptureTask(void*) {
+  for (;;) {
+    camera_fb_t* fb = esp_camera_fb_get();
+    if (fb) {
+      if (fb->format == PIXFORMAT_JPEG && fb->len >= 4 && fb->len <= USB_CAMERA_LIMIT &&
+          fb->buf[0] == 0xFF && fb->buf[1] == 0xD8 &&
+          fb->buf[fb->len - 2] == 0xFF && fb->buf[fb->len - 1] == 0xD9) {
+        xSemaphoreTake(usbCameraMutex, portMAX_DELAY);
+        memcpy(usbCameraLatest, fb->buf, fb->len);
+        usbCameraBytes = fb->len;
+        usbCameraAt = millis();
+        xSemaphoreGive(usbCameraMutex);
+      }
+      esp_camera_fb_return(fb);
+    }
+    delay(65);
+  }
+}
+
+bool usbBeginMic() {
+  i2sIn.setPinsPdmRx(I2S_MIC_CLOCK_PIN, I2S_MIC_DATA_PIN);
+  return i2sIn.begin(I2S_MODE_PDM_RX, SAMPLE_RATE, I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_MONO);
+}
+
+bool usbBeginSpeaker() {
+  // PDM RX is only supported on I2S0 on S3. Do not let AUTO pick that port
+  // for STD TX when playback happens to initialize before the microphone.
+  i2s_chan_config_t channel = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_1, I2S_ROLE_MASTER);
+  channel.dma_desc_num = 3;
+  channel.dma_frame_num = USB_TX_SAMPLES;
+  channel.auto_clear = true;
+  if (i2s_new_channel(&channel, &usbSpeakerTx, nullptr) != ESP_OK) return false;
+  i2s_std_config_t config = {
+    .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(TTS_RATE),
+    .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_32BIT, I2S_SLOT_MODE_STEREO),
+    .gpio_cfg = {
+      .mclk = I2S_GPIO_UNUSED, .bclk = static_cast<gpio_num_t>(I2S_SPK_BCLK),
+      .ws = static_cast<gpio_num_t>(I2S_SPK_LRCK), .dout = static_cast<gpio_num_t>(I2S_SPK_DIN),
+      .din = I2S_GPIO_UNUSED,
+    },
+  };
+  if (i2s_channel_init_std_mode(usbSpeakerTx, &config) == ESP_OK &&
+      i2s_channel_enable(usbSpeakerTx) == ESP_OK) return true;
+  i2s_del_channel(usbSpeakerTx);
+  usbSpeakerTx = nullptr;
+  return false;
+}
+
+void usbEndSpeaker() {
+  i2s_channel_disable(usbSpeakerTx);
+  i2s_del_channel(usbSpeakerTx);
+  usbSpeakerTx = nullptr;
+}
+
+void usbReadMic(bool& mic, uint32_t& micReadyAt) {
+  int16_t pcm[256];
+  xSemaphoreTake(usbAudioMutex, portMAX_DELAY);
+  bool requested = usbMicRequested && millis() - usbMicAt < 350 && (!USB_AUDIO_SHARED_PINS || !usbAudioBusy);
+  if (!requested) usbMicBytes = 0;
+  xSemaphoreGive(usbAudioMutex);
+  if (!requested || !usbMicReady) {
+    if (mic) { i2sIn.end(); mic = false; }
+    delay(4);
+    return;
+  }
+  if (!mic) {
+    mic = usbBeginMic();
+    micReadyAt = millis() + 20;
+    if (!mic) { delay(20); return; }
+  }
+  size_t bytes = 0;
+  // Read full DMA blocks in the background. The serial handler never waits on I2S.
+  i2s_channel_read(i2sIn.rxChan(), pcm, sizeof(pcm), &bytes, 24);
+  if (!bytes || static_cast<int32_t>(millis() - micReadyAt) < 0) return;
+  bytes &= ~size_t(1);
+  xSemaphoreTake(usbAudioMutex, portMAX_DELAY);
+  if (!USB_AUDIO_SHARED_PINS || !usbAudioBusy) {
+    size_t tail = (usbMicHead + usbMicBytes) % USB_MIC_CAPACITY;
+    size_t first = min(bytes, USB_MIC_CAPACITY - tail);
+    memcpy(usbMicRing + tail, pcm, first);
+    memcpy(usbMicRing, reinterpret_cast<uint8_t*>(pcm) + first, bytes - first);
+    size_t total = usbMicBytes + bytes;
+    if (total > USB_MIC_CAPACITY) usbMicHead = (usbMicHead + total - USB_MIC_CAPACITY) % USB_MIC_CAPACITY;
+    usbMicBytes = min(total, USB_MIC_CAPACITY);
+  }
+  xSemaphoreGive(usbAudioMutex);
+}
+
+void usbMicTask(void*) {
+  bool mic = false;
+  uint32_t readyAt = 0;
+  for (;;) usbReadMic(mic, readyAt);
+}
+
+void usbAudioTask(void*) {
+  int16_t pcm[USB_TX_SAMPLES];
+  int32_t stereo[USB_TX_SAMPLES * 2];
+  bool mic = false, playing = false, prefilling = false, rampIn = true;
+  uint32_t queuedAt = 0, lastPcm = 0, micReadyAt = 0;
+  int16_t lastSample = 0;
+  for (;;) {
+    xSemaphoreTake(usbAudioMutex, portMAX_DELAY);
+    bool stop = usbStopRequested;
+    usbStopRequested = false;
+    size_t queued = xStreamBufferBytesAvailable(usbPlayQueue);
+    size_t n = playing && !stop ? xStreamBufferReceive(usbPlayQueue, pcm, sizeof(pcm), 0) / 2 : 0;
+    xSemaphoreGive(usbAudioMutex);
+
+    bool failed = false;
+    if (stop) prefilling = false;
+    if (!playing && queued && !stop) {
+      if (!prefilling) { prefilling = true; queuedAt = millis(); }
+      if (queued < 2560 && millis() - queuedAt < 65) {
+        delay(2);
+        continue;
+      }
+      if (USB_AUDIO_SHARED_PINS && mic) { i2sIn.end(); mic = false; }
+      playing = usbBeginSpeaker();
+      failed = !playing;
+      rampIn = true;
+      lastSample = 0;
+      prefilling = false;
+      lastPcm = millis();
+    }
+    if (playing) {
+      // The first iteration after enabling DMA primes with silence. At a stop
+      // no more queued samples enter DMA. Ramp the last sample to zero in 3 ms.
+      if (n) {
+        if (rampIn) for (size_t i = 0; i < min(n, USB_TX_FADE); ++i)
+          pcm[i] = static_cast<int32_t>(pcm[i]) * (i + 1) / USB_TX_FADE;
+        lastPcm = millis();
+      }
+      int16_t tail = n ? pcm[n - 1] : lastSample;
+      for (size_t i = n; i < USB_TX_SAMPLES; ++i)
+        pcm[i] = i - n < USB_TX_FADE ? static_cast<int32_t>(tail) * (USB_TX_FADE - (i - n) - 1) / USB_TX_FADE : 0;
+      lastSample = pcm[USB_TX_SAMPLES - 1];
+      rampIn = n < USB_TX_SAMPLES;
+      mono16_to_stereo32_msb(pcm, USB_TX_SAMPLES, stereo, 0.25f);
+      size_t sent = 0;
+      failed = i2s_channel_write(usbSpeakerTx, stereo, sizeof(stereo), &sent, 15) != ESP_OK ||
+          sent != sizeof(stereo);
+      if (stop || failed || (!n && millis() - lastPcm >= USB_TX_TAIL_MS + 10)) {
+        // A write returns when the ramp is queued, not when it reaches the amp.
+        if (stop && !failed) delay(USB_TX_TAIL_MS);
+        usbEndSpeaker();
+        playing = false;
+      }
+    }
+    if (playing) continue;
+    xSemaphoreTake(usbAudioMutex, portMAX_DELAY);
+    if (failed) {
+      xStreamBufferReset(usbPlayQueue);
+      usbAudioFailed = true;
+    }
+    usbAudioBusy = xStreamBufferBytesAvailable(usbPlayQueue) != 0;
+    xSemaphoreGive(usbAudioMutex);
+    if (USB_AUDIO_SHARED_PINS) usbReadMic(mic, micReadyAt);
+    else delay(2);
+  }
+}
+
+void startUsbMedia() {
+  usbCameraMutex = xSemaphoreCreateMutex();
+  if (usbCameraReady && psramFound()) {
+    usbCameraLatest = static_cast<uint8_t*>(ps_malloc(USB_CAMERA_LIMIT));
+    usbCameraSend = static_cast<uint8_t*>(ps_malloc(USB_CAMERA_LIMIT));
+  }
+  usbCameraReady = usbCameraLatest && usbCameraSend && usbCameraMutex &&
+      xTaskCreatePinnedToCore(usbCaptureTask, "usb_camera", 4096, nullptr, 2, nullptr, 0) == pdPASS;
+
+  usbAudioMutex = xSemaphoreCreateMutex();
+  usbPlayQueue = xStreamBufferCreate(USB_PLAY_CAPACITY, 1);
+  if (!usbAudioMutex || !usbPlayQueue) return;
+  // On independent wiring, probe both channels while the other is live.
+  usbMicReady = usbBeginMic();
+  if (USB_AUDIO_SHARED_PINS) i2sIn.end();
+  usbSpeakerReady = usbBeginSpeaker();
+  if (usbSpeakerReady) usbEndSpeaker();
+  if (!USB_AUDIO_SHARED_PINS) {
+    i2sIn.end();
+    if (usbMicReady && xTaskCreatePinnedToCore(usbMicTask, "usb_mic", 4096, nullptr, 4, nullptr, 1) != pdPASS)
+      usbMicReady = false;
+  }
+  if (xTaskCreatePinnedToCore(usbAudioTask, "usb_audio", 4096, nullptr, 5, nullptr, 1) != pdPASS) {
+    usbSpeakerReady = false;
+    if (USB_AUDIO_SHARED_PINS) usbMicReady = false;
+  }
+}
+
+bool usbWriteAll(const uint8_t* data, size_t size) {
+  uint32_t progress = millis();
+  while (size) {
+    size_t block = min(size, size_t(1024));
+#if ARDUINO_USB_CDC_ON_BOOT && ARDUINO_USB_MODE
+    int writable = Serial.availableForWrite();
+    block = writable > 0 ? min(block, static_cast<size_t>(writable)) : 0;
+#endif
+    size_t sent = block ? Serial.write(data, block) : 0;
+    if (sent) { data += sent; size -= sent; progress = millis(); }
+    else if (millis() - progress >= 250) return false;
+    else delay(1);
+  }
+  return true;
+}
 
 void usbReply(unsigned long id, const char* kind, const uint8_t* data, size_t size) {
-  Serial.printf("@USB %lu %s %u\n", id, kind, static_cast<unsigned>(size));
-  Serial.write(data, size);
-  Serial.write('\n');
+  char header[64];
+  int length = snprintf(header, sizeof(header), "@USB %lu %s %u\n", id, kind, static_cast<unsigned>(size));
+  if (usbWriteAll(reinterpret_cast<const uint8_t*>(header), length) && usbWriteAll(data, size))
+    usbWriteAll(reinterpret_cast<const uint8_t*>("\n"), 1);
 }
 void usbText(unsigned long id, const char* kind, const String& text) {
   usbReply(id, kind, reinterpret_cast<const uint8_t*>(text.c_str()), text.length());
@@ -20,6 +250,9 @@ void usbStatus(unsigned long id) {
   s += ",\"camera\":"; s += usbCameraReady ? "true" : "false";
   s += ",\"microphone\":"; s += usbMicReady ? "true" : "false";
   s += ",\"speaker\":"; s += usbSpeakerReady ? "true" : "false";
+  s += ",\"buffered_media\":true";
+  s += ",\"full_duplex\":"; s += !USB_AUDIO_SHARED_PINS && usbMicReady && usbSpeakerReady ? "true" : "false";
+  if (usbLargeRx) s += ",\"play_block_bytes\":3200";
   s += ",\"filesystem\":"; s += usbFsReady ? "true" : "false";
   s += ",\"animations\":[";
   bool first = true;
@@ -32,8 +265,30 @@ void usbStatus(unsigned long id) {
   s += "]}";
   usbText(id, "OK", s);
 }
+
+void usbQueuePcm(unsigned long id, const uint8_t* pcm, size_t bytes) {
+  xSemaphoreTake(usbAudioMutex, portMAX_DELAY);
+  bool accepted = xStreamBufferSpacesAvailable(usbPlayQueue) >= bytes;
+  if (accepted) {
+    if (USB_AUDIO_SHARED_PINS) usbMicBytes = 0;
+    usbAudioBusy = true;
+    usbAudioFailed = false;
+    xStreamBufferSend(usbPlayQueue, pcm, bytes, 0);
+  }
+  xSemaphoreGive(usbAudioMutex);
+  usbText(id, "OK", accepted ? "queued" : "WAIT");
+}
 void usbCommand(unsigned long id, const String& cmd) {
   if (cmd == "STATUS") { usbStatus(id); return; }
+  if (cmd == "STOPAUDIO") {
+    if (!usbSpeakerReady) { usbText(id, "ERR", "speaker unavailable"); return; }
+    xSemaphoreTake(usbAudioMutex, portMAX_DELAY);
+    xStreamBufferReset(usbPlayQueue);
+    usbStopRequested = true;
+    usbAudioFailed = false;
+    xSemaphoreGive(usbAudioMutex);
+    usbText(id, "OK", "stopped"); return;
+  }
   if (cmd == "STOP") {
     usbAnimate = false; currentAnim = 0; crossfadeActive = false;
     // Hold current servo targets: no unexpected recenter movement.
@@ -52,26 +307,59 @@ void usbCommand(unsigned long id, const String& cmd) {
   }
   if (cmd == "CAMERA") {
     if (!usbCameraReady) { usbText(id, "ERR", "camera init failed"); return; }
-    camera_fb_t* fb = esp_camera_fb_get();
-    if (!fb) { usbText(id, "ERR", "camera capture failed"); return; }
-    usbReply(id, "JPEG", fb->buf, fb->len); esp_camera_fb_return(fb); return;
+    xSemaphoreTake(usbCameraMutex, portMAX_DELAY);
+    size_t bytes = millis() - usbCameraAt < 1000 ? usbCameraBytes : 0;
+    if (bytes) memcpy(usbCameraSend, usbCameraLatest, bytes);
+    xSemaphoreGive(usbCameraMutex);
+    if (!bytes) { usbText(id, "ERR", "camera capture failed"); return; }
+    usbReply(id, "JPEG", usbCameraSend, bytes); return;
   }
-  if (cmd == "MIC") {
+  if (cmd == "MIC" || cmd == "MIC POLL") {
     if (!usbMicReady) { usbText(id, "ERR", "microphone init failed"); return; }
-    int16_t pcm[1600]; size_t n = 0; uint32_t started = millis();
-    while (n < 1600 && millis() - started < 250) {
-      int sample = i2sIn.read();
-      if (sample != -1) pcm[n++] = static_cast<int16_t>(sample);
-      else delay(1);
-    }
-    if (!n) { usbText(id, "ERR", "microphone has no samples"); return; }
-    usbReply(id, "PCM", reinterpret_cast<uint8_t*>(pcm), n * 2); return;
+    static uint8_t pcm[USB_MIC_BLOCK];
+    bool poll = cmd == "MIC POLL";
+    uint32_t started = millis();
+    do {
+      xSemaphoreTake(usbAudioMutex, portMAX_DELAY);
+      if (!usbMicRequested || millis() - usbMicAt >= 350) usbMicBytes = 0;
+      usbMicRequested = true;
+      usbMicAt = millis();
+      bool busy = USB_AUDIO_SHARED_PINS && usbAudioBusy;
+      bool ready = !busy && usbMicBytes >= sizeof(pcm);
+      if (ready) {
+        size_t first = min(sizeof(pcm), USB_MIC_CAPACITY - usbMicHead);
+        memcpy(pcm, usbMicRing + usbMicHead, first);
+        memcpy(pcm + first, usbMicRing, sizeof(pcm) - first);
+        usbMicHead = (usbMicHead + sizeof(pcm)) % USB_MIC_CAPACITY;
+        usbMicBytes -= sizeof(pcm);
+      }
+      xSemaphoreGive(usbAudioMutex);
+      if (ready) { usbReply(id, "PCM", pcm, sizeof(pcm)); return; }
+      if (poll) { usbText(id, "OK", "WAIT"); return; }
+      if (busy) break;
+      delay(6); // Compatibility for unnegotiated clients that expect PCM directly.
+    } while (millis() - started < 250);
+    usbText(id, "ERR", "microphone paused or no samples");
+    return;
+  }
+  if (cmd == "DRAIN") {
+    if (!usbSpeakerReady) { usbText(id, "ERR", "speaker unavailable"); return; }
+    xSemaphoreTake(usbAudioMutex, portMAX_DELAY);
+    bool busy = usbAudioBusy, failed = usbAudioFailed;
+    xSemaphoreGive(usbAudioMutex);
+    usbText(id, failed ? "ERR" : "OK", failed ? "speaker DMA failed" : busy ? "WAIT" : "drained");
+    return;
   }
   if (sscanf(cmd.c_str(), "TONE %d %d", &freq, &volume) == 2) {
     if (!usbSpeakerReady || freq < 100 || freq > 2000 || volume < 1 || volume > 50) {
       usbText(id, "ERR", "invalid tone or speaker unavailable"); return;
     }
-    startTone(freq, 300, volume); usbText(id, "OK", "tone finished"); return;
+    static int16_t pcm[TTS_RATE * 300 / 1000];
+    for (size_t i = 0; i < sizeof(pcm) / sizeof(*pcm); ++i) {
+      float envelope = min(1.0f, min(float(i), float(sizeof(pcm) / sizeof(*pcm) - i - 1)) / 64.0f);
+      pcm[i] = 32767.0f * 0.014f * volume * envelope * sinf(2.0f * PI * freq * i / TTS_RATE);
+    }
+    usbQueuePcm(id, reinterpret_cast<const uint8_t*>(pcm), sizeof(pcm)); return;
   }
   if (sscanf(cmd.c_str(), "PLAY %d", &value) == 1) {
     // Fixed-size short chunks keep stop/connection handling responsive.
@@ -79,10 +367,7 @@ void usbCommand(unsigned long id, const String& cmd) {
     static uint8_t pcm[3200];
     size_t n = Serial.readBytes(pcm, value);
     if (n != static_cast<size_t>(value) || !usbSpeakerReady) { usbText(id, "ERR", "PCM incomplete or speaker unavailable"); return; }
-    static int32_t stereo[3200];
-    mono16_to_stereo32_msb(reinterpret_cast<int16_t*>(pcm), n / 2, stereo, 0.25f);
-    i2sOut.write(reinterpret_cast<uint8_t*>(stereo), n * 4);
-    usbText(id, "OK", "played"); return;
+    usbQueuePcm(id, pcm, n); return;
   }
   if (sscanf(cmd.c_str(), "COLOR %d", &value) == 1 && value >= 0 && value <= 4) {
     usbAnimate = false; crossfadeActive = false; currentAnim = 0;
@@ -90,13 +375,18 @@ void usbCommand(unsigned long id, const String& cmd) {
     setTftRotationIfNeeded(0); tft.fillScreen(colors[value]);
     usbText(id, "OK", "screen color set; inspect display"); return;
   }
-  if (cmd == "SCREEN") {
+  if (cmd == "SCREEN" || cmd == "SCREEN STREAM") {
     if (!frameBuffer) { usbText(id, "ERR", "screen buffer unavailable; enable PSRAM"); return; }
     // READY handshake prevents binary bytes being interpreted as commands on failure.
     usbText(id, "OK", "READY");
     size_t size = TFT_W * TFT_H * 2;
-    if (Serial.readBytes(reinterpret_cast<uint8_t*>(frameBuffer), size) != size) {
-      usbText(id, "ERR", "screen transfer incomplete"); return;
+    for (size_t offset = 0; offset < size;) {
+      size_t block = cmd == "SCREEN STREAM" ? min(size - offset, size_t(3200)) : size;
+      if (Serial.readBytes(reinterpret_cast<uint8_t*>(frameBuffer) + offset, block) != block) {
+        usbText(id, "ERR", "screen transfer incomplete"); return;
+      }
+      offset += block;
+      if (offset < size) usbText(id, "OK", "NEXT");
     }
     usbAnimate = false; setTftRotationIfNeeded(0);
     tft.drawRGBBitmap(0, 0, frameBuffer, TFT_W, TFT_H);

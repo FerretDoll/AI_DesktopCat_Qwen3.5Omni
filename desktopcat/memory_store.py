@@ -104,6 +104,8 @@ class LocalMemoryStore:
         blocked = _blocked(user_id, key, value)
         if blocked:
             return blocked
+        if safety.private_memory_key(key):
+            return {"stored": False, "blocked": True, "reason": "privacy"}
         row = dict(user_id=user_id, key=key, value=value, updated_at=time.time())
         with self._lock, self._db:
             self._db.execute("""INSERT INTO memory_core VALUES(:user_id, :key, :value, :updated_at)

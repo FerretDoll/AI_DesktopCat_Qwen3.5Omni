@@ -1,6 +1,9 @@
 import io
 import time
+import sqlite3
+import tempfile
 import unittest
+from pathlib import Path
 import wave
 
 import numpy as np
@@ -96,12 +99,13 @@ class VoiceprintTests(unittest.TestCase):
         other = self.engine.enroll("林老师", self.other_clips, is_owner=False)
         self.assertEqual(owner, {
             "ok": True, "speaker_id": "s1", "name": "小主人", "is_owner": True, "samples": 2,
+            "role": "owner", "is_family": False, "updated": False, "matched_by": None,
         })
         self.assertEqual(other["speaker_id"], "s2")
         self.assertFalse(other["is_owner"])
         self.assertEqual(self.engine.list_speakers(), [
-            {"speaker_id": "s1", "name": "小主人", "is_owner": True, "samples": 2},
-            {"speaker_id": "s2", "name": "林老师", "is_owner": False, "samples": 2},
+            {"speaker_id": "s1", "name": "小主人", "role": "owner", "is_owner": True, "is_family": False, "samples": 2},
+            {"speaker_id": "s2", "name": "林老师", "role": "guest", "is_owner": False, "is_family": False, "samples": 2},
         ])
 
         heard_owner = self.engine.identify(self.owner_probe)
@@ -157,10 +161,97 @@ class VoiceprintTests(unittest.TestCase):
         self.assertEqual(unknown["speaker_id"], "")
         self.assertFalse(unknown["recognized"])
         self.assertFalse(unknown["has_owner"])
+
+    def test_sqlite_persistence_across_restarts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "voice.db"
+            first = VoiceprintEngine(db_path=db)
+            first.enroll("小主人", self.owner_clips)
+            first.enroll("林老师", self.other_clips)
+            first.close()
+
+            second = VoiceprintEngine(db_path=db)
+            try:
+                self.assertEqual(
+                    [(s["speaker_id"], s["name"], s["is_owner"]) for s in second.list_speakers()],
+                    [("s1", "小主人", True), ("s2", "林老师", False)],
+                )
+                gate_owner = second.check_study_gate(self.owner_probe, study_mode=True)
+                gate_other = second.check_study_gate(self.other_probe, study_mode=True)
+                self.assertTrue(gate_owner["allowed"])
+                self.assertFalse(gate_other["allowed"])
+                third = second.enroll("张同学", [synth_voice(380, kind="female")], role="family")
+                self.assertEqual(third["speaker_id"], "s3")
+                second.delete_speaker("s2")
+            finally:
+                second.close()
+
+            reloaded = VoiceprintEngine(db_path=db)
+            try:
+                self.assertEqual([s["speaker_id"] for s in reloaded.list_speakers()], ["s1", "s3"])
+                self.assertEqual([s["role"] for s in reloaded.list_speakers()], ["owner", "family"])
+            finally:
+                reloaded.close()
         # No owner enrolled, so study mode does not lock the microphone.
         opened = self.engine.check_study_gate(self.other_probe, study_mode=True)
         self.assertTrue(opened["allowed"])
         self.assertEqual(opened["name"], "陌生声音")
+
+    def test_legacy_roles_and_five_second_reenrollment(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "voice.db"
+            with sqlite3.connect(path) as db:
+                db.execute("CREATE TABLE enrolled_speakers (speaker_id TEXT PRIMARY KEY, name TEXT NOT NULL, "
+                           "is_owner INTEGER NOT NULL, samples INTEGER NOT NULL, embedding_blob BLOB NOT NULL, "
+                           "created_at REAL NOT NULL)")
+                for index, clips in enumerate((self.owner_clips, self.other_clips), 1):
+                    blob = extract_embedding(clips[0]).astype("<f8").tobytes()
+                    db.execute("INSERT INTO enrolled_speakers VALUES (?,?,?,?,?,?)",
+                               (f"s{index}", f"用户{index}", int(index == 1), 1, blob, index))
+            engine = VoiceprintEngine(db_path=path)
+            self.assertEqual([s["role"] for s in engine.list_speakers()], ["owner", "guest"])
+            identity = engine.profile_id("s2")
+            clip = synth_voice(250, seconds=5, kind="female")
+            result = engine.enroll("家庭称呼", [clip], role="family")
+            self.assertEqual((result["speaker_id"], result["matched_by"], result["updated"]), ("s2", "biometric", True))
+            by_name = engine.enroll(" 家庭称呼 ", [synth_voice(380, kind="female")])
+            self.assertEqual((by_name["speaker_id"], by_name["matched_by"], by_name["role"]), ("s2", "name", "family"))
+            engine.close()
+            reopened = VoiceprintEngine(db_path=path)
+            self.addCleanup(reopened.close)
+            self.assertEqual(reopened.profile_id("s2"), identity)
+            family = reopened.check_study_gate(synth_voice(380, kind="female"), study_mode=True)
+            self.assertTrue(family["is_family"])
+            self.assertFalse(family["allowed"])
+            self.assertFalse(family["is_owner"])
+
+    def test_dc_offset_and_silence_padding_preserve_accuracy(self):
+        self.engine.enroll("主人", self.owner_clips)
+        self.engine.enroll("访客", self.other_clips)
+        raw = np.frombuffer(synth_voice(126, seconds=0.8, amp=0.25, kind="male", seed=21, pad_s=1.0), dtype="<i2")
+        dc_biased = np.clip(raw.astype(np.int32) + 3200, -32768, 32767).astype("<i2").tobytes()
+        heard = self.engine.identify(dc_biased)
+        self.assertTrue(heard["recognized"])
+        self.assertTrue(heard["is_owner"])
+        self.assertGreaterEqual(heard["similarity"], 0.78)
+
+    def test_owner_multi_microphone_templates_persist_and_match_both(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "multi.db"
+            eng = VoiceprintEngine(db_path=db)
+            mic_a = synth_voice(125, seconds=1.6, kind="male", seed=1)
+            # Simulated second microphone with very different spectral tilt (e.g. laptop vs PDM).
+            mic_b = synth_voice(195, seconds=1.6, kind="female", seed=2)
+            stranger = synth_voice(380, seconds=1.6, kind="female", seed=3)
+            eng.enroll("主人", [mic_a], role="owner")
+            eng.enroll("主人", [mic_b], role="owner")
+            eng.close()
+
+            reloaded = VoiceprintEngine(db_path=db)
+            self.addCleanup(reloaded.close)
+            self.assertTrue(reloaded.check_study_gate(mic_a, study_mode=True)["allowed"])
+            self.assertTrue(reloaded.check_study_gate(mic_b, study_mode=True)["allowed"])
+            self.assertFalse(reloaded.check_study_gate(stranger, study_mode=True)["allowed"])
 
 
 if __name__ == "__main__":

@@ -6,6 +6,55 @@ export function pcmOk(byteLength) {
   return byteLength >= 1600 && byteLength <= 256000 && byteLength % 2 === 0;
 }
 
+export function pcmMeterLevel(input) {
+  if (!input) return 0;
+  let samples = null;
+  if (input instanceof Int16Array) {
+    samples = input;
+  } else if (input instanceof Uint8Array || ArrayBuffer.isView(input)) {
+    const view = new DataView(input.buffer, input.byteOffset, input.byteLength);
+    const count = Math.floor(input.byteLength / 2);
+    if (!count) return 0;
+    const stride = Math.max(1, Math.floor(count / 256));
+    let mean = 0;
+    let n = 0;
+    for (let i = 0; i < count; i += stride) {
+      mean += view.getInt16(i * 2, true);
+      n += 1;
+    }
+    mean /= Math.max(1, n);
+    let sq = 0;
+    for (let i = 0; i < count; i += stride) {
+      const d = view.getInt16(i * 2, true) - mean;
+      sq += d * d;
+    }
+    const rms = (sq === 0 && Math.abs(mean) > 0)
+      ? Math.abs(mean) / 32768
+      : Math.sqrt(sq / Math.max(1, n)) / 32768;
+    const db = 20 * Math.log10(Math.max(rms, 1e-5));
+    return Math.pow(Math.max(0, Math.min(1, (db + 54) / 48)), 1.15);
+  }
+  if (!samples?.length) return 0;
+  const stride = Math.max(1, Math.floor(samples.length / 256));
+  let mean = 0;
+  let n = 0;
+  for (let i = 0; i < samples.length; i += stride) {
+    mean += samples[i];
+    n += 1;
+  }
+  mean /= Math.max(1, n);
+  let sq = 0;
+  for (let i = 0; i < samples.length; i += stride) {
+    const d = samples[i] - mean;
+    sq += d * d;
+  }
+  const rms = (sq === 0 && Math.abs(mean) > 0)
+    ? Math.abs(mean) / 32768
+    : Math.sqrt(sq / Math.max(1, n)) / 32768;
+  const db = 20 * Math.log10(Math.max(rms, 1e-5));
+  return Math.pow(Math.max(0, Math.min(1, (db + 54) / 48)), 1.15);
+}
+
 export function pcm16Wav(bytes) {
   const buffer = new ArrayBuffer(44 + bytes.length);
   const view = new DataView(buffer);
@@ -362,8 +411,6 @@ export class Booth {
     this.node.connect(this.mute);
     this.mute.connect(this.context.destination);
     this.recording = true;
-    this.chunks = [];
-    this.samples = 0;
     const token = this.token;
     this.node.port.onmessage = (event) => {
       if (!this.recording || token !== this.token) return;
@@ -372,16 +419,23 @@ export class Booth {
         dialogue.push(piece);
         return;
       }
-      const room = PCM_MAX_SAMPLES - this.samples;
-      const take = piece.length > room ? piece.subarray(0, room) : piece;
-      if (!take.length) return;
-      this.chunks.push(take);
-      this.samples += take.length;
-      let energy = 0;
-      for (let index = 0; index < take.length; index += 16) energy += Math.abs(take[index]);
-      this.onLevel?.(Math.min(1, energy / Math.max(1, take.length / 16) / 9000));
-      if (this.samples >= PCM_MAX_SAMPLES) onLimit?.(this.finishMic());
+      this.pushMicPcm(piece, onLimit);
     };
+  }
+
+  startPcm() {
+    this.abandonMic();
+    this.recording = true;
+  }
+
+  pushMicPcm(piece, onLimit) {
+    if (!this.recording) return;
+    const take = piece.subarray(0, PCM_MAX_SAMPLES - this.samples);
+    if (!take.length) return;
+    this.chunks.push(take);
+    this.samples += take.length;
+    this.onLevel?.(pcmMeterLevel(take));
+    if (this.samples >= PCM_MAX_SAMPLES) onLimit?.(this.finishMic());
   }
 
   stopMic() {

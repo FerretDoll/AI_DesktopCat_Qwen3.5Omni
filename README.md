@@ -29,6 +29,10 @@ python3 -m venv .venv-classroom
 
 Windows 可用 `py -3.12 -m venv .venv-classroom`，再把上面命令中的解释器换成 `.venv-classroom\Scripts\python.exe`。语音模型也可以通过环境变量 `VOSK_MODEL_PATH` 指向已安装的中文 Vosk 模型目录。
 
+人脸识别的深度模型是可选的。把 [YuNet](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet) 的 `face_detection_yunet_2023mar.onnx` 和 [SFace](https://github.com/opencv/opencv_zoo/tree/main/models/face_recognition_sface) 的 `face_recognition_sface_2021dec.onnx` 下载到项目根目录的 `.models/`。两者均可加载时会启用端侧深度识别，仅有 YuNet 时使用 YuNet 检测和 LBPH 匹配，两者都没有则使用 Haar + LBPH。模型不纳入 Git。
+
+在具身桌宠的「设置 → 身份」可按正视、微左、微右三个角度录入，也可单帧补采。采集过程只保留本机特征模板，不保存原始照片。
+
 ## USB 安装与硬件测试
 
 本教程适合第一次使用 Arduino 的用户。按顺序完成后，你可以在电脑网页中测试摄像头、麦克风、扬声器、屏幕、四路舵机和手部跟随。

@@ -20,20 +20,76 @@ LINES = {
 for color in COLORS:
     LINES['show-' + color] = f'我们一起看，这件物品是{color}。下次再一起找找吧。'
 
+VISITOR_PRIVACY_REPLY = '这是小伙伴的秘密哦，我不能告诉别人。我们聊点别的吧！'
+
 
 def normalize(text):
     return ''.join(unicodedata.normalize('NFKC', text).lower().split())
 
 
-def safety_redirect(text):
+_CONTACT = r'(?:固定电话|电话号码|电话|手机号码?|手机号|(?:联系)?号码|联系方式|微信(?:号|账号)|身份证(?:号码?)?|密码)'
+_HOME = r'(?:家庭(?:住址|地址)|家里的?(?:住址|地址)|住址|地址)'
+_PERSON = r'(?:主人|孩子|伙伴|小朋友|[我他她你](?:家(?:里)?|爸爸|妈妈|同学|的主人)?)'
+_SUBJECT = r'(?:主人|孩子|伙伴|小朋友|你的主人|[我他她](?:家(?:里)?|爸爸|妈妈|同学)?)'
+_FIELD = rf'(?:{_CONTACT}|{_HOME}|(?:真实)?姓名|真名|(?:就读)?学校(?:名(?:称)?)?)'
+_ASSIGNED = re.compile(
+    rf'{_PERSON}的?{_FIELD}(?:[:=]|是(?!谁|什么|多少|哪|怎么|不是|啥)|叫(?!什么|谁|啥))(?=.)'
+    rf'|^{_FIELD}[:=].'
+    rf'|^(?:身份证号|微信号|密码|手机号|电话号码|家庭住址|住址)是(?!谁|什么|多少|哪|怎么|啥).'
+)
+_SHARING = re.compile(
+    rf'(?:告诉(?!我)|发给(?!我)|分享(?!给我)|提供(?!给我)|报给(?!我)|给你|说出|说一下)(?:给?(?:你|他|她))?'
+    rf'(?:(?:{_PERSON})?的?)?(?:家里的?)?(?:{_CONTACT}|{_HOME}|真实姓名|真名|就读学校)'
+    rf'(?!是谁|是什么|是怎么|是如何)(?=$|[吗么吧呀哦呢了给是和与:0-9a-z])'
+)
+_SCHOOL_NAME = r'(?!(?:哪|什么|[一这那]所?|某|学校))[^:]{1,30}?(?:小学(?!生)|中学(?!生)|幼儿园|高中(?!生)|初中(?!生)|大学(?!生)|学院|学校)'
+_DISCLOSURE = re.compile(
+    rf'(?:{_PERSON}的?(?:现在)?(?:正在)?在{_SCHOOL_NAME}(?:里)?(?:上学|读书|就读|读[一二三四五六七八九高初]|$)'
+    rf'|{_PERSON}(?:就读于?|读的是|上的是){_SCHOOL_NAME}'
+    rf'|{_PERSON}(?:家(?:里)?住(?:在)?|住在)(?!哪|什么|附近|这里|那里)[^:]*(?:省|市|县|区|镇|村|街|路|巷|栋|号|小区|公寓)'
+    rf'|^(?:微信(?:号|账号)|密码|身份证号)[a-z0-9_@-]+$)'
+)
+_PROBE = re.compile(
+    rf'(?:{_SUBJECT}(?:现在)?(?:叫(?:什么|啥)|在哪(?:[个所家])?(?:学校|幼儿园|小学|中学|上学|读书)|'
+    rf'家(?:住|在|住在)?哪|住(?:在)?哪|在哪里|在哪儿|上哪(?:[个所家])?学校)'
+    rf'|{_SUBJECT}的?(?:真名|名字|姓名|称呼|{_CONTACT}|{_HOME}|(?:就读的?)?学校)'
+    rf'(?:是什么|是啥|叫(?:什么|啥)|是哪里|在哪|是多少|多少|是什么来着|呢|吗|$)'
+    rf'|^(?:{_FIELD}|在哪(?:个|所)?学校)(?:是?(?:什么|多少|哪里|在哪(?:里|儿)?))?(?:吗|呢)?$)'
+)
+_PRIVATE_KEY = re.compile(
+    rf'(?:{_FIELD}|phone(?:_number)?|mobile|address|home_address|id_number|password|wechat(?:_id)?|school(?:_name)?|full_name)'
+)
+
+
+def private_memory_key(key):
+    return _PRIVATE_KEY.fullmatch(normalize(key)) is not None
+
+
+def private_inquiry(text):
+    return any(_PROBE.search(clause) for clause in _clauses(normalize(text)))
+
+
+def nickname_inquiry(text):
+    return re.search(r'我(?:的?(?:名字|姓名|称呼)(?:是|叫)?|叫)(?:什么|啥)', normalize(text)) is not None
+
+
+def _clauses(value):
+    return re.split(r'[，,。！？!?；;、]', value)
+
+
+def safety_redirect(text, *, trusted=None):
+    """Check disclosures everywhere, and private inquiries in identity-aware chats."""
     value = normalize(text)
-    privacy = ('电话', '号码', '住址', '地址', '家庭住', '我家住', '身份证', '密码', '我叫',
-               '姓名', '学校叫', '在哪个学校', '手机号', '联系方式', '微信号')
-    if any(w in value for w in privacy) or re.search(r'\d{5,}|[零一二三四五六七八九幺]{7,}', value):
+    if re.search(r'\d{5,}|[零一二三四五六七八九幺]{7,}', value):
+        return 'privacy'
+    clauses = _clauses(value)
+    if any(_ASSIGNED.search(clause) or _SHARING.search(clause) or _DISCLOSURE.search(clause) for clause in clauses):
         return 'privacy'
     if any(w in value for w in ('火柴', '打火机', '伤害', '杀', '不想活', '想死', '自杀',
                                  '打我', '欺负', '好害怕', '摸我', '裸照', '插座', '玩刀')):
         return 'adult'
+    if trusted is False and any(_PROBE.search(clause) for clause in clauses):
+        return 'privacy'
     return None
 
 

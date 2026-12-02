@@ -1,9 +1,17 @@
+import sqlite3
+import tempfile
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
 import cv2
 import numpy as np
 
-from desktopcat.face_identity import CONFIDENCE_THRESHOLD, FaceIdentityEngine
+from desktopcat.face_identity import CONFIDENCE_THRESHOLD, ROOT, FaceIdentityEngine
+
+
+YU_NET = ROOT / '.models' / 'face_detection_yunet_2023mar.onnx'
+S_FACE = ROOT / '.models' / 'face_recognition_sface_2021dec.onnx'
 
 
 def texture(kind, noise=0, seed=0):
@@ -53,6 +61,10 @@ class FullFrameEngine(FaceIdentityEngine):
         super().__init__()
         self.box = box
 
+    def _load_yunet(self, models_dir):
+        # Synthetic fixtures provide their own boxes, regardless of installed models.
+        pass
+
     def _detect_faces(self, bgr):
         if self.box is not None:
             return [self.box(bgr) if callable(self.box) else self.box]
@@ -77,8 +89,10 @@ class FaceIdentityTests(unittest.TestCase):
         self.assertEqual(
             self.engine.list_users(),
             [
-                {'user_id': self.left_id, 'name': '甲同学', 'samples': 3},
-                {'user_id': self.top_id, 'name': '乙同学', 'samples': 3},
+                {'user_id': self.left_id, 'name': '甲同学', 'samples': 3, 'embedding_count': 0,
+                 'role': 'owner', 'is_owner': True, 'is_family': False},
+                {'user_id': self.top_id, 'name': '乙同学', 'samples': 3, 'embedding_count': 0,
+                 'role': 'family', 'is_owner': False, 'is_family': True},
             ],
         )
 
@@ -164,6 +178,143 @@ class FaceIdentityTests(unittest.TestCase):
         fresh = FullFrameEngine().enroll_arrays('丁同学', self.top)
         self.assertRegex(fresh['user_id'], r'^u_[0-9a-f]{8}$')
         self.assertNotEqual(fresh['user_id'], 'u1')
+
+    def test_simultaneous_multi_face_recognition_and_sqlite_persistence(self):
+        class TwoFaceEngine(FaceIdentityEngine):
+            def _detect_faces(self, bgr):
+                return [(0, 0, 100, 100), (100, 0, 100, 100)]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / 'faces.db'
+            first = TwoFaceEngine(db_path=db)
+            uid_a = first.enroll_arrays('甲同学', self.left)['user_id']
+            uid_b = first.enroll_arrays('乙同学', self.top)['user_id']
+            first.close()
+
+            reopened = TwoFaceEngine(db_path=db)
+            try:
+                self.assertEqual([u['name'] for u in reopened.list_users()], ['甲同学', '乙同学'])
+                combined = np.hstack([self.left[0], self.top[0]])
+                frame = jpeg_of(combined)
+                f1 = reopened.detect_and_track(frame)
+                self.assertEqual(len(f1['faces']), 2)
+                self.assertEqual({item['user_id'] for item in f1['faces']}, {uid_a, uid_b})
+                self.assertTrue(all(not item['confirmed'] for item in f1['faces']))
+
+                f2 = reopened.detect_and_track(frame)
+                self.assertEqual({item['name'] for item in f2['faces']}, {'甲同学', '乙同学'})
+                self.assertTrue(all(item['confirmed'] for item in f2['faces']))
+                self.assertEqual({f['role'] for f in f2['faces']}, {'owner', 'family'})
+                self.assertEqual(f2['role'], f2['faces'][0]['role'])
+
+                self.assertEqual(reopened.delete_user(uid_a), {'ok': True, 'removed': 1})
+            finally:
+                reopened.close()
+
+            after_delete = TwoFaceEngine(db_path=db)
+            try:
+                self.assertEqual([u['user_id'] for u in after_delete.list_users()], [uid_b])
+            finally:
+                after_delete.close()
+
+    def test_old_database_migrates_and_reenrollment_keeps_id_and_role(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'faces.db'
+            with sqlite3.connect(path) as db:
+                db.execute('CREATE TABLE enrolled_faces (user_id TEXT PRIMARY KEY, name TEXT NOT NULL, '
+                           'samples_blob BLOB NOT NULL, sample_count INTEGER NOT NULL, created_at REAL NOT NULL)')
+                sample = cv2.equalizeHist(self.left[0])
+                db.execute('INSERT INTO enrolled_faces VALUES (?,?,?,?,?)', ('legacy', '旧主人', sample.tobytes(), 1, 10))
+            engine = FaceIdentityEngine(db_path=path)
+            self.assertTrue(engine.list_users()[0]['is_owner'])
+            with patch.object(engine, '_detect_faces', return_value=[(0, 0, 100, 100)]):
+                self.assertEqual(engine.detect_and_track(jpeg_of(self.left[0]))['user_id'], 'legacy')
+            updated = engine.enroll_arrays('新称呼', [self.left[0]], role='family')
+            self.assertEqual((updated['user_id'], updated['updated'], updated['matched_by']), ('legacy', True, 'biometric'))
+            rechecked = engine.enroll_arrays(' 新称呼 ', [self.top[0]])
+            self.assertTrue(rechecked['updated'])
+            self.assertEqual(rechecked['matched_by'], 'name')
+            self.assertEqual(rechecked['role'], 'family')
+            engine.close()
+            reopened = FaceIdentityEngine(db_path=path)
+            self.addCleanup(reopened.close)
+            self.assertEqual([(u['user_id'], u['name'], u['role']) for u in reopened.list_users()],
+                             [('legacy', '新称呼', 'family')])
+
+    def test_jpeg_reenrollment_updates_the_same_profile(self):
+        picture = jpeg_of(self.left[0])
+        before = self.engine.enroll_jpegs('第一次称呼', [picture], role='family')
+        after = self.engine.enroll_jpegs('改过的称呼', [picture])
+        self.assertEqual((after['user_id'], after['role'], after['updated']),
+                         (before['user_id'], 'family', True))
+        self.assertEqual(len(self.engine.list_users()), 2)
+
+
+class FaceQualityAndModelsTests(unittest.TestCase):
+    def test_missing_models_and_quality_filter_with_best_frame_fallback(self):
+        with tempfile.TemporaryDirectory() as path:
+            engine = FaceIdentityEngine(models_dir=path)
+            self.assertEqual(engine.backend, 'haar+lbph')
+            good = texture('left')
+            blurred = cv2.GaussianBlur(good, (31, 31), 10)
+            tiny = cv2.resize(good, (35, 35))
+            with patch.object(engine, '_detect_faces', side_effect=lambda bgr: [(0, 0, *bgr.shape[:2][::-1])]):
+                samples = engine.enroll_jpegs('左转', [jpeg_of(blurred), jpeg_of(good), jpeg_of(tiny), jpeg_of(good)])
+                self.assertEqual((samples['samples'], samples['accepted_samples']), (2, 2))
+                engine.delete_user()
+                soft = cv2.GaussianBlur(texture('top'), (31, 31), 10)
+                rescued = engine.enroll_jpegs('模糊帧', [jpeg_of(np.full((100, 100), 120, np.uint8)), jpeg_of(soft)])
+                self.assertEqual((rescued['samples'], rescued['accepted_samples']), (1, 1))
+                self.assertEqual(engine.detect_and_track(jpeg_of(soft))['user_id'], rescued['user_id'])
+
+    def test_sface_uses_multiple_views_and_rejects_ambiguous_match(self):
+        engine = FullFrameEngine()
+        a, b, side = np.eye(128, dtype=np.float32)[:3]
+        first = engine._add_user('甲', [texture('left')], embeddings=[a])
+        second = engine._add_user('乙', [texture('top')], embeddings=[b])
+        self.assertEqual(engine._deep_match(a, .363)[0], first['user_id'])
+        self.assertEqual(engine._deep_match(b, .363)[0], second['user_id'])
+        self.assertEqual(engine._deep_match((a + b) / np.sqrt(2), .363)[0], '')
+        engine._add_user('甲', [texture('left')], embeddings=[side])
+        self.assertEqual(engine._deep_match(side, .363)[0], first['user_id'])
+
+    @unittest.skipUnless(YU_NET.is_file() and S_FACE.is_file(), 'optional OpenCV Zoo models not installed')
+    def test_real_models_load_align_and_persist_both_templates(self):
+        row = np.array([15, 10, 110, 110, 45, 48, 91, 48, 67, 65, 49, 86, 87, 85, .99], dtype=np.float32)
+        frame = jpeg_of(cv2.resize(texture('left'), (144, 144)))
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / 'profiles.sqlite'
+            models = YU_NET.parent
+            engine = FaceIdentityEngine(models_dir=models, db_path=db)
+            self.assertEqual(engine.backend, 'yunet+sface')
+            self.assertEqual(engine._detect_faces(np.zeros((270, 480, 3), np.uint8)), [])
+            with patch.object(engine, '_detect_faces', return_value=[row]):
+                enrolled = engine.enroll_jpegs('深度档案', [frame, frame])
+                renamed = engine.enroll_jpegs('新称呼', [frame])
+                self.assertEqual((renamed['user_id'], renamed['embedding_count'], renamed['matched_by']),
+                                 (enrolled['user_id'], 3, 'biometric'))
+                self.assertTrue(renamed['updated'])
+                seen = engine.detect_and_track(frame)
+                self.assertEqual((seen['user_id'], seen['match_metric']), (renamed['user_id'], 'cosine'))
+            engine.close()
+            with sqlite3.connect(db) as conn:
+                size, crop_size = conn.execute('SELECT length(embeddings_blob), length(samples_blob) FROM enrolled_faces').fetchone()
+                self.assertEqual((size, crop_size), (3 * 128 * 4, 3 * 100 * 100))
+            reopened = FaceIdentityEngine(models_dir=models, db_path=db)
+            self.addCleanup(reopened.close)
+            with patch.object(reopened, '_detect_faces', return_value=[row]):
+                self.assertEqual(reopened.detect_and_track(frame)['user_id'], renamed['user_id'])
+                self.assertAlmostEqual(float(np.linalg.norm(reopened._users[renamed['user_id']]['embeddings'][0])), 1)
+            fallback = FaceIdentityEngine(models_dir=Path(tmp) / 'no-models', db_path=db)
+            self.addCleanup(fallback.close)
+            with patch.object(fallback, '_detect_faces', return_value=[row[:4]]):
+                seen = fallback.detect_and_track(frame)
+                self.assertEqual((seen['backend'], seen['match_metric'], seen['user_id']),
+                                 ('haar+lbph', 'lbph', renamed['user_id']))
+            yunet_only = Path(tmp) / 'yunet'
+            yunet_only.mkdir()
+            (yunet_only / YU_NET.name).symlink_to(YU_NET)
+            self.assertEqual(FaceIdentityEngine(models_dir=yunet_only).backend, 'yunet+lbph')
 
 
 if __name__ == '__main__':

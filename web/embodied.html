@@ -21,12 +21,19 @@
     </div>
 
     <div class="top-tools">
+      <span id="topOwnerName" class="meta-tag" hidden></span>
       <div class="scene-switch" role="radiogroup" aria-label="场景模式">
         <button type="button" class="scene-btn active" role="radio" data-scene="companion" aria-checked="true">自由陪伴</button>
         <button type="button" class="scene-btn" role="radio" data-scene="study" aria-checked="false">专注学习</button>
       </div>
-      <button type="button" id="btnSound" class="icon-pill active" aria-pressed="true" title="切换伴侣语音播报">语音播报</button>
-      <button type="button" id="btnSettings" class="icon-pill link-pill" aria-haspopup="dialog" aria-controls="settingsDialog">AI 模型设置</button>
+      <button type="button" id="btnSettings" class="icon-pill link-pill gear-btn" aria-haspopup="dialog" aria-controls="settingsDialog" title="设置（身份录入、偏好与 AI 模型）">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="3"></circle>
+          <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+        </svg>
+        <span>设置</span>
+        <i id="settingsDot" class="settings-dot" hidden aria-hidden="true"></i>
+      </button>
     </div>
   </header>
 
@@ -38,6 +45,7 @@
           <div class="stage-title-row">
             <h2 id="personaTitle">知学侠 · 萌猫</h2>
             <span id="userTag" class="meta-tag">访客</span>
+            <span id="stageOwnerName" class="meta-tag" hidden></span>
           </div>
           <p id="personaSub" class="muted">一芯百壳 · 荆楚文创具身伴学终端</p>
         </div>
@@ -55,6 +63,10 @@
           <span id="poseSourceBadge" class="float-chip">笔记本孪生</span>
           <span id="angleHud" class="float-chip mono">L 90° · R 90° · Y 90° · P 90°</span>
           <div id="thoughtCloud" hidden></div>
+        </div>
+        <div id="callStrip" class="call-preview" aria-hidden="true">
+          <video id="callPreview" autoplay muted playsinline aria-label="本机摄像头镜像预览"></video>
+          <img id="callRobotPreview" alt="机器人摄像头预览" hidden>
         </div>
       </div>
       <div class="stage-footer">
@@ -107,10 +119,17 @@
             <label for="callVoice">统一音色</label>
             <select id="callVoice" disabled><option>正在读取音色…</option></select>
             <button id="voicePreview" type="button" class="soft-btn" disabled>试听</button>
-            <span id="callStatus" class="status-badge" role="status">正在读取实时配置…</span>
+            <span id="liveVoiceprintCard" class="live-vp-pill" data-state="idle">
+              <canvas id="liveVoiceprintViz" width="72" height="20" aria-hidden="true"></canvas>
+              <span id="callStatus" class="status-badge" role="status">正在读取实时配置…</span>
+            </span>
           </div>
-          <div id="callStrip" class="call-preview" aria-hidden="true">
-            <video id="callPreview" autoplay muted playsinline aria-label="本机摄像头镜像预览"></video>
+          <div id="identityGateBanner" class="identity-gate-banner" role="alert" hidden>
+            <div>
+              <strong>请先录入人脸和声纹</strong>
+              <p id="identityGateText" class="muted">完成人脸与声纹录入后，即可使用文字对话、单句语音与实时对话功能。</p>
+            </div>
+            <button id="btnGoEnroll" type="button" class="primary-btn">先去录入</button>
           </div>
           <div id="chatLog" class="chat-log" role="log" aria-label="对话记录"></div>
           <div class="call-row">
@@ -118,6 +137,7 @@
             <button id="callMic" type="button" class="ghost-btn" aria-pressed="false" hidden><span class="mic-label">静音麦克风</span></button>
             <button id="callCamera" type="button" class="ghost-btn" aria-controls="callStrip" aria-expanded="false">开启视频画面</button>
             <button id="btnVoiceChat" type="button" class="soft-btn" aria-pressed="false"><span>单句语音</span></button>
+            <button id="btnOwnerOnly" type="button" class="soft-btn owner-toggle active" aria-pressed="true" title="默认仅识别主人声音，点击可切换允许听取其他声音">只听主人</button>
           </div>
           <small id="voiceHint" role="status">仅供成人本人使用。实时对话将向千问发送声音，开启画面后也会共享视频。</small>
           <form id="chatForm" class="chat-bar">
@@ -143,6 +163,7 @@
         <div id="introBanner" hidden role="status">遇见新朋友了。在互动对话里告诉我你的名字，我会记住你的脸和这次相遇。</div>
         <div class="camera-stage">
           <video id="camVideo" autoplay muted playsinline></video>
+          <img id="camRobotPreview" alt="机器人摄像头预览" hidden>
           <canvas id="visionCanvas" width="640" height="360"></canvas>
           <div id="camEmpty" class="cam-empty">开启摄像头，查看镜像预览。</div>
           <div id="camLegend" class="cam-legend">摄像头未开启</div>
@@ -165,26 +186,14 @@
               <label class="chk"><input id="chkPosture" type="checkbox"><span>学习护眼守护</span></label>
             </div>
           </div>
-
-          <div class="v-group enroll-group">
-            <span class="field-label">端侧人脸录入（<span id="faceBackend">haar+lbph</span> · <span id="faceUserCount">0人</span>）</span>
-            <div class="inline-form">
-              <input id="faceNameInput" type="text" maxlength="16" aria-label="人脸称呼" placeholder="输入称呼">
-              <button id="btnEnrollFace" type="button" class="soft-btn">记住眼前人脸</button>
-              <button id="btnClearFaces" type="button" class="ghost-btn danger-text">忘记</button>
-            </div>
+        </div>
+        <div class="row-info">
+          <span id="arucoStatus">等待文创卡片</span>
+          <div class="call-row">
+            <button id="btnOpenIdentity" type="button" class="ghost-btn">人脸与声纹录入</button>
+            <button id="calibrate" type="button" class="ghost-btn">校准当前坐姿</button>
           </div>
         </div>
-        <div class="row-info"><span id="faceUserList"></span><span id="arucoStatus">等待文创卡片</span><button id="calibrate" class="ghost-btn">校准当前坐姿</button></div>
-        <section class="feature"><h3>声纹身份与专注门禁</h3><p class="muted">首位录入者将成为主人。录入后，专注学习只接受主人的声音。</p>
-          <div class="voiceprint-prompt" id="voiceprintPrompt">
-            <span class="voiceprint-prompt-label">请照着朗读</span>
-            <q id="voiceprintPhrase">你好知学侠，请记住我的声音。</q>
-            <button type="button" id="nextVoicePrompt" class="text-btn">换一句</button>
-          </div>
-          <div class="inline-form wrap"><input id="speakerName" maxlength="24" placeholder="声纹称呼" aria-label="声纹称呼"><label class="chk"><input id="speakerOwner" type="checkbox">设为主人</label><button id="enrollVoice" class="soft-btn">录制 2.5 秒声纹</button></div>
-          <div class="row-info"><div id="speakers"></div><button id="clearSpeakers" class="text-btn">清空声纹</button></div><small id="speakerHint" role="status"></small>
-        </section>
         <section class="feature" id="focusSuite"><h3>专注白噪音 &amp; 番茄钟</h3>
           <div class="row-info"><div class="segmented" aria-label="专注白噪音"><button class="seg-btn active" data-noise="off">关闭</button><button class="seg-btn" data-noise="rain">细雨</button><button class="seg-btn" data-noise="breeze">微风</button></div>
           <div class="call-row"><output id="timerDisplay">25:00</output><select id="timerMinutes" aria-label="专注时长"><option value="25">25 分钟</option><option value="1">1 分钟演示</option></select><button class="soft-btn" id="timerStart">开始</button><button class="ghost-btn" id="timerReset">重置</button></div></div>
@@ -203,8 +212,7 @@
         <figure class="portrait"><figcaption>机器人眼里的主人</figcaption><blockquote id="ownerQuote">正在翻阅相处的记忆…</blockquote></figure>
         <div class="chart-pair"><section class="feature"><h3>84 天陪伴热力图</h3><div id="heatmap"></div></section>
         <section class="feature"><h3>六维成长雷达</h3><svg id="growthRadar" aria-label="本周与上周成长积分"></svg></section></div>
-        <section class="feature"><h3>家长守护 · 今日</h3><p id="parentHeadline" class="muted"></p><div id="hourlyFocus"></div><ol id="parentTimeline"></ol>
-          <div><button class="ghost-btn danger-text" id="clearLocal">清空本地数据</button></div></section>
+        <section class="feature"><h3>家长守护 · 今日</h3><p id="parentHeadline" class="muted"></p><div id="hourlyFocus"></div><ol id="parentTimeline"></ol></section>
       </div>
 
       <!-- 工作区 3：情感、三层记忆与 Embodied-MCP 协议 -->
@@ -257,7 +265,7 @@
         <!-- 下半区：三层本地记忆库 -->
         <div class="sub-card mem-card">
           <div class="sub-head">
-            <strong>三层本地记忆库（SQLite FTS5）</strong>
+            <strong>三层本地记忆库（SQLite FTS5） · <span id="memoryIdentity">访客</span></strong>
             <div class="mem-actions">
               <input id="memInput" type="text" maxlength="100" aria-label="记忆内容或搜索词" placeholder="写下记忆，或输入搜索词">
               <button id="btnMemAdd" type="button" class="soft-btn">记住</button>
@@ -344,7 +352,12 @@
                 <button id="tone" type="button" class="soft-btn">播放测试音</button>
               </div>
               <div class="bar" role="presentation"><i id="level"></i></div>
+              <label id="usbVolumeControl" class="call-row" hidden>机器人扬声器音量
+                <input id="usbVolume" type="range" min="0" max="100" value="80">
+                <output id="usbVolumeValue" for="usbVolume">80%</output>
+              </label>
               <p id="micMeta" class="muted" role="status">对麦克风说话，可以查看输入电平。</p>
+              <small id="usbSpeakerStatus" role="status"></small>
             </div>
           </div>
         </div>
@@ -360,20 +373,229 @@
   </dialog>
   <dialog id="settingsDialog" aria-labelledby="settingsTitle">
     <header class="settings-head">
-      <h2 id="settingsTitle">大模型设置</h2>
+      <div class="settings-head-left">
+        <h2 id="settingsTitle">设置中心</h2>
+        <div class="settings-tabs" role="tablist" aria-label="设置分区">
+          <button type="button" class="settings-tab active" role="tab" data-settings-tab="identity" aria-selected="true">身份录入</button>
+          <button type="button" class="settings-tab" role="tab" data-settings-tab="general" aria-selected="false">偏好与数据</button>
+          <button type="button" class="settings-tab" role="tab" data-settings-tab="ai" aria-selected="false">AI 模型</button>
+        </div>
+      </div>
       <button id="closeSettings" type="button" class="ghost-btn" autofocus>关闭</button>
     </header>
-    <div class="settings-body">
-      <nav id="index" aria-label="设置分类"></nav>
-      <form id="form" autocomplete="off">
-        <div id="panels"></div>
+
+    <div id="settingsPanelIdentity" class="settings-panel" role="tabpanel">
+      <div id="onboardingBanner" class="onboarding-banner" hidden>
+        <div>
+          <strong id="onboardingTitle">初次见面，先录入人脸和声纹吧</strong>
+          <p id="onboardingDesc" class="muted">录入后知学侠就能认出你的脸、记住你的成长记忆，并在专注学习模式下只听主人的声音。</p>
+        </div>
+        <div class="onboarding-badges">
+          <span id="badgeFaceState" class="status-badge">人脸 · 未录入</span>
+          <span id="badgeVoiceState" class="status-badge">声纹 · 未录入</span>
+        </div>
+      </div>
+
+      <form id="profileEditor" class="feature profile-card" aria-labelledby="profileTitle">
+        <header class="profile-heading">
+          <div>
+            <span class="profile-kicker">相伴手札 · 个性化</span>
+            <h3 id="profileTitle">伙伴个性化初始化</h3>
+            <p class="muted">给自己留一个称呼，也为伙伴选一种与你相处的方式。</p>
+          </div>
+          <label class="profile-field" for="profileOwnerName">主人称呼
+            <input id="profileOwnerName" name="owner_name" maxlength="24" placeholder="例如：小禾">
+          </label>
+        </header>
+        <fieldset><legend>年龄段</legend><div class="profile-choices profile-tiles" data-profile-choices="age_group"></div></fieldset>
+        <fieldset><legend>伙伴人设</legend><div class="profile-choices profile-tiles" data-profile-choices="persona_id"></div></fieldset>
+        <fieldset><legend>说话风格</legend><div class="profile-choices" data-profile-choices="speaking_style"></div></fieldset>
+        <fieldset class="profile-range">
+          <legend>回复详略与输出长度</legend>
+          <div class="profile-choices" data-profile-choices="reply_length"></div>
+          <label for="profileReplyChars">输出文本上限 <output for="profileReplyChars" id="profileReplyValue">240 字</output></label>
+          <input id="profileReplyChars" name="max_reply_chars" type="range" min="40" max="800" value="240" aria-describedby="profileReplyValue">
+        </fieldset>
+        <fieldset class="profile-range">
+          <legend>播放音量</legend>
+          <label for="profileEditorVolume">音量 <output for="profileEditorVolume" id="profileEditorVolumeValue">80%</output></label>
+          <input id="profileEditorVolume" type="range" min="0" max="100" value="80" aria-describedby="profileEditorVolumeValue">
+        </fieldset>
+        <fieldset><legend>感兴趣的主题 <small class="muted">可多选</small></legend><div class="profile-choices" data-profile-choices="interests"></div></fieldset>
+        <label class="profile-field" for="profilePersonaNote">补充设定 <small class="muted">选填 · 最多 80 字</small>
+          <textarea id="profilePersonaNote" name="custom_persona_note" maxlength="80" rows="2" placeholder="例如：讲新知识时，先举一个生活里的例子。"></textarea>
+        </label>
+        <footer class="profile-footer">
+          <small id="profileFeedback" class="muted" role="status"></small>
+          <button id="btnSaveProfile" type="submit" class="primary-btn">保存个性化设置</button>
+        </footer>
       </form>
+
+      <div class="identity-grid">
+        <section class="feature enroll-card">
+          <div class="sub-head">
+            <h3>端侧人脸录入</h3>
+            <span class="muted"><span id="faceBackend">haar+lbph</span> · <span id="faceUserCount">0人</span></span>
+          </div>
+          <p class="muted">人脸特征仅保存在本机，不会上传云端。</p>
+          <div class="enroll-cam-stage">
+            <video id="enrollCamVideo" autoplay muted playsinline></video>
+            <img id="enrollRobotPreview" alt="机器人摄像头人脸录入预览" hidden>
+            <div id="enrollCamEmpty" class="cam-empty">可先开启摄像头，也可以直接开始录入</div>
+            <div id="faceEnrollGuide" class="face-enroll-guide" hidden>
+              <div class="face-guide-frame" aria-hidden="true"></div>
+              <div class="face-guide-card">
+                <div class="face-guide-meta">
+                  <span id="faceGuideStep">1 / 3</span>
+                  <progress id="faceGuideProgress" max="6" value="0" aria-label="人脸采集进度"></progress>
+                  <span id="faceGuideCountdown" class="face-guide-count" aria-hidden="true">3</span>
+                </div>
+                <strong id="faceGuidePose" role="status" aria-atomic="true">请正视镜头</strong>
+              </div>
+            </div>
+          </div>
+          <div class="inline-form wrap">
+            <input id="faceNameInput" type="text" maxlength="24" aria-label="人脸称呼" placeholder="输入称呼（如：小明）">
+            <select id="faceRole" aria-label="人脸角色"><option value="owner">主人</option><option value="family">家庭成员</option></select>
+            <button id="btnEnrollCamToggle" type="button" class="ghost-btn">开启摄像头</button>
+            <button id="btnEnrollFace" type="button" class="primary-btn">多角度录入人脸</button>
+            <button id="btnQuickEnrollFace" type="button" class="ghost-btn">单帧录入 / 补采</button>
+            <button id="btnCancelFaceEnroll" type="button" class="ghost-btn" hidden>取消录入</button>
+            <button id="btnClearFaces" type="button" class="ghost-btn danger-text">清空人脸</button>
+          </div>
+          <div class="enrolled-block">
+            <div class="face-manage-bar">
+              <span class="enrolled-title">已记住的人脸</span>
+              <div class="face-mode" role="group" aria-label="选择模式">
+                <button id="faceSingleMode" type="button" aria-pressed="true">单选</button>
+                <button id="faceMultiMode" type="button" aria-pressed="false">多选</button>
+              </div>
+              <button id="faceSelectAll" type="button" class="text-btn" hidden>全选</button>
+            </div>
+            <div id="faceUserList" class="identity-chips">尚未录入人脸</div>
+            <div class="face-manage-bar">
+              <span id="faceSelectionCount" class="muted" aria-live="polite">未选择</span>
+              <button id="faceActivate" type="button" class="text-btn" disabled>设为当前对话用户</button>
+              <button id="faceSetOwner" type="button" class="text-btn" disabled>设为主人</button>
+              <button id="faceSetFamily" type="button" class="text-btn" disabled>设为家庭成员</button>
+              <button id="faceDeleteSelected" type="button" class="text-btn danger-text" disabled>删除所选</button>
+            </div>
+          </div>
+          <small id="faceEnrollHint" class="muted" role="status"></small>
+        </section>
+
+        <section class="feature enroll-card">
+          <div class="sub-head">
+            <h3>声纹身份与专注门禁</h3>
+            <span class="muted">5 秒端侧提取</span>
+          </div>
+          <p class="muted">主人和家庭成员可聊自己的信息。家庭成员语音对话时请选择「听所有人」。</p>
+          <div class="voiceprint-prompt" id="voiceprintPrompt">
+            <span class="voiceprint-prompt-label">请照着朗读</span>
+            <q id="voiceprintPhrase">你好知学侠，请记住我的声音。</q>
+            <button type="button" id="nextVoicePrompt" class="text-btn">换一句</button>
+          </div>
+          <div class="inline-form wrap">
+            <input id="speakerName" maxlength="24" placeholder="声纹称呼" aria-label="声纹称呼">
+            <select id="speakerRole" aria-label="声纹角色"><option value="owner">主人</option><option value="family">家庭成员</option><option value="guest">普通访客</option></select>
+            <button id="enrollVoice" type="button" class="primary-btn">录制 5 秒声纹</button>
+            <button id="cancelVoiceprint" type="button" class="ghost-btn" hidden>取消录制</button>
+          </div>
+          <div class="voiceprint-viz">
+            <div class="face-manage-bar"><span id="voiceprintVizStatus">准备录制 5 秒声纹</span><output id="voiceprintTime" aria-label="剩余秒数">5.0s</output></div>
+            <canvas id="voiceprintViz" width="360" height="54" aria-hidden="true"></canvas>
+            <progress id="voiceprintProgress" max="5" value="0" aria-label="声纹录制进度"></progress>
+          </div>
+          <div class="enrolled-block">
+            <div class="row-info"><span class="enrolled-title">已记住的声纹</span><button id="clearSpeakers" type="button" class="text-btn">清空声纹</button></div>
+            <div id="speakers" class="identity-chips">尚未录入声纹</div>
+          </div>
+          <small id="speakerHint" role="status"></small>
+        </section>
+      </div>
+
+      <div class="identity-foot">
+        <span id="identitySummary" class="muted" role="status">可随时点击右上角 ⚙ 设置管理人脸与声纹。</span>
+        <button id="btnIdentityDone" type="button" class="primary-btn">完成并开始体验</button>
+      </div>
     </div>
-    <footer class="settings-foot">
-      <p id="feedback" role="status" class="muted"></p>
-      <button type="button" id="reload" class="ghost-btn" hidden>重新载入</button>
-      <button type="submit" id="save" form="form" class="primary-btn" disabled>保存设置</button>
-    </footer>
+
+    <div id="settingsPanelGeneral" class="settings-panel" role="tabpanel" hidden>
+      <div class="general-settings">
+        <section class="feature profile-card">
+          <div class="setting-row">
+            <div>
+              <span class="profile-kicker">相伴手札 · 速览</span>
+              <h3>个性化总览</h3>
+            </div>
+            <button type="button" id="btnEditProfile" class="soft-btn">编辑个性化设置</button>
+          </div>
+          <dl class="profile-overview">
+            <div><dt>主人</dt><dd id="profileSummaryName">未设置</dd></div>
+            <div><dt>年龄段</dt><dd id="profileSummaryAge"></dd></div>
+            <div><dt>伙伴人设</dt><dd id="profileSummaryPersona"></dd></div>
+            <div><dt>说话风格</dt><dd id="profileSummaryStyle"></dd></div>
+            <div><dt>音量</dt><dd id="profileSummaryVolume"></dd></div>
+            <div><dt>回复长度</dt><dd id="profileSummaryLength"></dd></div>
+          </dl>
+        </section>
+        <section class="feature">
+          <div class="setting-row">
+            <div>
+              <h3>已录入的身份档案</h3>
+              <p id="settingsFaceSummary" class="muted">人脸：尚未录入</p>
+              <p id="settingsVoiceSummary" class="muted">声纹：尚未录入</p>
+            </div>
+            <button type="button" id="btnManageIdentity" class="soft-btn">管理人脸与声纹</button>
+          </div>
+        </section>
+        <section class="feature">
+          <div class="setting-row">
+            <div>
+              <h3>伴侣语音播报</h3>
+              <p class="muted">开启后，角色换魂、文字回复与状态提醒会自动用当前选定的统一音色朗读。</p>
+            </div>
+            <button type="button" id="btnSound" class="icon-pill active" aria-pressed="true" title="切换伴侣语音播报">语音播报</button>
+          </div>
+          <div class="profile-range">
+            <label for="profileVolume">音量 <output for="profileVolume" id="profileVolumeValue">80%</output></label>
+            <div class="profile-volume-row">
+              <input id="profileVolume" type="range" min="0" max="100" value="80" aria-describedby="profileVolumeValue">
+              <button type="button" id="btnMuteVolume" class="soft-btn" aria-pressed="false">🔊 静音</button>
+            </div>
+          </div>
+          <div class="profile-range">
+            <label for="settingsReplyChars">输出文本上限 <output for="settingsReplyChars" id="settingsReplyValue">240 字</output></label>
+            <input id="settingsReplyChars" type="range" min="40" max="800" value="240" aria-describedby="settingsReplyValue">
+            <div class="profile-choices" id="settingsReplyPresets" role="group" aria-label="回复长度快捷档位"></div>
+          </div>
+          <small id="profilePreferencesFeedback" class="muted" role="status"></small>
+        </section>
+        <section class="feature">
+          <div class="setting-row">
+            <div>
+              <h3>本地隐私与数据主权</h3>
+              <p class="muted">一键清除本机保存的三层记忆、成长足迹、人脸特征、声纹模型与 MCP 审计记录。</p>
+            </div>
+            <button class="ghost-btn danger-text" id="clearLocal" type="button">清空本地数据</button>
+          </div>
+        </section>
+      </div>
+    </div>
+
+    <div id="settingsPanelAi" class="settings-ai-wrap" role="tabpanel" hidden>
+      <div class="settings-body">
+        <nav id="index" aria-label="设置分类"></nav>
+        <form id="form" autocomplete="off">
+          <div id="panels"></div>
+        </form>
+      </div>
+      <footer class="settings-foot">
+        <p id="feedback" role="status" class="muted"></p>
+        <button type="button" id="reload" class="ghost-btn" hidden>重新载入</button>
+        <button type="submit" id="save" form="form" class="primary-btn" disabled>保存设置</button>
+      </footer>
+    </div>
   </dialog>
 </body>
 </html>

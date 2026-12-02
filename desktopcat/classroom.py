@@ -24,9 +24,12 @@ class ClassroomService:
     async def shutdown(self, _app):
         await asyncio.gather(*(ws.close(code=1001) for ws in tuple(self.sockets)))
 
-    def check_debug_access(self):
+    def check_debug_access(self, tab_id=None):
         if self.robot_owner is not None:
             raise web.HTTPConflict(text=json.dumps({'error': '机器人正在上课，请在课堂结束占用后再调试。'},
+                                                  ensure_ascii=False), content_type='application/json')
+        if tab_id and self.debug_tab and self.debug_tab != tab_id:
+            raise web.HTTPConflict(text=json.dumps({'error': '机器人 USB 已被其他页面占用。'},
                                                   ensure_ascii=False), content_type='application/json')
 
     async def websocket(self, request):
@@ -105,46 +108,50 @@ class ClassroomConnection:
                     if not block:
                         break
                     await self.exchange(f'PLAY {len(block)}', block)
-        except (OSError, ValueError, RuntimeError, wave.Error):
+            if self.robot_port and self.device.buffered_media:
+                await self.exchange('DRAIN')
+        except (OSError, ValueError, RuntimeError, TimeoutError, wave.Error):
             if version == self.play_version:
                 if not self.robot_port:
                     await self.emit(False)
                 await self.error('机器人语音播放失败，请检查 USB 连接和扬声器。')
 
     async def exchange(self, command, data=None):
-        async with self.device.lock:
+        def check_owner():
             if self.service.robot_owner is not self:
                 raise ValueError('请先在课堂连接机器人。')
-            lesson = self.lesson
-            generation = lesson.generation
-            try:
-                return await asyncio.to_thread(self.device.exchange, command, data)
-            except OSError as exc:
-                self.device.close()
-                self.service.robot_owner = None
-                self.robot_port = ''
-                self.robot_capabilities.clear()
-                notice = 'USB 通信中断，请重新连接机器人。'
-                if self.lesson is lesson and lesson.generation == generation:
-                    lesson.generation += 1
-                    if lesson.phase != 'paused':
-                        lesson.new_task()
-                    lesson.notice = notice
-                    self.last_turn = None
-                raise ConnectionError(notice) from exc
+        lesson = self.lesson
+        generation = lesson.generation
+        link = self.device.port
+        try:
+            return await self.device.request(command, data, check=check_owner)
+        except OSError as exc:
+            notice = 'USB 通信中断，请重新连接机器人。'
+            async with self.device.lock:
+                if self.service.robot_owner is self and self.device.port is link:
+                    await asyncio.to_thread(self.device.close)
+                    self.service.robot_owner = None
+                    self.robot_port = ''
+                    self.robot_capabilities.clear()
+                    if self.lesson is lesson and lesson.generation == generation:
+                        lesson.generation += 1
+                        if lesson.phase != 'paused':
+                            lesson.new_task()
+                        lesson.notice = notice
+                        self.last_turn = None
+            raise ConnectionError(notice) from exc
 
     async def release_robot(self):
         await self.stop_playback()
+        if self.service.robot_owner is self and self.robot_port:
+            try:
+                await self.exchange('STOP')
+            except (OSError, RuntimeError, TimeoutError, ValueError):
+                pass
         async with self.device.lock:
             if self.service.robot_owner is self:
-                try:
-                    if self.robot_port:
-                        await asyncio.to_thread(self.device.exchange, 'STOP')
-                except (OSError, RuntimeError, TimeoutError):
-                    pass
-                finally:
-                    self.device.close()
-                    self.service.robot_owner = None
+                await asyncio.to_thread(self.device.close)
+                self.service.robot_owner = None
         self.robot_port = ''
         self.robot_capabilities.clear()
 

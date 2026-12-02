@@ -160,7 +160,9 @@ class PostureGuardEngine:
         return face_box, centers or None
 
     def analyze_jpeg(self, jpeg_bytes: bytes, now=None) -> dict:
-        image = _decode_jpeg(jpeg_bytes)
+        return self.analyze_bgr(_decode_jpeg(jpeg_bytes), now=now)
+
+    def analyze_bgr(self, image, now=None) -> dict:
         if image is None:
             return self.analyze_geometry(None, now=now)
         face_box, eyes = self._detect(image)

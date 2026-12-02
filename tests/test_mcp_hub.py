@@ -1,6 +1,7 @@
 """Unit tests for the Embodied-MCP JSON-RPC 2.0 hub and safety guards."""
 
 import unittest
+from unittest.mock import Mock
 
 from desktopcat.mcp_hub import EmbodiedMCPHub
 from desktopcat.memory_store import LocalMemoryStore
@@ -28,9 +29,52 @@ class EmbodiedMCPHubTests(unittest.TestCase):
 
         list_res = self.hub.handle_rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
         tools = list_res["result"]["tools"]
-        self.assertEqual(len(tools), 9)
         names = {t["name"] for t in tools}
-        self.assertTrue({"robot.move_joint", "robot.switch_persona", "memory.remember", "memory.recall", "safety.audit_input"}.issubset(names))
+        self.assertEqual(names, {"bio.feed", "robot.move_joint", "robot.play_expression", "robot.switch_persona",
+                                 "emotion.apply_impulse", "memory.remember", "memory.recall", "safety.audit_input",
+                                 "settings.update_profile", "classroom.get_telemetry"})
+
+    def test_update_profile_schema_and_callback(self):
+        patch = {"volume": 50, "max_reply_chars": 100, "sound_enabled": False,
+                 "owner_only_voice": True, "age_group": "18+", "persona_id": 3,
+                 "speaking_style": "concise", "reply_length": "short",
+                 "interests": ["编程科技"], "custom_persona_note": "先给结论", "owner_name": "小明"}
+        updated = {**patch, "configured": True}
+        update = Mock(return_value=updated)
+        hub = EmbodiedMCPHub(on_update_profile=update)
+        tool = next(tool for tool in hub.list_tools() if tool["name"] == "settings.update_profile")
+        schema = tool["inputSchema"]
+        self.assertEqual(schema["properties"].keys(), patch.keys())
+        self.assertFalse(schema["additionalProperties"])
+        self.assertEqual(schema["minProperties"], 1)
+        result = hub.handle_rpc({
+            "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+            "params": {"name": tool["name"], "arguments": patch},
+        })["result"]
+        self.assertEqual(result["structuredContent"], updated)
+        update.assert_called_once_with(patch)
+        self.assertIn("max_reply_chars", result["trace"]["summary"])
+        self.assertNotIn("小明", str(result["trace"]))
+        self.assertTrue(self.hub.call_tool(tool["name"], {"volume": 0})["ok"])
+
+    def test_update_profile_blocks_invalid_or_unsafe_patch_without_leaking_text(self):
+        update = Mock()
+        hub = EmbodiedMCPHub(on_update_profile=update)
+        for patch in ({}, ["volume"], {"unknown": "private"}, {"volume": True}, {"volume": 101},
+                      {"max_reply_chars": 39}, {"max_reply_chars": 801}, {"sound_enabled": 0},
+                      {"owner_only_voice": "true"}, {"age_group": "adult"}, {"persona_id": 4},
+                      {"speaking_style": "fast"}, {"reply_length": "long"}, {"owner_name": None},
+                      {"interests": "诗词国学"}, {"interests": [" "]}, {"interests": [1]},
+                      {"custom_persona_note": "手机号：138-0013-8000"},
+                      {"interests": ["玩打火机"]}):
+            with self.subTest(patch=patch):
+                result = hub.call_tool("settings.update_profile", patch)
+                self.assertFalse(result["ok"])
+                self.assertEqual((result["guard_check"], result["code"]), ("BLOCKED", -32602))
+        update.assert_not_called()
+        self.assertNotIn("private", str(hub.traces()))
+        self.assertNotIn("138-0013-8000", str(hub.traces()))
+        self.assertNotIn("玩打火机", str(hub.traces()))
 
     def test_move_joint_safety_limit_pass_and_block(self):
         ok_res = self.hub.handle_rpc({

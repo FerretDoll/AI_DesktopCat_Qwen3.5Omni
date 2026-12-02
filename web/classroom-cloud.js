@@ -1,8 +1,11 @@
-import {cameraJpeg, captureCameraImage, toBase64} from './media.js';
+import {cameraJpeg, captureCameraImage, pcmMeterLevel, toBase64} from './media.js';
+import {decodeUsbAudio, pcmRms, realtimeUsbPcm, usbCameraPreview} from './usb-media.js';
 
 export function createVideoChat(container, {
   video, onChange, onSampleChange, onSelectVoice, onTurn, onVoiceprintIdentified, onVoiceprintBlocked,
-  onEmbodiedUpdate, onCameraChanged, onSceneChanged, beforeCamera, beforeStart, autoMic = false, startWithCamera = true,
+  onEmbodiedUpdate, onCameraChanged, onSceneChanged, onOwnerOnlyChanged, onMicLevel, onPlaybackInterrupt, beforeCamera, beforeStart, canStart,
+  ownerOnly = null, autoMic = false, startWithCamera = true, volume: initialVolume = .8,
+  usbMedia, usbVolume, robotPreview,
 }) {
   const callButton = container.querySelector('#callButton');
   const sampleButton = container.querySelector('#voicePreview');
@@ -16,23 +19,31 @@ export function createVideoChat(container, {
   const cameraButton = container.querySelector('#callCamera');
   let announcementPlaying = false;
   let cameraRequest = 0, cameraWanted = false, configRequest = 0;
-  let scene = 'companion', startOptions, contextDirty = false, savingVoice = false;
+  let scene = 'companion', ownerOnlyMode = ownerOnly, startOptions, contextDirty = false, savingVoice = false;
+  const usingRobot = () => usbMedia?.mode === 'robot';
+  const mediaBlocked = () => usbMedia?.mode === 'unavailable';
+  const robotVolume = () => usbVolume?.() ?? volume;
+  const cameraPreview = robotPreview && usbCameraPreview(video, robotPreview);
   function send(type, fields = {}) {
     if (!active || phase === 'connecting' || socket?.readyState !== WebSocket.OPEN) return;
     socket.send(JSON.stringify({type, ...fields}));
   }
   function cameraControls() {
     if (!cameraButton) return;
-    cameraButton.textContent = cameraWanted ? '关闭画面' : '开启视频画面';
+    cameraButton.textContent = cameraWanted ? (usingRobot() ? '关闭机器人画面' : '关闭画面')
+      : (usingRobot() ? '开启机器人画面' : '开启视频画面');
     cameraButton.setAttribute('aria-expanded', String(Boolean(camera)));
-    container.querySelector('#callStrip').setAttribute('aria-hidden', String(!camera));
+    const strip = container.querySelector('#callStrip') || (typeof document !== 'undefined' ? document.querySelector('#callStrip') : null);
+    strip?.setAttribute('aria-hidden', String(!camera));
   }
   async function setCamera(enabled) {
     if (enabled && cameraWanted) return;
     const request = ++cameraRequest;
     cameraWanted = enabled;
     if (!enabled) {
-      camera?.getTracks().forEach(track => track.stop());
+      camera?.getTracks?.().forEach(track => track.stop());
+      camera?.abort?.();
+      cameraPreview?.clear();
       camera = null;
       video.srcObject = null;
       cameraControls();
@@ -42,6 +53,31 @@ export function createVideoChat(container, {
     cameraControls();
     try {
       beforeCamera?.();
+      if (mediaBlocked()) throw new Error();
+      if (usingRobot()) {
+        const preview = camera = new AbortController();
+        let lastFrame = -Infinity;
+        usbMedia.camera(preview.signal, async blob => {
+          await cameraPreview.show(blob);
+          preview.signal.throwIfAborted();
+          // The cloud only needs a reference image per second. Local preview
+          // above runs at the USB camera cadence, independent of all audio.
+          if (!microphone || performance.now() - lastFrame < 1000 ||
+              socket?.readyState !== WebSocket.OPEN || socket.bufferedAmount > 32000 || blob.size > 192 * 1024) return;
+          const bytes = new Uint8Array(await blob.arrayBuffer());
+          if (preview === camera && microphone && socket?.bufferedAmount <= 32000) {
+            lastFrame = performance.now();
+            send('image.append', {jpeg_b64: toBase64(bytes)});
+          }
+        }).catch(err => {
+          if (preview.signal.aborted || request !== cameraRequest) return;
+          setCamera(false);
+          note.textContent = '机器人摄像头不可用 · ' + err.message;
+        });
+        send('camera.set', {enabled: true});
+        cameraControls();
+        return;
+      }
       const stream = await navigator.mediaDevices.getUserMedia({
         video: {facingMode: 'user', width: {ideal: 960}, height: {ideal: 720}}, audio: false,
       });
@@ -61,19 +97,46 @@ export function createVideoChat(container, {
       note.textContent = '无法开启摄像头，请检查设备和权限。';
     }
   }
-  const playing = new Set();
+  const playing = new Map();
   let turns = [], turnId = '', responseId = '', phase = 'idle', answering = false;
-  let sampleContext, sampleSource, sampleController;
+  let sampleContext, sampleSource, sampleController, playbackGain, sampleGain;
+  let usbSample = false, usbPlayback;
+  let volume = .8;
   let sampleUrls = {};
   const samples = new Map();
+  const samplePlaying = () => Boolean(sampleSource || usbSample);
+  function setVolume(value) {
+    if (typeof value !== 'number' || Number.isNaN(value)) return;
+    volume = Math.max(0, Math.min(1, value));
+    updateGain(playbackGain, context);
+    updateGain(sampleGain, sampleContext);
+  }
+  function updateGain(node, audioContext) {
+    const gain = node?.gain;
+    if (gain?.setTargetAtTime) gain.setTargetAtTime(volume, audioContext.currentTime, .01);
+    else if (gain) gain.value = volume;
+  }
+  function createOutputGain(audioContext) {
+    const node = audioContext.createGain?.();
+    if (node) {
+      node.gain.value = volume;
+      node.connect(audioContext.destination);
+    }
+    return node;
+  }
+  setVolume(initialVolume);
   function prepareSampleContext() {
-    sampleContext ||= new AudioContext();
+    if (!sampleContext) {
+      sampleContext = new AudioContext();
+      sampleGain = createOutputGain(sampleContext);
+    }
     return sampleContext.resume();
   }
   function stopSample() {
     const hadSample = Boolean(sampleController);
     sampleController?.abort();
     sampleController = null;
+    usbSample = false;
     if (sampleSource) {
       sampleSource.onended = null;
       sampleSource.stop();
@@ -82,6 +145,10 @@ export function createVideoChat(container, {
     sampleButton.textContent = '试听';
     if (hadSample) onSampleChange?.(false);
   }
+  function closeSampleContext() {
+    sampleContext?.close().catch(() => {});
+    sampleContext = sampleGain = null;
+  }
   async function audition(voice) {
     stopSample();
     const request = new AbortController();
@@ -89,14 +156,17 @@ export function createVideoChat(container, {
     onSampleChange?.(true);
     sampleButton.textContent = '停止试听';
     try {
-      await prepareSampleContext();
+      if (mediaBlocked()) throw new Error();
+      const robot = usingRobot();
+      if (!robot) await prepareSampleContext();
       let clip = samples.get(voice);
       if (!clip) {
         const url = sampleUrls[voice];
         const result = await fetch(url || '/api/classroom/voice-preview?' + new URLSearchParams({voice}),
           {method: url ? 'GET' : 'POST', signal: request.signal});
         if (!result.ok) throw new Error();
-        clip = await sampleContext.decodeAudioData(await result.arrayBuffer());
+        const audio = await result.arrayBuffer();
+        clip = robot ? await decodeUsbAudio(audio) : await sampleContext.decodeAudioData(audio);
       }
       if (request.signal.aborted) return;
       samples.set(voice, clip);
@@ -104,9 +174,15 @@ export function createVideoChat(container, {
       if (responseId || phase === 'speaking') {
         responseId = ''; answering = false; phase = 'listening'; publish();
       }
+      if (robot) {
+        usbSample = true;
+        await usbMedia.play(clip, robotVolume, request.signal);
+        if (sampleController === request) stopSample();
+        return;
+      }
       sampleSource = sampleContext.createBufferSource();
       sampleSource.buffer = clip;
-      sampleSource.connect(sampleContext.destination);
+      sampleSource.connect(sampleGain ?? sampleContext.destination);
       sampleSource.onended = () => {
         sampleSource = sampleController = null;
         sampleButton.textContent = '试听';
@@ -126,7 +202,13 @@ export function createVideoChat(container, {
     onChange({phase: visiblePhase, text: turn?.cat || '', turnId, turns: turns.map(({id,user,cat}) => ({id,user,cat}))});
   }
   function clearPlayback() {
-    for (const source of playing) {
+    if (usbPlayback) {
+      usbPlayback.controller.abort();
+      usbPlayback.release();
+      usbMedia.stopOutput?.()?.catch(() => {});
+    }
+    usbPlayback = null;
+    for (const source of playing.keys()) {
       source.onended = null;
       source.stop();
     }
@@ -134,27 +216,32 @@ export function createVideoChat(container, {
     nextTime = 0;
   }
   function controls() {
-    callButton.disabled = !active && (!ready || savingVoice);
+    const allowed = !mediaBlocked() && (!canStart || Boolean(canStart()));
+    callButton.disabled = !active && (!ready || savingVoice || !allowed);
+    if (cameraButton) cameraButton.disabled = !active && !allowed;
     callButton.textContent = active ? (autoMic ? '结束实时对话' : '挂断') : (autoMic ? '开启实时对话' : '开始视频通话');
     callButton.setAttribute('aria-pressed', String(active));
     if (autoMic) micButton.hidden = !active;
     micButton.disabled = !active || phase === 'connecting';
     micButton.setAttribute('aria-pressed', String(Boolean(microphone)));
-    micButton.querySelector('.mic-label').textContent = requestingMic ? '取消开麦' : microphone ? '静音麦克风' : '打开麦克风';
+    const micLabel = usingRobot() ? '机器人麦克风' : '麦克风';
+    micButton.querySelector('.mic-label').textContent = requestingMic ? '取消开麦' : (microphone ? '静音' : '打开') + micLabel;
     voicePicker.disabled = (!onSelectVoice && !ready && !Object.keys(sampleUrls).length) || phase === 'connecting'
       || savingVoice || changingVoice || voicePicker.options.length < 2;
-    sampleButton.disabled = savingVoice || (!ready && !sampleUrls[voicePicker.value]) || phase === 'connecting' || changingVoice;
+    sampleButton.disabled = mediaBlocked() || savingVoice || (!ready && !sampleUrls[voicePicker.value]) || phase === 'connecting' || changingVoice;
   }
   function releaseMicrophone() {
     micRequest++;
     requestingMic = false;
-    microphone?.getTracks().forEach(track => track.stop());
+    microphone?.getTracks?.().forEach(track => track.stop());
+    microphone?.abort?.();
     microphone = null;
     if (worklet) worklet.port.onmessage = null;
     inputSource?.disconnect();
     worklet?.disconnect();
     monitor?.disconnect();
     inputSource = worklet = monitor = null;
+    onMicLevel?.(0, {active: false});
   }
   function stop() {
     epoch++;
@@ -169,7 +256,7 @@ export function createVideoChat(container, {
     socket?.close();
     socket = null;
     context?.close().catch(() => {});
-    context = null;
+    context = playbackGain = null;
     voicePicker.value = selectedVoice || defaultVoice;
     controls();
     publish();
@@ -178,24 +265,66 @@ export function createVideoChat(container, {
     stop();
     note.textContent = message;
   }
+  function finishUsbPlayback() {
+    const output = usbPlayback;
+    if (answering || !output?.drained || output.finishing) return;
+    function finished(err) {
+      if (usbPlayback !== output) return;
+      output.release();
+      usbPlayback = null;
+      phase = 'listening';
+      if (err) note.textContent = '机器人扬声器不可用 · ' + err.message;
+      publish();
+    }
+    if (usbMedia.buffered && output.sent) {
+      output.finishing = true;
+      usbMedia.drainOutput(output.controller.signal).then(() => finished(), finished);
+    } else finished();
+  }
   function play(base64) {
     const bytes = Uint8Array.from(atob(base64), c => c.charCodeAt(0));
-    if (!bytes.length || bytes.length % 2) return;
+    if (!bytes.length || bytes.length % 2) return false;
+    if (usingRobot()) {
+      const pcm = realtimeUsbPcm(bytes);
+      if (!pcm.length) return false;
+      const output = usbPlayback ||= {
+        controller: new AbortController(), tail: Promise.resolve(), release: usbMedia.holdOutput(),
+      };
+      output.drained = false;
+      const {signal} = output.controller;
+      const task = output.tail = output.tail.then(async () => {
+        const sent = await usbMedia.play(pcm, robotVolume, signal, {streaming: true});
+        output.sent ||= sent;
+      });
+      task.then(() => {
+        if (usbPlayback !== output || output.tail !== task) return;
+        output.drained = true;
+        finishUsbPlayback();
+      }, err => {
+        if (usbPlayback !== output) return;
+        clearPlayback();
+        phase = 'listening'; answering = false; responseId = '';
+        note.textContent = '机器人扬声器不可用 · ' + err.message;
+        publish();
+      });
+      return true;
+    }
     const data = new DataView(bytes.buffer);
     const buffer = context.createBuffer(1, bytes.length / 2, 24000);
     const ch = buffer.getChannelData(0);
     for (let i = 0; i < ch.length; i++) ch[i] = data.getInt16(i * 2, true) / 32768;
     const source = context.createBufferSource();
     source.buffer = buffer;
-    source.connect(context.destination);
-    playing.add(source);
+    source.connect(playbackGain ?? context.destination);
     const when = Math.max(context.currentTime + .015, nextTime);
     nextTime = when + buffer.duration;
+    playing.set(source, {when, end: nextTime, rms: pcmRms(bytes)});
     source.onended = () => {
       playing.delete(source);
       if (!playing.size && !answering && active) { phase = 'listening'; publish(); }
     };
     source.start(when);
+    return true;
   }
   function receive(event) {
     const kind = event.type;
@@ -204,6 +333,7 @@ export function createVideoChat(container, {
       phase = 'listening';
       note.textContent = '已接通。打开麦克风就可以和小猫说话。';
       if (startOptions.scene !== scene) send('session.scene', {scene});
+      if (ownerOnlyMode !== null && startOptions.owner_only !== ownerOnlyMode) send('session.owner_only', {enabled: ownerOnlyMode});
       if (startOptions.share_camera !== Boolean(camera)) send('camera.set', {enabled: Boolean(camera)});
       if (contextDirty) send('session.refresh_context');
       contextDirty = false;
@@ -223,12 +353,21 @@ export function createVideoChat(container, {
       onCameraChanged?.(event);
     } else if (kind === 'session.scene') {
       onSceneChanged?.(event);
+    } else if (kind === 'session.owner_only') {
+      onOwnerOnlyChanged?.(event);
     } else if (kind === 'voiceprint.identified') {
       onVoiceprintIdentified?.(event);
     } else if (kind === 'voiceprint.blocked') {
       onVoiceprintBlocked?.(event);
     } else if (kind === 'embodied.update') {
       onEmbodiedUpdate?.(event);
+    } else if (kind === 'playback.interrupt') {
+      clearPlayback();
+      answering = false;
+      responseId = '';
+      phase = 'listening';
+      note.textContent = '已停播，继续听你说。';
+      onPlaybackInterrupt?.();
     } else if (kind === 'input_audio_buffer.speech_started') {
       clearPlayback();
       answering = false;
@@ -254,9 +393,8 @@ export function createVideoChat(container, {
       const row = turns.find(t => t.id === turnId);
       if (!row) return;
       if (kind === 'response.audio.delta') {
-        if (sampleSource) return;
-        play(event.delta);
-        phase = 'speaking';
+        if (samplePlaying()) return;
+        if (play(event.delta)) phase = 'speaking';
       } else if (kind.startsWith('response.audio_transcript.')) {
         row.spoken = event.transcript ?? ((row.spoken || '') + (event.delta || ''));
         row.cat = row.spoken;
@@ -268,7 +406,8 @@ export function createVideoChat(container, {
       } else if (kind === 'response.done') {
         answering = false;
         responseId = '';
-        if (!playing.size) phase = 'listening';
+        finishUsbPlayback();
+        if (!playing.size && !usbPlayback) phase = 'listening';
       }
     } else return;
     publish();
@@ -297,11 +436,21 @@ export function createVideoChat(container, {
     }
     controls();
   }
+  function audioPacket(bytes, robotMic) {
+    let ref = 0;
+    if (robotMic) ref = usbMedia.playbackReference?.() ?? 0;
+    else for (const {when, end, rms} of playing.values()) {
+      if (when <= context.currentTime + .02 && end >= context.currentTime - .04)
+        ref = Math.max(ref, rms * volume);
+    }
+    return {pcm16_b64: toBase64(bytes), playback_active: robotMic
+      ? Boolean(usbPlayback || usbMedia.playing) : playing.size > 0, robot_mic: robotMic, ref_rms: ref};
+  }
   function attachMicrophone(stream) {
     microphone = stream;
     const request = micRequest, ws = socket;
     inputSource = context.createMediaStreamSource(stream);
-    worklet = new AudioWorkletNode(context, 'pcm-16k');
+    worklet = new AudioWorkletNode(context, 'pcm-16k', {processorOptions: {chunkSamples: 320}});
     monitor = context.createGain();
     monitor.gain.value = 0;
     inputSource.connect(worklet).connect(monitor).connect(context.destination);
@@ -323,9 +472,14 @@ export function createVideoChat(container, {
       } finally { encoding = false; }
     }
     worklet.port.onmessage = ({data}) => {
-      if (sampleSource || announcementPlaying || request !== micRequest || phase === 'connecting' || ws.readyState !== WebSocket.OPEN) return;
+      if (sampleSource || announcementPlaying || request !== micRequest || phase === 'connecting' || ws.readyState !== WebSocket.OPEN) {
+        onMicLevel?.(0, {active: true, paused: true, source: 'browser'});
+        return;
+      }
       if (ws.bufferedAmount > 512000) return fail('网络传输太慢，请重新连接。');
-      ws.send(JSON.stringify({type: 'audio.append', pcm16_b64: toBase64(new Uint8Array(data))}));
+      const bytes = new Uint8Array(data);
+      onMicLevel?.(pcmMeterLevel(bytes), {active: true, paused: false, source: 'browser'});
+      ws.send(JSON.stringify({type: 'audio.append', ...audioPacket(bytes, false)}));
       sendFrame();
     };
     for (const track of stream.getAudioTracks()) track.onended = () => {
@@ -352,6 +506,28 @@ export function createVideoChat(container, {
     note.textContent = '正在打开麦克风…';
     controls();
     try {
+      if (usingRobot()) {
+        const controller = microphone = new AbortController();
+        const ws = socket;
+        send('microphone.set', {enabled: true});
+        usbMedia.microphone(controller.signal, bytes => {
+          if (samplePlaying() || announcementPlaying || ws.readyState !== WebSocket.OPEN) {
+            onMicLevel?.(0, {active: true, paused: true, source: 'robot'});
+            return;
+          }
+          if (ws.bufferedAmount > 512000) return fail('网络传输太慢，请重新连接。');
+          onMicLevel?.(pcmMeterLevel(bytes), {active: true, paused: false, source: 'robot'});
+          send('audio.append', audioPacket(bytes, true));
+        }).catch(err => {
+          if (request === micRequest) muteVideoMic('机器人麦克风不可用 · ' + err.message);
+        });
+        requestingMic = false;
+        note.textContent = usbMedia.fullDuplex ? '机器人麦克风已打开，可以在回复时打断。'
+          : '机器人麦克风已打开，回复播放时自动暂停拾音。';
+        controls(); publish();
+        return;
+      }
+      if (mediaBlocked()) throw new Error();
       const captured = await navigator.mediaDevices.getUserMedia({audio: audioConstraints, video: false});
       if (request !== micRequest) { captured.getTracks().forEach(t => t.stop()); return; }
       attachMicrophone(captured);
@@ -365,7 +541,7 @@ export function createVideoChat(container, {
   }
 
   async function start() {
-    if (active || !ready) return;
+    if (active || !ready || mediaBlocked() || (canStart && !canStart())) return;
     beforeStart?.();
     stopSample();
     const token = ++epoch;
@@ -375,11 +551,14 @@ export function createVideoChat(container, {
     controls(); publish();
     note.textContent = '正在连接千问…';
     try {
-      context = new AudioContext();
-      await context.resume();
-      if (token !== epoch) return;
-      await context.audioWorklet.addModule(new URL('./pcm-worklet.js', import.meta.url));
-      if (token !== epoch) return;
+      if (!usingRobot()) {
+        context = new AudioContext();
+        playbackGain = createOutputGain(context);
+        await context.resume();
+        if (token !== epoch) return;
+        await context.audioWorklet.addModule(new URL('./pcm-worklet.js', import.meta.url));
+        if (token !== epoch) return;
+      }
       if (startWithCamera && !camera) {
         await setCamera(true);
         if (token !== epoch) return;
@@ -390,7 +569,8 @@ export function createVideoChat(container, {
       ws.onopen = () => {
         if (token !== epoch) return;
         startOptions = {type: 'session.start', confirm_self: true, share_camera: Boolean(camera), scene,
-          voice: selectedVoice || defaultVoice};
+          voice: selectedVoice || defaultVoice, privacy_preflight: true};
+        if (typeof ownerOnlyMode === 'boolean') startOptions.owner_only = ownerOnlyMode;
         ws.send(JSON.stringify(startOptions));
       };
       ws.onmessage = e => { if (token === epoch) receive(JSON.parse(e.data)); };
@@ -431,11 +611,24 @@ export function createVideoChat(container, {
   window.addEventListener('focus', () => { if (!active) refresh(); });
   return {
     open() { open = true; return configure(); },
-    refresh, stopSample, setCamera, setVoice,
+    refresh, stopSample, setCamera, setVoice, syncControls: controls,
+    setVolume, getVolume() { return volume; },
+    resetMedia(message) {
+      const hadMedia = active || cameraWanted || Boolean(sampleController);
+      stop();
+      closeSampleContext();
+      samples.clear();
+      cameraControls();
+      if (hadMedia || mediaBlocked()) note.textContent = message;
+    },
     setAnnouncementPlaying(playing) { announcementPlaying = playing; },
     setScene(value) {
       scene = value;
       send('session.scene', {scene});
+    },
+    setOwnerOnly(value) {
+      ownerOnlyMode = Boolean(value);
+      send('session.owner_only', {enabled: ownerOnlyMode});
     },
     refreshContext() {
       if (active && phase === 'connecting') contextDirty = true;
@@ -448,6 +641,6 @@ export function createVideoChat(container, {
       const request = micRequest;
       return () => { if (token === epoch && request === micRequest) toggleVideoMic(); };
     },
-    close() { open = false; stop(); turns = []; turnId = ''; sampleContext?.close().catch(() => {}); sampleContext = null; },
+    close() { open = false; stop(); turns = []; turnId = ''; closeSampleContext(); },
   };
 }

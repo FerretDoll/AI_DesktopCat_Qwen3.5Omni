@@ -2,6 +2,7 @@
 import asyncio
 import json
 import logging
+import os
 from pathlib import Path
 
 import serial
@@ -12,6 +13,7 @@ from desktopcat.usb import Device, screen_pixels, usb_ports
 
 ROOT = Path(__file__).resolve().parent
 device = Device()
+DETECT_LOCK = web.AppKey('usb_detect_lock', asyncio.Lock)
 
 
 @web.middleware
@@ -23,7 +25,10 @@ async def errors(request, handler):
     if request.host not in {'127.0.0.1:8081', 'localhost:8081'}:
         return web.json_response({'error': '请通过本机地址访问'}, status=403)
     try:
-        return await handler(request)
+        response = await handler(request)
+        if request.path in {'/', '/embodied'} or request.path.startswith('/static/'):
+            response.headers.setdefault('Cache-Control', 'no-cache')
+        return response
     except (RuntimeError, ValueError, TimeoutError, serial.SerialException, ImportError, OSError) as exc:
         return web.json_response({'error': str(exc)}, status=400)
 
@@ -36,7 +41,7 @@ async def ports(request):
 async def connect(request):
     data = await request.json()
     async with device.lock:
-        request.app[SERVICE].check_debug_access()
+        request.app[SERVICE].check_debug_access(data.get('tab_id'))
         status = await asyncio.to_thread(device.connect, str(data.get('port', '')))
         request.app[SERVICE].debug_tab = data.get('tab_id')
     return web.json_response(status)
@@ -51,7 +56,7 @@ async def disconnect(request):
         if payload.get('tab_id') and service.debug_tab != payload['tab_id']:
             return web.json_response({'ok': True})
         service.check_debug_access()
-        device.close()
+        await asyncio.to_thread(device.close)
         service.debug_tab = None
     return web.json_response({'ok': True})
 
@@ -65,7 +70,7 @@ async def command(request):
             raise ValueError(f'{key} 超出允许范围')
         return value
     binary = None
-    if action in {'STATUS', 'STOP', 'CENTER', 'CAMERA', 'MIC'}:
+    if action in {'STATUS', 'STOP', 'STOPAUDIO', 'CENTER', 'CAMERA', 'MIC', 'DRAIN'}:
         cmd = action
     elif action == 'SERVO':
         ch = number('channel', 0, 3)
@@ -82,11 +87,15 @@ async def command(request):
         binary = await asyncio.to_thread(screen_pixels, str(body.get('text', '你好，知学侠机器人')))
     else:
         raise ValueError('未知测试命令')
-    async with device.lock:
-        request.app[SERVICE].check_debug_access()
-        kind, data = await asyncio.to_thread(device.exchange, cmd, binary)
+    service = request.app[SERVICE]
+    epoch = request.headers.get('X-USB-Playback-Epoch')
+    kind, data = await device.request(cmd, binary, check=lambda: service.check_debug_access(body.get('tab_id')),
+                                      playback_epoch=int(epoch) if epoch is not None else body.get('playback_epoch'))
+    if (action == 'MIC' and kind != 'PCM') or (action == 'CAMERA' and kind != 'JPEG'):
+        raise RuntimeError('设备未返回有效的媒体数据')
     if kind in {'JPEG', 'PCM'}:
-        return web.Response(body=data, content_type='image/jpeg' if kind == 'JPEG' else 'application/octet-stream')
+        return web.Response(body=data, content_type='image/jpeg' if kind == 'JPEG' else 'application/octet-stream',
+                            headers={'Cache-Control': 'no-store'})
     text = data.decode()
     return web.json_response({'confirmed': True, 'result': json.loads(text) if text.startswith('{') else text})
 
@@ -95,16 +104,21 @@ async def play(request):
     pcm = await request.read()
     if not pcm or len(pcm) > 3200 or len(pcm) % 2:
         raise ValueError('音频块长度无效')
-    async with device.lock:
-        request.app[SERVICE].check_debug_access()
-        await asyncio.to_thread(device.exchange, f'PLAY {len(pcm)}', pcm)
+    service = request.app[SERVICE]
+    epoch = request.headers.get('X-USB-Playback-Epoch')
+    kind, _ = await device.request(f'PLAY {len(pcm)}', pcm,
+                                   playback_epoch=int(epoch) if epoch is not None else None,
+                                   check=lambda: service.check_debug_access(request.headers.get('X-USB-Tab')
+                                                                             or request.query.get('tab_id')))
+    if kind != 'OK':
+        raise RuntimeError('未收到扬声器播放确认')
     return web.json_response({'confirmed': True})
 
 
 async def detect(request):
     jpeg = await request.read()
-    async with device.lock:
-        request.app[SERVICE].check_debug_access()
+    request.app[SERVICE].check_debug_access(request.query.get('tab_id'))
+    async with request.app[DETECT_LOCK]:
         points = await asyncio.to_thread(device.detect, jpeg)
     return web.json_response({'points': points})
 
@@ -121,17 +135,27 @@ async def hardware_status(request):
             if isinstance(raw, str) and raw:
                 port_name = raw
                 break
+        # PySerial can still report is_open after a cable is physically removed.
+        if isinstance(serial_port, serial.Serial) and port_name:
+            present = (Path(port_name).exists() if os.name == 'posix'
+                       else any(p.device == port_name for p in await asyncio.to_thread(usb_ports)))
+            if not present:
+                connected, port_name = False, None
     service = request.app[SERVICE]
     owner = service.debug_tab if isinstance(service.debug_tab, str) and service.debug_tab else None
     if owner is None:
         fallback = getattr(service, 'debug_owner_tab_id', None)
         if isinstance(fallback, str) and fallback:
             owner = fallback
-    return web.json_response({
+    status = {
         'connected': connected,
         'owned_by_tab': bool(connected and tab_id and owner == tab_id),
         'port': port_name,
-    })
+    }
+    if connected and device.buffered_media:
+        status['buffered_media'] = True
+        status['full_duplex'] = device.full_duplex
+    return web.json_response(status)
 
 
 async def index(request):
@@ -147,11 +171,21 @@ async def print_source(request):
                             headers={'Content-Disposition': 'attachment; filename="3Dprint.3mf"'})
 
 
+async def startup(app):
+    device.loop = asyncio.get_running_loop()
+    device.check_background_access = app[SERVICE].check_debug_access
+
+
 async def cleanup(app):
     async with device.lock:
-        device.close()
-        if device.tracker:
-            device.tracker.close()
+        await asyncio.to_thread(device.close)
+
+    def close_tracker():
+        with device.detect_lock:
+            if device.tracker:
+                device.tracker.close()
+                device.tracker = None
+    await asyncio.to_thread(close_tracker)
 
 
 def create_app(*, settings_file=None, memory_db=None):
@@ -159,6 +193,7 @@ def create_app(*, settings_file=None, memory_db=None):
 
     app = web.Application(middlewares=[errors], client_max_size=2_000_000)
     app[SERVICE] = ClassroomService(device)
+    app[DETECT_LOCK] = asyncio.Lock()
     app.router.add_get('/', index)
     app.router.add_get('/embodied', index)
     app.router.add_get('/static/classroom.html', index)
@@ -179,6 +214,7 @@ def create_app(*, settings_file=None, memory_db=None):
     app.router.add_post('/api/play', play)
     app.router.add_post('/api/detect', detect)
     app.router.add_static('/static/', ROOT / 'web')
+    app.on_startup.append(startup)
     app.on_shutdown.append(app[SERVICE].shutdown)
     app.on_cleanup.append(cleanup)
     return app

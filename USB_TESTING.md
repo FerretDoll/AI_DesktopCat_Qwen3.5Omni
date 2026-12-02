@@ -17,6 +17,17 @@ Arduino IDE 选择：
 烧录后关闭串口监视器，避免占用串口。屏幕应显示 `USB TEST READY`。
 程序不会自动格式化 LittleFS；文件系统未就绪会显示异常。动画素材需要沿用仓库中的素材写入流程，单独烧录程序不会补齐动画。
 
+预编译产物位于 `build/usb/`。它沿用主 README 和当前源码的功放接线（BCLK GPIO6、LRCLK GPIO5、DIN GPIO1）。如果实机使用旧版共线接法，先按实际接线核对 `I2S_SPK_BCLK_PIN`、`I2S_SPK_LRCK_PIN` 和 `I2S_SPK_DIN_PIN`，再用对应参数编译；不要用默认产物覆盖不同接线的板子。USB 模式无论采用哪种接线，都先停 PDM，再启动 I²S 输出，等 DMA 播完后才恢复收音。
+
+本机只编译、不烧录的命令：
+
+```sh
+"/Applications/Arduino IDE.app/Contents/Resources/app/lib/backend/resources/arduino-cli" \
+  compile --fqbn esp32:esp32:XIAO_ESP32S3:USBMode=hwcdc,CDCOnBoot=default,PSRAM=opi,PartitionScheme=custom \
+  --build-property compiler.cpp.extra_flags=-DUSB_TEST_MODE=1 \
+  --output-dir build/usb upload_facial_expression/integrated
+```
+
 ## 2. 启动电脑测试台
 
 macOS 可以直接双击项目根目录的 `start_usb_test.command` 启动；首次使用会安装基础依赖。
@@ -40,8 +51,8 @@ Windows 激活命令为 `.venv\Scripts\activate`。
 
 1. 检查 PSRAM、摄像头、麦克风、音频输出、文件系统初始化结果。
 2. 摄像头：开始预览、观察方向和刷新、保存画面。
-3. 麦克风：测音量，录制 3 秒有效 PCM，先在电脑上回听。预览占用带宽时，收集 3 秒音频可能需要更久；录音不是连续实时流。
-4. 扬声器：短提示音，再播放刚才的录音到知学侠机器人。回放按小块传输，当前用于验声，可能存在块间间隙。
+3. 麦克风：在实时通话中同时打开机器人画面和麦克风。对着镜头移动并连续念一句话，检查画面仍刷新，收音没有丢字。
+4. 扬声器：播放短提示音，并在视频通话中让机器人回一段较长的语音。检查画面在播放期间持续更新、没有插帧断音，且麦克风在最后一段音频播完后才恢复。
 5. 屏幕：逐个点击五种纯色，显示中文文字，再播放已有表情素材。
 6. 舵机：分别小步移动左耳、右耳、转头、点头。目标范围为前三路 50–130°、点头 70–96°；显示的是指令目标而非实测角度。
 7. 每项观察后点击“我已确认正常”或“标记异常”，最后在「记录」标签内导出 JSON 报告。
@@ -77,6 +88,9 @@ python -m pip install -r requirements-usb-vision.txt
 ```sh
 python -m unittest discover -s tests -v
 node --test tests/test_firmware_motion.js tests/test_face_player.mjs tests/test_laptop_io.mjs
+node --test tests/test_usb_media.mjs tests/test_video_chat_gate.mjs
 ```
 
-USB 协议：请求为 `<id> <命令>\n`；应答为 `@USB <id> <类型> <字节数>\n` 加精确长度的二进制负载和一个换行。SCREEN 先等待 READY，再发送 240×284 的小端 RGB565；音频为 16 kHz、单声道、16-bit 小端 PCM。电脑端串行执行请求，避免图像、音频与日志混帧。
+USB 仍使用 `usb-test-1` 帧格式。旧固件可直接配合新后端使用，预览不会再被网页整段禁用，但旧固件的录音、取图、播音仍可能互相插队。具备 `buffered_media` 状态标记的新固件会后台缓存 PCM 和最新 JPEG，串口调度器在播放、录音、画面和控制之间保留轮转机会，`WAIT` 不占用串口等待。旧 `MIC` 与 `SCREEN` 命令仍可用，新后端会协商 `MIC POLL`、`DRAIN` 以及带分块确认的 `SCREEN STREAM`。
+
+默认独立引脚的 ESP32-S3 会报告 `full_duplex: true`，可在回复播音期间持续取麦和预览。打断发送优先级最高的 `STOPAUDIO`，丢弃待播缓冲并在短 DMA 尾部淡出。改接到共享引脚时仍为半双工。实机验收时，先在不同音量下只让机器人播音，确认不会自停，再在播音中开口，确认扬声器停下、句首仍可识别。已录入主人时，另用非主人声音验证不会打断。

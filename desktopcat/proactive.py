@@ -18,6 +18,7 @@ _NAME_PATTERNS = (
 _INTEREST_PATTERN = re.compile(r"(?:我)?(?:最)?喜欢\s*([^，,。！!？?\n；;]{1,24})")
 _NAME_TAIL = re.compile(r"(就行了|就可以了|就好了|就行|就可以|好了|吧|呀|啊|哦|呢|哈|了|的)+$")
 _INTEREST_TAIL = re.compile(r"(就行了|就可以了|呀|啊|哦|呢|吧|了|的)+$")
+_NON_INTRO = re.compile(r"[？?]|(?:什么|哪里|在哪|怎么|谁|吗|为何|何时|几岁|多少)|我叫你")
 
 
 def _now(now):
@@ -38,6 +39,8 @@ def _clean_interest(raw):
 
 def _parse_intro(text):
     source = "" if text is None else str(text).strip()
+    if _NON_INTRO.search(source):
+        return "", ""
     name = ""
     for pattern in _NAME_PATTERNS:
         match = pattern.search(source)
@@ -142,6 +145,8 @@ class ProactiveEngine:
         if not self.awaiting_intro:
             return {"handled": False, "name": "", "interest": "", "reply": ""}
         name, interest = _parse_intro(text)
+        if not (name or interest):
+            return {"handled": False, "name": "", "interest": "", "reply": ""}
         self.awaiting_intro = False
         return {
             "handled": True,

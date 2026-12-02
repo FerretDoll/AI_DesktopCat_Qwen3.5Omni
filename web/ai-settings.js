@@ -177,9 +177,12 @@ form.addEventListener('submit', async event => {
 });
 reload.onclick = load;
 
+export function loadSettings() {
+  if (!editors.size && !busy) load();
+}
+
 export function openSettings() {
-  if (dialog.open) return;
-  dialog.showModal();
+  if (!dialog.open) dialog.showModal?.();
   load();
 }
 

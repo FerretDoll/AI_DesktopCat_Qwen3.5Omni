@@ -5,18 +5,26 @@ to disk.
 """
 
 import io
+import hashlib
+import sqlite3
+import threading
+import time
 import wave
 
 import numpy as np
 
+from .identity_roles import name_key, role_fields
+
 SHORT_SPEECH = "说话时间太短，请对着麦克风说满 2 秒"
+MATCH_THRESHOLD = 0.60
 N_MELS = 26
 N_MFCC = 16
-MEL_MIN_HZ = 80.0
+MEL_MIN_HZ = 100.0
 MEL_MAX_HZ = 7600.0
 FRAME_S = 0.025
 HOP_S = 0.010
 MIN_VOICED_S = 0.25
+PRE_EMPHASIS = 0.95
 
 _FB_CACHE = {}
 _DCT_CACHE = {}
@@ -152,22 +160,31 @@ def extract_embedding(pcm16_bytes, sample_rate=16000) -> np.ndarray:
     if sample_rate < 8000:
         raise ValueError("sample_rate 过低")
     samples = _pcm_to_float(_as_bytes(pcm16_bytes))
+    # Strip microphone DC offset (common on ESP32 PDM mics) so silence frames
+    # never inflate frame energy or corrupt zero-crossing rate.
+    samples = samples - float(np.mean(samples))
     frame_len = int(round(FRAME_S * sample_rate))
     hop = int(round(HOP_S * sample_rate))
     if frame_len < 8 or hop < 1 or samples.size < frame_len:
         raise ValueError(SHORT_SPEECH)
 
     frames = _frame_view(samples, frame_len, hop)
+    frames -= frames.mean(axis=1, keepdims=True)
     energy = np.mean(frames * frames, axis=1)
-    peak = float(energy.max()) if energy.size else 0.0
-    threshold = max(1e-5, 0.06 * peak)
+    peak = float(np.percentile(energy, 95)) if energy.size >= 5 else (float(energy.max()) if energy.size else 0.0)
+    threshold = max(1e-5, 0.08 * peak)
     voiced = frames[energy >= threshold]
     voiced_s = voiced.shape[0] * hop / float(sample_rate)
     if voiced_s < MIN_VOICED_S:
         raise ValueError(SHORT_SPEECH)
 
+    # First-order pre-emphasis lifts vocal-tract formants above low-end rumble.
+    emph = np.empty_like(voiced)
+    emph[:, 0] = voiced[:, 0]
+    emph[:, 1:] = voiced[:, 1:] - PRE_EMPHASIS * voiced[:, :-1]
+
     window = np.hamming(frame_len).astype(np.float64)
-    power = np.abs(np.fft.rfft(voiced * window, axis=1)) ** 2
+    power = np.abs(np.fft.rfft(emph * window, axis=1)) ** 2
     bank = _mel_filterbank(sample_rate, frame_len)
     mel = np.maximum(power @ bank.T, 1e-10)
     # Log mel energy. The per-frame mean is an overall gain (and DCT-II C0);
@@ -177,12 +194,12 @@ def extract_embedding(pcm16_bytes, sample_rate=16000) -> np.ndarray:
     mfcc = log_mel @ _dct_matrix().T
 
     mfcc_mean = mfcc.mean(axis=0)
-    mfcc_std = mfcc.std(axis=0)
+    mfcc_std = mfcc.std(axis=0) * 0.45
     if mfcc.shape[0] >= 3:
         delta = (mfcc[2:] - mfcc[:-2]) * 0.5
-        delta_mean = delta.mean(axis=0)
+        delta_mean = delta.mean(axis=0) * 0.35
     elif mfcc.shape[0] == 2:
-        delta_mean = mfcc[1] - mfcc[0]
+        delta_mean = (mfcc[1] - mfcc[0]) * 0.35
     else:
         delta_mean = np.zeros(N_MFCC, dtype=np.float64)
 
@@ -200,17 +217,100 @@ def extract_embedding(pcm16_bytes, sample_rate=16000) -> np.ndarray:
 
 
 class VoiceprintEngine:
-    """In-memory speaker enroll, cosine identify, and study-mode owner gate."""
+    """Local speaker enroll, cosine identify, SQLite persistence, and study-mode owner gate."""
 
-    def __init__(self):
+    def __init__(self, db_path=None):
+        self._lock = threading.RLock()
+        self._db = None
         self._speakers = {}
         self._next_id = 1
+        if db_path is not None:
+            self._init_db(db_path)
+
+    def _init_db(self, db_path):
+        self._db = sqlite3.connect(str(db_path), timeout=10.0, check_same_thread=False)
+        self._db.row_factory = sqlite3.Row
+        with self._db:
+            self._db.execute("PRAGMA secure_delete=ON")
+            self._db.execute("""
+                CREATE TABLE IF NOT EXISTS enrolled_speakers (
+                    speaker_id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    is_owner INTEGER NOT NULL,
+                    samples INTEGER NOT NULL,
+                    embedding_blob BLOB NOT NULL,
+                    created_at REAL NOT NULL,
+                    role TEXT NOT NULL DEFAULT 'guest'
+                )
+            """)
+            if not any(row["name"] == "role" for row in self._db.execute("PRAGMA table_info(enrolled_speakers)")):
+                self._db.execute("ALTER TABLE enrolled_speakers ADD COLUMN role TEXT NOT NULL DEFAULT 'guest'")
+                self._db.execute("UPDATE enrolled_speakers SET role='owner' WHERE is_owner=1")
+            if not any(row["name"] == "templates_blob" for row in self._db.execute("PRAGMA table_info(enrolled_speakers)")):
+                self._db.execute("ALTER TABLE enrolled_speakers ADD COLUMN templates_blob BLOB")
+        self._load_from_db()
+
+    @staticmethod
+    def _decode_templates(embedding_blob, templates_blob=None):
+        templates = []
+        if templates_blob:
+            raw = bytes(templates_blob)
+            if len(raw) >= 50 * 8 and len(raw) % (50 * 8) == 0:
+                arr = np.frombuffer(raw, dtype="<f8").reshape(-1, 50)
+                templates = [vec.copy() for vec in arr]
+        if not templates and embedding_blob and len(embedding_blob) == 50 * 8:
+            templates = [np.frombuffer(bytes(embedding_blob), dtype="<f8").copy()]
+        return templates
+
+    @staticmethod
+    def _merge_templates(existing, new_vec, max_templates=4):
+        merged = [vec.copy() for vec in existing]
+        for idx, vec in enumerate(merged):
+            if float(np.dot(vec, new_vec)) >= 0.90:
+                merged[idx] = _l2_normalize(vec + new_vec)
+                return merged
+        merged.append(new_vec.copy())
+        return merged[-max_templates:]
+
+    def _load_from_db(self):
+        if self._db is None:
+            return
+        rows = self._db.execute(
+            "SELECT speaker_id, name, is_owner, samples, embedding_blob, created_at, role, templates_blob "
+            "FROM enrolled_speakers ORDER BY created_at, speaker_id"
+        ).fetchall()
+        max_num = 0
+        for row in rows:
+            blob = bytes(row["embedding_blob"])
+            if len(blob) != 50 * 8:
+                continue
+            vec = np.frombuffer(blob, dtype="<f8").copy()
+            templates = self._decode_templates(blob, row["templates_blob"])
+            sid = str(row["speaker_id"])
+            if sid.startswith("s") and sid[1:].isdigit():
+                max_num = max(max_num, int(sid[1:]))
+            self._speakers[sid] = {
+                "name": str(row["name"]),
+                **role_fields("owner" if row["is_owner"] else "family" if row["role"] == "family" else "guest"),
+                "samples": int(row["samples"]),
+                "embedding": vec,
+                "templates": templates,
+                "created_at": row["created_at"],
+            }
+        self._next_id = max(self._next_id, max_num + 1)
+
+    def close(self):
+        with self._lock:
+            if self._db is not None:
+                self._db.close()
+                self._db = None
 
     def _embed_clip(self, audio_bytes, sample_rate):
         pcm, rate = pcm_from_wav_or_raw(audio_bytes, sample_rate)
         return extract_embedding(pcm, rate)
 
-    def enroll(self, name: str, pcm_samples: list[bytes], *, is_owner: bool = False, sample_rate: int = 16000) -> dict:
+    def enroll(self, name: str, pcm_samples: list[bytes], *, is_owner: bool = False,
+               sample_rate: int = 16000, role=None) -> dict:
         if not isinstance(name, str) or not name.strip():
             raise ValueError("name 必须为非空字符串")
         if not pcm_samples:
@@ -218,49 +318,96 @@ class VoiceprintEngine:
         vectors = [self._embed_clip(clip, sample_rate) for clip in pcm_samples]
         embedding = _l2_normalize(np.mean(np.stack(vectors, axis=0), axis=0))
         name = name.strip()
-        has_owner = any(item["is_owner"] for item in self._speakers.values())
-        make_owner = bool(is_owner) or not has_owner
-        if make_owner:
-            for item in self._speakers.values():
-                item["is_owner"] = False
-        speaker_id = f"s{self._next_id}"
-        self._next_id += 1
-        self._speakers[speaker_id] = {
-            "name": name,
-            "is_owner": make_owner,
-            "samples": len(pcm_samples),
-            "embedding": embedding,
-        }
+        with self._lock:
+            best_id, similarity = self._best_match(embedding, self._speakers)
+            matched_id = best_id if similarity >= MATCH_THRESHOLD else None
+            named = next((sid for sid, item in self._speakers.items()
+                          if name_key(item["name"]) == name_key(name)), None)
+            if matched_id and named and matched_id != named:
+                raise ValueError("该称呼已属于另一份声纹，请换个称呼")
+            speaker_id = matched_id or named or f"s{self._next_id}"
+            previous = self._speakers.get(speaker_id)
+            has_owner = any(item["is_owner"] for item in self._speakers.values())
+            if role is None:
+                role = "owner" if is_owner else previous["role"] if previous else "guest" if has_owner else "owner"
+            fields = role_fields(role)
+            created_at = previous["created_at"] if previous else time.time()
+            if previous and matched_id:
+                templates = self._merge_templates(previous.get("templates") or [previous["embedding"]], embedding)
+                embedding = _l2_normalize(embedding + previous["embedding"])
+            elif previous and named and fields["is_owner"]:
+                # Same owner re-enrolling on a different microphone (e.g. laptop vs robot PDM):
+                # keep both device templates so either microphone matches cleanly.
+                templates = self._merge_templates(previous.get("templates") or [previous["embedding"]], embedding)
+            else:
+                templates = [embedding.copy()]
+            if self._db is not None:
+                blob = np.ascontiguousarray(embedding, dtype="<f8").tobytes()
+                tpl_blob = np.ascontiguousarray(np.stack(templates, axis=0), dtype="<f8").tobytes()
+                with self._db:
+                    if fields["is_owner"]:
+                        self._db.execute("UPDATE enrolled_speakers SET is_owner=0, role='guest' WHERE is_owner=1")
+                    self._db.execute(
+                        "INSERT INTO enrolled_speakers(speaker_id, name, is_owner, samples, embedding_blob, created_at, role, templates_blob) "
+                        "VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(speaker_id) DO UPDATE SET name=excluded.name, "
+                        "is_owner=excluded.is_owner, samples=excluded.samples, embedding_blob=excluded.embedding_blob, "
+                        "role=excluded.role, templates_blob=excluded.templates_blob",
+                        (speaker_id, name, int(fields["is_owner"]), len(pcm_samples), blob, created_at, role, tpl_blob),
+                    )
+            if fields["is_owner"]:
+                for item in self._speakers.values():
+                    if item["is_owner"]:
+                        item.update(role_fields("guest"))
+            if not previous:
+                self._next_id += 1
+            self._speakers[speaker_id] = {
+                "name": name, **fields, "samples": len(pcm_samples),
+                "embedding": embedding, "templates": templates, "created_at": created_at,
+            }
         return {
             "ok": True,
             "speaker_id": speaker_id,
             "name": name,
-            "is_owner": make_owner,
+            **fields,
             "samples": len(pcm_samples),
+            "updated": previous is not None,
+            "matched_by": "biometric" if matched_id else "name" if named else None,
         }
 
-    def identify(self, pcm_bytes: bytes, *, sample_rate: int = 16000, threshold: float = 0.78) -> dict:
+    @staticmethod
+    def _best_match(probe, speakers):
+        def score(item):
+            templates = item.get("templates") or [item["embedding"]]
+            return max(float(np.dot(probe, vec)) for vec in templates)
+        return max(((sid, score(item)) for sid, item in speakers.items()),
+                   key=lambda match: match[1], default=("", -1.0))
+
+    def profile_id(self, speaker_id):
+        with self._lock:
+            item = self._speakers.get(speaker_id)
+            if item is None:
+                return None
+            # IDs like s1 can be reused after deletion and restart. Scope memories to the enrollment.
+            token = hashlib.sha256(f'{speaker_id}:{item["created_at"]}'.encode()).hexdigest()[:16]
+            return "voice_" + token.translate(str.maketrans("0123456789", "ghijklmnop"))
+
+    def identify(self, pcm_bytes: bytes, *, sample_rate: int = 16000, threshold: float = MATCH_THRESHOLD) -> dict:
         # Enrollment may change on the HTTP loop while a live worker computes MFCCs.
-        speakers = {sid: item.copy() for sid, item in self._speakers.copy().items()}
+        with self._lock:
+            speakers = {sid: item.copy() for sid, item in self._speakers.items()}
         has_owner = any(item["is_owner"] for item in speakers.values())
         unknown = {
             "recognized": False,
             "speaker_id": "",
             "name": "陌生声音",
-            "is_owner": False,
+            **role_fields(),
             "similarity": 0.0,
             "has_owner": has_owner,
         }
         if not speakers:
             return unknown
         probe = self._embed_clip(pcm_bytes, sample_rate)
-        best_id = ""
-        best_score = -1.0
-        for speaker_id, item in speakers.items():
-            score = float(np.dot(probe, item["embedding"]))
-            if score > best_score:
-                best_id = speaker_id
-                best_score = score
+        best_id, best_score = self._best_match(probe, speakers)
         best = speakers[best_id]
         recognized = best_score >= float(threshold)
         if not recognized:
@@ -270,13 +417,13 @@ class VoiceprintEngine:
             "recognized": True,
             "speaker_id": best_id,
             "name": best["name"],
-            "is_owner": bool(best["is_owner"]),
+            **role_fields(best["role"]),
             "similarity": best_score,
             "has_owner": has_owner,
         }
 
     def check_study_gate(self, pcm_bytes: bytes, *, study_mode: bool, sample_rate: int = 16000,
-                         threshold: float = 0.78) -> dict:
+                         threshold: float = MATCH_THRESHOLD) -> dict:
         heard = self.identify(pcm_bytes, sample_rate=sample_rate, threshold=threshold)
         if not study_mode or not heard["has_owner"]:
             return {**heard, "allowed": True}
@@ -290,22 +437,41 @@ class VoiceprintEngine:
         }
 
     def list_speakers(self) -> list[dict]:
-        return [
-            {
-                "speaker_id": speaker_id,
-                "name": item["name"],
-                "is_owner": bool(item["is_owner"]),
-                "samples": int(item["samples"]),
-            }
-            for speaker_id, item in self._speakers.items()
-        ]
+        with self._lock:
+            return [
+                {
+                    "speaker_id": speaker_id,
+                    "name": item["name"],
+                    **role_fields(item["role"]),
+                    "samples": int(item["samples"]),
+                }
+                for speaker_id, item in self._speakers.items()
+            ]
+
+    def rename_owner(self, name):
+        with self._lock:
+            owners = [item for item in self._speakers.values() if item['is_owner']]
+            if not any(item['name'] != name for item in owners):
+                return
+            if self._db is not None:
+                with self._db:
+                    self._db.execute('UPDATE enrolled_speakers SET name=? WHERE is_owner=1', (name,))
+            for owner in owners:
+                owner['name'] = name
 
     def delete_speaker(self, speaker_id=None) -> dict:
-        if speaker_id is None:
-            removed = len(self._speakers)
-            self._speakers.clear()
-            return {"ok": True, "removed": removed}
-        if speaker_id not in self._speakers:
-            return {"ok": False, "removed": 0}
-        del self._speakers[speaker_id]
-        return {"ok": True, "removed": 1}
+        with self._lock:
+            if speaker_id is None:
+                removed = len(self._speakers)
+                self._speakers.clear()
+                if self._db is not None:
+                    with self._db:
+                        self._db.execute("DELETE FROM enrolled_speakers")
+                return {"ok": True, "removed": removed}
+            if speaker_id not in self._speakers:
+                return {"ok": False, "removed": 0}
+            del self._speakers[speaker_id]
+            if self._db is not None:
+                with self._db:
+                    self._db.execute("DELETE FROM enrolled_speakers WHERE speaker_id=?", (speaker_id,))
+            return {"ok": True, "removed": 1}

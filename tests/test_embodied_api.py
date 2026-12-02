@@ -1,11 +1,13 @@
 """End-to-end HTTP tests for the Embodied AI & MCP endpoints."""
 
+import asyncio
 import base64
 import json
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from threading import Event
 from unittest.mock import Mock, patch
 
 import cv2
@@ -13,8 +15,8 @@ import numpy as np
 from aiohttp.test_utils import AioHTTPTestCase
 
 import usb_test_server
-from desktopcat.embodied import EMBODIED, EmbodiedService
-from tests.test_face_identity import texture
+from desktopcat.embodied import EMBODIED, EmbodiedService, _decode_jpeg
+from tests.test_face_identity import jpeg_of, texture
 from tests.test_voiceprint import synth_voice, wav_bytes
 
 
@@ -31,7 +33,9 @@ def _make_aruco_jpeg(marker_id: int) -> bytes:
 
 class EmbodiedApiTests(AioHTTPTestCase):
     async def get_application(self):
-        app = usb_test_server.create_app(memory_db=":memory:")
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        self.db_path = str(Path(tmp) / "memory.db")
+        app = usb_test_server.create_app(memory_db=self.db_path)
         self.service = app[EMBODIED]
         self.service.agent.api_key = ""
         return app
@@ -45,6 +49,125 @@ class EmbodiedApiTests(AioHTTPTestCase):
         self.assertEqual(response.status, status, data)
         return data
 
+    async def test_profile_routes_validate_and_persist_persona_and_preferences(self):
+        initial = await self.api("GET", "profile")
+        self.assertEqual(set(initial), {"profile", "persona", "active_user", "face_users", "speakers", "memory"})
+        self.assertEqual(initial["profile"]["options"]["volume"]["max"], 100)
+        self.assertEqual((initial["active_user"]["user_id"], initial["active_user"]["name"]), ("guest", "访客"))
+        changes = {"configured": True, "persona_id": 1, "age_group": "3-5", "volume": 35}
+        posted = await self.api("POST", "profile", json=changes)
+        self.assertEqual(posted["persona"]["id"], 1)
+        for key, value in changes.items():
+            self.assertEqual(posted["profile"][key], value)
+        patched = await self.api("PATCH", "profile", json={"persona_id": 2, "age_group": "18+"})
+        self.assertEqual((patched["persona"]["id"], patched["profile"]["age_group"], patched["profile"]["volume"]),
+                         (2, "18+", 35))
+        for invalid in ({"volume": True}, {"max_reply_chars": 801}, {"persona_id": 4}, {"age_group": []},
+                        {"owner_only_voice": 1}, {"configured": "yes"}, {"unexpected": 1},
+                        {"custom_persona_note": "手机号是13812345678"}):
+            with self.subTest(invalid=invalid):
+                await self.api("PATCH", "profile", json={"volume": 42, **invalid}, status=400)
+        self.assertEqual(await self.api("GET", "profile"), patched)
+        state = await self.api("GET", "state")
+        self.assertEqual({key: state[key] for key in patched}, patched)
+        restarted = EmbodiedService(None, memory_db=self.db_path)
+        try:
+            self.assertEqual(restarted.state_snapshot()["profile"], patched["profile"])
+            self.assertEqual(restarted.state_snapshot()["persona"], patched["persona"])
+        finally:
+            restarted.close()
+
+    async def test_owner_name_sync_enrollment_promotion_settings_and_reset(self):
+        audio = {"audio_b64": base64.b64encode(wav_bytes(synth_voice(125))).decode()}
+        picture = base64.b64encode(jpeg_of(texture("left"))).decode()
+        other_picture = base64.b64encode(jpeg_of(texture("top"))).decode()
+
+        async def assert_synced(response, name, uid, *, face=True):
+            self.assertEqual(response["profile"]["owner_name"], name)
+            self.assertEqual((response["active_user"]["user_id"], response["active_user"]["name"]), (uid, name))
+            self.assertEqual(response["active_user"]["role"], "owner")
+            if face:
+                self.assertEqual(next(user["name"] for user in response["face_users"] if user["user_id"] == uid), name)
+            self.assertEqual(next(speaker["name"] for speaker in response["speakers"] if speaker["is_owner"]), name)
+            self.assertIn(("nickname", name), [(row["key"], row["value"]) for row in response["memory"]["core"]])
+            self.assertIn(name, (await self.api("GET", "insights?demo=0"))["how_robot_sees_owner"]["monologue"])
+            graph = await self.api("GET", "graph")
+            labels = {node["id"]: node["label"] for node in graph["nodes"]}
+            self.assertEqual((labels["user"], labels["core:nickname"]), (name, name))
+
+        voice = await self.api("POST", "voiceprint/enroll", json={"name": "小禾", "role": "owner", **audio})
+        voice_uid = self.service.voiceprint.profile_id(voice["speaker_id"])
+        await assert_synced(voice, "小禾", voice_uid, face=False)
+
+        with patch.object(self.service.face, "_largest_face", return_value=(0, 0, 100, 100)):
+            face = await self.api("POST", "face/enroll", json={"name": "小林", "role": "family", "images": [picture]})
+            await self.api("POST", "face/enroll", json={"name": "小雨", "role": "family", "images": [other_picture]})
+            uid = face["user_id"]
+            promoted = await self.api("PATCH", "face/users", json={"user_id": uid, "role": "owner"})
+            await assert_synced(promoted, "小林", uid)
+            face = await self.api("POST", "face/enroll", json={"name": "小宁", "role": "owner", "images": [picture]})
+        await assert_synced(face, "小宁", uid)
+        voice = await self.api("POST", "voiceprint/enroll", json={"name": "小竹", "role": "owner", **audio})
+        await assert_synced(voice, "小竹", uid)
+        patched = await self.api("PATCH", "profile", json={"owner_name": "小秋"})
+        await assert_synced(patched, "小秋", uid)
+        replied = await self.api("POST", "voice/chat", json={"text": "把主人名字改成小松", **audio})
+        self.assertIn("settings.update_profile", replied["tool_calls"])
+        self.assertEqual(replied["speaker"]["name"], "小松")
+        self.assertEqual(replied["active_user"]["name"], "小松")
+        self.assertEqual(replied["profile"]["owner_name"], "小松")
+        await assert_synced(await self.api("GET", "profile"), "小松", uid)
+
+        restarted = EmbodiedService(None, memory_db=self.db_path)
+        try:
+            self.assertEqual(restarted._profile_context(), await self.api("GET", "profile"))
+            self.assertEqual(restarted._chat_identity(), ("guest", "访客", "guest"))
+            self.assertEqual(restarted._user(voice_uid), (voice_uid, "小松"))
+        finally:
+            restarted.close()
+
+        cleared = await self.api("DELETE", "memory")
+        self.assertEqual(cleared["snapshot"]["counts"], {"core": 0, "episodic": 0, "working": 0})
+        saved = await self.api("GET", "profile")
+        self.assertEqual(saved["profile"]["owner_name"], "小松")
+        self.assertTrue(saved["face_users"] and saved["speakers"])
+        cleared = await self.api("DELETE", "memory?scope=all")
+        self.assertEqual((cleared["active_user"]["user_id"], cleared["active_user"]["name"]), ("guest", "访客"))
+        self.assertEqual((cleared["profile"]["owner_name"], cleared["face_users"], cleared["speakers"]), ("", [], []))
+        restarted = EmbodiedService(None, memory_db=self.db_path)
+        try:
+            self.assertEqual(restarted._profile_context(), await self.api("GET", "profile"))
+        finally:
+            restarted.close()
+
+    async def test_chat_quick_setting_and_agent_tool_update_all_preferences(self):
+        self.service.face.enroll_arrays("小禾", [texture("left")], role="owner")
+        owner, = self.service.face.list_users()
+        self.service.active_user_id, self.service.active_user_name = owner["user_id"], owner["name"]
+        audio = {"audio_b64": base64.b64encode(wav_bytes(synth_voice(125))).decode()}
+        await self.api("POST", "voiceprint/enroll", json={"name": "小禾", "role": "owner", **audio})
+        updated = await self.api("POST", "chat", json={"text": "音量调到百分之六十"})
+        self.assertEqual(updated["profile"]["volume"], 60)
+        voice = await self.api("POST", "voice/chat", json={"text": "输出字数设为一百二十字", **audio})
+        self.assertEqual(voice["profile"]["max_reply_chars"], 120)
+
+        changes = dict(volume=55, max_reply_chars=180, sound_enabled=False, owner_only_voice=False, age_group="18+",
+                       persona_id=2, speaking_style="concise", reply_length="detailed", interests=["诗词国学"],
+                       custom_persona_note="语气自然", owner_name="小明")
+
+        def runner(agent, _prompt):
+            tool = next(item for item in agent.tools if item.__name__ == "update_settings")
+            self.assertTrue(tool(**changes)["ok"])
+            return "设置已更新。"
+
+        self.service.agent.runner = Mock(side_effect=runner)
+        updated = await self.api("POST", "chat", json={"text": "把我的伙伴设置改成新的偏好"})
+        self.assertEqual(updated["engine"], "agno")
+        self.assertIn("settings.update_profile", updated["tool_calls"])
+        self.assertEqual((updated["persona"]["id"], updated["active_user"]["name"]), (2, "小明"))
+        self.assertEqual({key: updated["profile"][key] for key in changes}, changes)
+        self.assertEqual((await self.api("GET", "profile"))["profile"], updated["profile"])
+
     async def test_state_persona_memory_and_mcp_endpoints(self):
         page = await self.client.get("/embodied", headers=self._headers())
         self.assertEqual(page.status, 200)
@@ -56,7 +179,7 @@ class EmbodiedApiTests(AioHTTPTestCase):
         state = await resp.json()
         self.assertEqual(state["persona"]["id"], 0)
         self.assertEqual(len(state["personas"]), 4)
-        self.assertEqual(len(state["mcp_tools"]), 9)
+        self.assertIn("settings.update_profile", {tool["name"] for tool in state["mcp_tools"]})
 
         # Switch persona to 黄鹤灵伴 (ID=1)
         resp = await self.client.post("/api/embodied/persona", json={"persona": 1}, headers=self._headers())
@@ -265,6 +388,89 @@ class EmbodiedApiTests(AioHTTPTestCase):
         self.assertEqual((await self.api("DELETE", "voiceprint/speakers"))["speakers"], [])
         await self.api("POST", "voice/chat", status=400, json={"audio_b64": "bad encoding"})
 
+    async def test_manage_faces_and_trust_current_verified_profile_only(self):
+        owner = self.service.face.enroll_arrays("甲主人", [texture("left")], role="owner")
+        family = self.service.face.enroll_arrays("乙家人", [texture("top")], role="family")
+        guest = self.service.face.enroll_arrays("丙访客", [texture("diagonal")], role="guest")
+        a, b, c = (row["user_id"] for row in (owner, family, guest))
+        self.service.memory.add_episode(a, "甲主人独有的故事")
+        self.service.agent.runner = Mock(return_value="我记得你的称呼呀！")
+        query = {"text": "我叫什么名字？"}
+        for profile in (owner, family, guest):
+            self.service.active_user_id = profile["user_id"]
+            self.service.active_user_name = profile["name"]
+            self.service.agent.runner.reset_mock()
+            response = await self.api("POST", "chat", json=query)
+            self.assertEqual(response["active_user"]["role"], profile["role"])
+            if profile["role"] == "guest":
+                self.assertTrue(response["blocked"])
+                self.service.agent.runner.assert_not_called()
+                self.assertNotIn("甲主人", repr(response))
+            else:
+                self.assertFalse(response["blocked"])
+                self.assertEqual(response["engine"], "agno")
+                self.service.agent.runner.assert_called_once()
+                self.assertEqual(json.loads(self.service.agent.runner.call_args.args[1])["称呼"], profile["name"])
+                self.assertIn("身份已核验", self.service.agent.runner.call_args.args[0].instructions)
+
+        spoof = await self.api("POST", "chat", json={**query, "user_id": a, "trusted": True})
+        self.assertTrue(spoof["blocked"])
+        self.assertNotIn("甲主人", repr(spoof))
+        selected = await self.api("PATCH", "face/users", json={"user_id": a, "select": True})
+        self.assertEqual(selected["active_user"]["user_id"], a)
+        self.assertTrue((await self.api("POST", "chat", json=query))["blocked"])
+        self.assertFalse((await self.api("POST", "chat", json={"text": "电话是谁发明的"}))["blocked"])
+
+        patched = await self.api("PATCH", "face/users", json={"user_ids": [a, b], "role": "family"})
+        self.assertEqual(patched["result"]["updated"], 2)
+        self.assertEqual([user["role"] for user in patched["users"]], ["family", "family", "guest"])
+        await self.api("DELETE", "face/users", json={"user_ids": None}, status=400)
+        deleted = await self.api("DELETE", "face/users", json={"user_ids": [a, c]})
+        self.assertEqual(deleted["result"], {"ok": True, "removed": 2})
+        self.assertEqual([profile["user_id"] for profile in deleted["users"]], [b])
+        self.assertEqual(deleted["active_user"]["user_id"], "guest")
+        archived = await self.api("POST", "chat", json={"user_id": a, "text": "你记得什么故事"})
+        self.assertNotIn("甲主人独有的故事", repr(archived))
+        self.assertEqual(archived["active_user"]["user_id"], "guest")
+        self.assertEqual((await self.api("DELETE", f"face/users?user_id={b}"))["users"], [])
+
+    async def test_face_enroll_accepts_guided_images_and_legacy_frames(self):
+        picture = "data:image/jpeg;base64," + base64.b64encode(jpeg_of(texture("left"))).decode()
+        with patch.object(self.service.face, "_largest_face", return_value=(0, 0, 100, 100)):
+            enrolled = await self.api("POST", "face/enroll", json={
+                "images": [picture] * 6, "name": "小禾", "role": "family",
+            })
+            update = await self.api("POST", "face/enroll", json={"frames": [picture], "name": "新称呼"})
+        self.assertEqual((enrolled["accepted_samples"], enrolled["samples"]), (6, 6))
+        self.assertEqual((update["user_id"], update["role"], update["samples"], update["updated"]),
+                         (enrolled["user_id"], "family", 7, True))
+        await self.api("POST", "face/enroll", json={"images": [42], "name": "小禾"}, status=400)
+
+    async def test_five_second_voice_role_can_answer_own_question_but_not_open_study_gate(self):
+        owner = synth_voice(125, seconds=5)
+        family = synth_voice(250, seconds=5, kind="female")
+        guest = synth_voice(380, seconds=5, kind="female")
+        payload = lambda pcm: {"audio_b64": base64.b64encode(wav_bytes(pcm)).decode()}
+        for role, name, pcm in (("owner", "主人", owner), ("family", "家人", family), ("guest", "访客", guest)):
+            profile = await self.api("POST", "voiceprint/enroll", json={"role": role, "name": name, **payload(pcm)})
+            self.assertEqual(profile["role"], role)
+            self.assertFalse(profile["updated"])
+        updated = await self.api("POST", "voiceprint/enroll", json={"name": "家人新称呼", **payload(family)})
+        self.assertTrue(updated["updated"])
+        self.assertEqual(updated["role"], "family")
+        self.assertEqual(len(updated["speakers"]), 3)
+        for pcm, role in ((owner, "owner"), (family, "family"), (guest, "guest")):
+            reply = await self.api("POST", "voice/chat", json={"text": "我叫什么名字", **payload(pcm)})
+            self.assertEqual(reply["active_user"]["role"], role)
+            self.assertEqual(reply["blocked"], role == "guest")
+            if role == "guest":
+                self.assertEqual(reply["transcript"], "")
+            else:
+                self.assertIn(reply["speaker"]["name"], reply["reply"])
+        denied = await self.api("POST", "voice/chat", json={"scene": "study", "text": "我叫什么名字", **payload(family)})
+        self.assertFalse(denied["allowed"])
+        self.assertTrue(denied["speaker"]["is_family"])
+
     async def test_battery_weather_proactive_and_posture(self):
         state = await self.api("GET", "state")
         self.assertEqual(state["bio"]["battery"], (await self.api("GET", "bio"))["battery"])
@@ -295,13 +501,94 @@ class EmbodiedApiTests(AioHTTPTestCase):
                 self.assertIsNone((await self.api("GET", "proactive" + query))["event"])
         idle = await self.api("GET", "proactive?scene=study&include_idle=1")
         self.assertEqual((idle["event"]["kind"], idle["event"]["scene"]), ("idle_care", "study"))
-        with patch.object(self.service.posture, "analyze_jpeg", return_value={"alert_triggered": True}):
+        with patch.object(self.service.posture, "analyze_bgr", return_value={"alert_triggered": True}):
             await self.api("POST", "vision?track=off&aruco=0&posture=1", data=_make_aruco_jpeg(0))
-        with patch.object(self.service.posture, "analyze_jpeg", return_value={"metrics": {"focus_seconds": 61}}):
+        with patch.object(self.service.posture, "analyze_bgr", return_value={"metrics": {"focus_seconds": 61}}):
             for _ in range(2):
                 await self.api("POST", "vision?track=off&aruco=0&posture=1", data=_make_aruco_jpeg(0))
         report = (await self.api("GET", "insights?demo=0"))["parent_report"]["today_summary"]
         self.assertEqual((report["posture_alerts"], report["interactions"]), (1, 3))
+
+    async def test_slow_face_inference_decodes_once_and_does_not_lock_status(self):
+        entered, release = Event(), Event()
+        decode_frame = self.service.face.detect_bgr
+        jpeg = _make_aruco_jpeg(0)
+        route = 'vision?track=face&aruco=1&posture=1'
+
+        def slow_face(image, **kwargs):
+            with self.service.face._lock:
+                entered.set()
+                if not release.wait(2):
+                    raise AssertionError('vision fixture did not resume')
+                return decode_frame(image, **kwargs)
+
+        with patch.object(self.service.face, 'detect_bgr', side_effect=slow_face), \
+             patch('desktopcat.embodied._decode_jpeg', wraps=_decode_jpeg) as decode:
+            pending = asyncio.create_task(self.api('POST', route, data=jpeg))
+            try:
+                self.assertTrue(await asyncio.to_thread(entered.wait, 1))
+                snapshot = await asyncio.wait_for(self.api('GET', 'state'), .8)
+                self.assertIn('active_user', snapshot)
+                await self.api('POST', route, status=429, data=jpeg)
+                self.assertFalse(pending.done())
+            finally:
+                release.set()
+            result = await pending
+            self.assertIn('posture', result)
+            decode.assert_called_once_with(jpeg)
+
+    async def test_reunion_greeting_waits_out_dropout_and_skips_enrollment_logs(self):
+        jpeg = jpeg_of(texture("left"))
+        enrollment = "完成端侧离线人脸录入（样本 6 帧，未保存原始照片）"
+
+        def recognized(uid, name):
+            person = {"user_id": uid, "name": name, "confirmed": True}
+            return {
+                "detected": True, "user_id": uid, "name": name, "confirmed": True,
+                "angles": {"yaw": 90, "pitch": 90}, "faces": [person],
+            }
+
+        missed = {
+            "detected": False, "user_id": None, "name": None, "confirmed": False,
+            "angles": None, "faces": [],
+        }
+
+        async def see(face):
+            with patch.object(self.service.face, "detect_bgr", return_value=face):
+                return await self.api("POST", "vision?track=face&aruco=0", data=jpeg)
+
+        owner = "u_reunion_owner"
+        self.service.memory.add_episode(owner, enrollment, category="interaction", importance=0.8)
+        self.service.memory.add_episode(owner, "完成声纹录入", category="interaction", importance=0.8)
+        first = await see(recognized(owner, "小禾"))
+        self.assertEqual(first["reunion_greeting"], "欢迎回来，小禾！")
+        self.assertEqual((first["active_user"]["user_id"], first["active_user"]["name"]), (owner, "小禾"))
+        for marker in (enrollment, "声纹录入", "人脸录入", "未保存原始照片"):
+            self.assertNotIn(marker, first["reunion_greeting"])
+
+        dropped = await see(missed)
+        self.assertEqual(dropped["active_user"], {"user_id": "guest", "name": "访客"})
+        self.assertEqual(dropped["reunion_greeting"], "")
+
+        # Same person returns 20s later, after the frame above dropped them to guest.
+        self.service._last_reunion_at[owner] = time.monotonic() - 20
+        again = await see(recognized(owner, "小禾"))
+        self.assertEqual(again["reunion_greeting"], "")
+        self.assertEqual((again["active_user"]["user_id"], again["active_user"]["name"]), (owner, "小禾"))
+
+        poet = "u_reunion_poet"
+        self.service.memory.add_episode(poet, enrollment, category="interaction", importance=0.9)
+        self.service.memory.add_episode(poet, "今天一起读了李白的诗", importance=0.6)
+        quoted = await see(recognized(poet, "小宁"))
+        self.assertEqual(quoted["reunion_greeting"], "欢迎回来，小宁！ 我还记得：今天一起读了李白的诗")
+        self.assertNotIn("完成端侧离线人脸录入", quoted["reunion_greeting"])
+
+        painter = "u_reunion_painter"
+        self.service.memory.add_episode(painter, "人脸录入已完成", category="interaction", importance=0.9)
+        self.service.memory.set_core(painter, "interest", "画画")
+        liked = await see(recognized(painter, "小秋"))
+        self.assertEqual(liked["reunion_greeting"], "欢迎回来，小秋！ 我记得你喜欢画画！")
+        self.assertNotIn("人脸录入", liked["reunion_greeting"])
 
 
 class RestartIdentityTests(unittest.TestCase):

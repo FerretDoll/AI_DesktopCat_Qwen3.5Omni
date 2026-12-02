@@ -18,7 +18,7 @@
 #ifndef USB_TEST_MODE
 #define USB_TEST_MODE 1  // USB 测试台；改为 0 恢复原 Wi-Fi 模式
 #endif
-#define SERIAL_LOG_ENABLED 1
+#define SERIAL_LOG_ENABLED (!USB_TEST_MODE)
 #if SERIAL_LOG_ENABLED
   #define LOGF(fmt, ...)  Serial.printf(fmt, ##__VA_ARGS__)
   #define LOGLN(...)      Serial.println(__VA_ARGS__)
@@ -105,11 +105,25 @@ constexpr int VISION_LOCAL_PREVIEW_W = 92;
 constexpr int VISION_LOCAL_PREVIEW_H = 132;
 constexpr int VISION_LOCAL_PREVIEW_FPS = 15;
 
-constexpr int I2S_SPK_DIN = 1;
-constexpr int I2S_SPK_BCLK = 6;
-constexpr int I2S_SPK_LRCK = 5;
+// Keep the current harness (GPIO6/5/1) by default.
+#ifndef I2S_SPK_DIN_PIN
+#define I2S_SPK_DIN_PIN 1
+#endif
+#ifndef I2S_SPK_BCLK_PIN
+#define I2S_SPK_BCLK_PIN 6
+#endif
+#ifndef I2S_SPK_LRCK_PIN
+#define I2S_SPK_LRCK_PIN 5
+#endif
+constexpr int I2S_SPK_DIN = I2S_SPK_DIN_PIN;
+constexpr int I2S_SPK_BCLK = I2S_SPK_BCLK_PIN;
+constexpr int I2S_SPK_LRCK = I2S_SPK_LRCK_PIN;
 constexpr int I2S_MIC_CLOCK_PIN = 42;
 constexpr int I2S_MIC_DATA_PIN = 41;
+constexpr bool USB_AUDIO_SHARED_PINS =
+    I2S_SPK_DIN == I2S_MIC_CLOCK_PIN || I2S_SPK_DIN == I2S_MIC_DATA_PIN ||
+    I2S_SPK_BCLK == I2S_MIC_CLOCK_PIN || I2S_SPK_BCLK == I2S_MIC_DATA_PIN ||
+    I2S_SPK_LRCK == I2S_MIC_CLOCK_PIN || I2S_SPK_LRCK == I2S_MIC_DATA_PIN;
 constexpr int TTS_RATE = 16000;
 constexpr int SAMPLE_RATE = 16000;
 constexpr int CHUNK_MS = 20;
@@ -1731,6 +1745,7 @@ bool usbCameraReady = false;
 bool usbFsReady = false;
 
 void initI2SIn() {
+  usbMicReady = false;
   i2sIn.setPinsPdmRx(I2S_MIC_CLOCK_PIN, I2S_MIC_DATA_PIN);
   if (!i2sIn.begin(I2S_MODE_PDM_RX, SAMPLE_RATE, I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_MONO)) {
     LOGLN("[I2S IN] init failed");
@@ -1741,6 +1756,7 @@ void initI2SIn() {
 }
 
 void initI2SOut(int sampleRate = TTS_RATE) {
+  usbSpeakerReady = false;
   i2sOut.end();
   i2sOut.setPins(I2S_SPK_BCLK, I2S_SPK_LRCK, I2S_SPK_DIN);
   if (!i2sOut.begin(I2S_MODE_STD, sampleRate, I2S_DATA_BIT_WIDTH_32BIT, I2S_SLOT_MODE_STEREO)) {
@@ -2824,9 +2840,16 @@ void refreshExpressionScreenIfNeeded() {
   }
 }
 
+#if USB_TEST_MODE
 #include "usb_test.h"
+#endif
 
 void setup() {
+#if USB_TEST_MODE && ARDUINO_USB_CDC_ON_BOOT && ARDUINO_USB_MODE
+  usbLargeRx = Serial.setRxBufferSize(8192) >= 3220;
+  Serial.setTxBufferSize(4096);
+  Serial.setTxTimeoutMs(25);
+#endif
   Serial.begin(115200);
   delay(300);
   randomSeed(esp_random());
@@ -2868,11 +2891,10 @@ void setup() {
   } else {
     LOGLN("[FS] LittleFS init failed");
   }
-  initI2SIn();
-  initI2SOut();
   usbCameraReady = initCamera();
 #if USB_TEST_MODE
   WiFi.mode(WIFI_OFF);
+  startUsbMedia();
   screenPageMode = SCREEN_PAGE_DASHBOARD;
   tft.fillScreen(ST77XX_BLACK);
   tft.setCursor(16, 40);
@@ -2883,6 +2905,8 @@ void setup() {
   LOGLN("[USB] test firmware ready; open http://127.0.0.1:8081");
   return;
 #endif
+  initI2SIn();
+  initI2SOut();
   setupWebSocketCallbacks();
   setScreenPageMode(SCREEN_PAGE_EXPRESSION);
   noteInteraction();
