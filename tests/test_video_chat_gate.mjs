@@ -84,14 +84,15 @@ test('unified dialogue keeps one voice, live study microphone, timeline and embo
   element('#dialogue').querySelector = selector => element(selector === '[role=status]' ? '#callStatus' : selector);
   element('#callMic').querySelector = element;
   element('#weatherMode').value = 'live';
-  const faces = [], poses = [], screenPreviews = [], twinCallLevels = [];
+  const faces = [], poses = [], screenPreviews = [], twinCallLevels = [], twinFocusSeconds = [];
   let frame;
   const cat = {setTransparent() {}, async setCalmIdle() {}, enterPreview() {}, async mount() { return true; },
     setTheme() {}, previewAll(angles) { poses.push(angles); }, angles() { return poses.at(-1); },
     async playExpression(face) { faces.push(face); },
     async showColor(color) { screenPreviews.push(color); },
     async showText(text) { screenPreviews.push(text); },
-    async setCallDisplay(level) { twinCallLevels.push(level); }};
+    async setCallDisplay(level) { twinCallLevels.push(level); },
+    async setFocusDisplay(seconds) { twinFocusSeconds.push(seconds); }};
   const window = Object.assign(new EventTarget(), {CatTwin: cat, ExpressionGovernor: globalThis.ExpressionGovernor,
     FocusCompanion: globalThis.FocusCompanion, TwinBackdrop: {createBackdrop: () => ({})}});
   let socket, selectedVoice = 'b', played = 0, usb = false, jpegNumber = 0, allowTts = false;
@@ -162,7 +163,7 @@ test('unified dialogue keeps one voice, live study microphone, timeline and embo
       const body = typeof options.body === 'string' ? JSON.parse(options.body) : options.body;
       requests.push({url, body});
       if (url.startsWith('/api/hardware/status')) {
-        return Response.json({connected: usb, owned_by_tab: usb, emotion_display: usb, call_display: usb});
+        return Response.json({connected: usb, owned_by_tab: usb, emotion_display: usb, call_display: usb, focus_display: usb});
       }
       if (url === '/api/command') {
         if (body.action === 'CAMERA') return new Response(Uint8Array.of(255, 216, ++jpegNumber, 255, 217),
@@ -688,6 +689,29 @@ test('unified dialogue keeps one voice, live study microphone, timeline and embo
     await tone;
     assert.equal(calls('TONE').at(-1).body.volume, 36);
     assert.equal(element('#profileVolume').value, 72);
+
+    const lastFocus = () => calls('FOCUSHUD').at(-1)?.body.seconds;
+    study.dispatchEvent(new Event('click'));
+    await nextTurn();
+    assert.equal(document.documentElement.dataset.scene, 'study');
+    assert.equal(element('#studyFocusDock').hidden, false);
+    assert.equal(lastFocus(), 1500);
+    element('#timerMinutes').value = '1';
+    element('#timerMinutes').onchange();
+    await element('#timerStart').onclick();
+    await nextTurn();
+    await intervals.get(1000)();
+    await nextTurn();
+    assert.equal(element('#timerDisplay').textContent, '00:59');
+    assert.equal(lastFocus(), 59);
+    assert.equal(twinFocusSeconds.at(-1), lastFocus());
+    await element('#timerStart').onclick();
+    companion.dispatchEvent(new Event('click'));
+    await nextTurn();
+    assert.equal(document.documentElement.dataset.scene, 'companion');
+    assert.equal(element('#studyFocusDock').hidden, true);
+    assert.equal(lastFocus(), -1);
+    assert.equal(twinFocusSeconds.at(-1), lastFocus());
 
     usb = false;
     intervals.get(2500)();

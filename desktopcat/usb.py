@@ -46,6 +46,7 @@ class Device:
         self.full_duplex = False
         self.emotion_display = False
         self.call_display = False
+        self.focus_display = False
         self.play_block_bytes = PLAY_BLOCK_BYTES
         self._link_generation = 0
         self._play_generation = 0
@@ -68,6 +69,7 @@ class Device:
             self.full_duplex = False
             self.emotion_display = False
             self.call_display = False
+            self.focus_display = False
             self.play_block_bytes = PLAY_BLOCK_BYTES
             self._link_generation += 1
             self._playback_epoch = 0
@@ -380,6 +382,7 @@ class Device:
                 self.full_duplex = status.get('full_duplex') is True
                 self.emotion_display = status.get('emotion_display') is True
                 self.call_display = status.get('call_display') is True
+                self.focus_display = status.get('focus_display') is True
                 if self.buffered_media and status.get('play_block_bytes') == 3200:
                     self.play_block_bytes = 3200
                 return status

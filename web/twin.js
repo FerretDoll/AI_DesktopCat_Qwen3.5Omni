@@ -819,6 +819,7 @@
         showColor(color) { return ensurePlayer().then(player => player.showColor(color)); },
         showText(text) { return ensurePlayer().then(player => player.showText(text)); },
         setCallDisplay(level) { return ensurePlayer().then(player => player.setCallDisplay(level)); },
+        setFocusDisplay(seconds) { return ensurePlayer().then(player => player.setFocusDisplay(seconds)); },
         stopDisplay() { return ensurePlayer().then(player => player.stop()); },
         resetDisplay() { return ensurePlayer().then(player => player.reset()); },
         resetView() { if (view) view.reset(); },

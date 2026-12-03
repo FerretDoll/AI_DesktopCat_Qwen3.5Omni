@@ -135,6 +135,8 @@ async def command(request):
         cmd = f"FACE {number('animation', 1, 8)}"
     elif action == 'CALLHUD':
         cmd = f"CALLHUD {number('level', -1, 100)}"
+    elif action == 'FOCUSHUD':
+        cmd = f"FOCUSHUD {number('seconds', -1, 25 * 60)}"
     elif action == 'SCREEN':
         cmd = 'SCREEN'
         binary = await asyncio.to_thread(screen_pixels, str(body.get('text', '你好，知学侠机器人')),
@@ -219,6 +221,8 @@ async def hardware_status(request):
         status['emotion_display'] = True
     if connected and device.call_display:
         status['call_display'] = True
+    if connected and device.focus_display:
+        status['focus_display'] = True
     return web.json_response(status)
 
 

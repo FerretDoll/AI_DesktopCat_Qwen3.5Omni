@@ -193,7 +193,7 @@ class EmbodiedApiTests(AioHTTPTestCase):
         page = await self.client.get("/embodied", headers=self._headers())
         self.assertEqual(page.status, 200)
         html = await page.text()
-        self.assertIn("楚灵智造", html)
+        self.assertIn('<img class="brand-logo" src="/static/expressions/smile.webp" alt="知学侠"', html)
 
         resp = await self.client.get("/api/embodied/state", headers=self._headers())
         self.assertEqual(resp.status, 200)

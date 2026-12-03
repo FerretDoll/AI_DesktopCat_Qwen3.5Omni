@@ -301,6 +301,16 @@ class HTTPTests(unittest.IsolatedAsyncioTestCase):
         response = await self.client.post('/api/command', json={'action': 'UNKNOWN'})
         self.assertEqual(response.status, 400)
 
+    async def test_focus_timer_command_bounds_and_clear(self):
+        with patch.object(server.device, 'request', return_value=('OK', b'focus display updated')) as request:
+            for seconds in (1500, 0, -1):
+                response = await self.client.post('/api/command', json={'action': 'FOCUSHUD', 'seconds': seconds})
+                self.assertEqual(response.status, 200)
+                self.assertEqual(request.call_args.args[0], f'FOCUSHUD {seconds}')
+            response = await self.client.post('/api/command', json={'action': 'FOCUSHUD', 'seconds': 1501})
+            self.assertEqual(response.status, 400)
+            self.assertEqual(request.await_count, 3)
+
     async def test_confirmed_servo_target(self):
         with patch.object(server.device, 'exchange', return_value=('OK', b'{"angles":[90,90,90,80]}')) as exchange:
             response = await self.client.post('/api/command', json={'action': 'SERVO', 'channel': 3, 'angle': 80})

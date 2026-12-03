@@ -214,6 +214,7 @@ import {createUsbMedia, decodeUsbAudio, pcmRms, usbAmbientPcm, usbCameraPreview,
 
   let usbFaceSent, usbFaceWrite;
   let callHudLevel = -1, callHudSent = -1, callHudWrite;
+  let focusRemaining = 25 * 60, focusHudSeconds = -1, focusHudSent = -1, focusHudWrite;
   const usbFaceForPad = () => state.pad?.expression === 'thinking' ? 7 : resolveFaceId(state.pad?.expression);
 
   async function syncUsbFace() {
@@ -256,6 +257,32 @@ import {createUsbMedia, decodeUsbAudio, pcmRms, usbAmbientPcm, usbCameraPreview,
     callHudLevel = level;
     cat?.setCallDisplay?.(level)?.catch(() => {});
     syncCallHud();
+  }
+
+  async function syncFocusHud(heartbeat = false) {
+    const seconds = focusHudSeconds;
+    if (!state.usbFocusDisplay || focusHudWrite ||
+        (seconds === focusHudSent && (!heartbeat || seconds < 0))) return;
+    const write = focusHudWrite = {};
+    try {
+      const response = await post('/api/command', {action: 'FOCUSHUD', seconds, tab_id: state.usbTabId});
+      if (focusHudWrite === write && response.confirmed) focusHudSent = seconds;
+    } catch {
+      // The USB status poll renews the focus overlay lease.
+    } finally {
+      if (focusHudWrite === write) {
+        focusHudWrite = null;
+        if (focusHudSeconds !== seconds) syncFocusHud();
+      }
+    }
+  }
+
+  function renderFocusHud() {
+    const seconds = state.scene === 'study' && state.view !== 'hardware' ? focusRemaining : -1;
+    if (seconds === focusHudSeconds) return;
+    focusHudSeconds = seconds;
+    cat?.setFocusDisplay?.(seconds)?.catch(() => {});
+    syncFocusHud();
   }
 
   function displayFace(decision) {
@@ -507,7 +534,6 @@ import {createUsbMedia, decodeUsbAudio, pcmRms, usbAmbientPcm, usbCameraPreview,
     if (!persona) return;
     state.persona = persona;
     $('#personaTitle').textContent = persona.name;
-    $('#personaSub').textContent = `${['荆楚萌猫', '黄鹤楼', '长江江豚', '楚地礼乐'][persona.id]} · 一芯百壳伴学机器人`;
     if (persona.theme?.accent) {
       document.documentElement.style.setProperty('--accent', persona.theme.accent);
     }
@@ -1224,7 +1250,7 @@ import {createUsbMedia, decodeUsbAudio, pcmRms, usbAmbientPcm, usbCameraPreview,
       if (request !== cameraRequest || scene !== state.scene || track !== state.track) return;
       state.lastOverlay = data;
       const marker = data.aruco?.markers?.[0];
-      $('#arucoStatus').textContent = !state.aruco ? '文创卡识别已关闭' : marker ? `ArUco #${marker.id} · ${marker.persona_name || '未知卡片'}` : '等待文创卡片';
+      $('#arucoStatus').textContent = !state.aruco ? '角色卡识别已关闭' : marker ? `ArUco #${marker.id} · ${marker.persona_name || '未知卡片'}` : '等待角色卡片';
       if (data.proactive_event) showEvent(data.proactive_event);
       const previousUserId = state.activeUser.user_id;
       if (data.active_user || data.profile) applyCompanionUpdate(data);
@@ -1241,7 +1267,7 @@ import {createUsbMedia, decodeUsbAudio, pcmRms, usbAmbientPcm, usbCameraPreview,
 
       if (data.aruco?.switched && data.persona) {
         videoChat.refreshContext();
-        setSpeech(`ArUco #${data.persona.id} 视觉换魂`, data.persona.greeting);
+        setSpeech(`ArUco #${data.persona.id} 角色切换`, data.persona.greeting);
         speakOnline(data.persona.greeting, {personaId: data.persona.id});
         refreshMemory().catch(err => setSpeech('记忆', err.message));
       }
@@ -2256,7 +2282,7 @@ import {createUsbMedia, decodeUsbAudio, pcmRms, usbAmbientPcm, usbCameraPreview,
 
   function initGraph() {
     const dialog = $('#graphDialog');
-    const layers = {owner: '主人', robot: '伙伴', core: '核心画像', episodic: '互动事件', persona: '文创角色', tag: '共享主题'};
+    const layers = {owner: '主人', robot: '伙伴', core: '核心画像', episodic: '互动事件', persona: '互动角色', tag: '共享主题'};
     let graph;
     let graphData;
     let graphUserId;
@@ -2367,8 +2393,10 @@ import {createUsbMedia, decodeUsbAudio, pcmRms, usbAmbientPcm, usbCameraPreview,
     let timerStarted = false;
     let timerUserId = null;
     function drawTimer(t) {
+      focusRemaining = t.remainingSec;
       $('#timerDisplay').textContent = [Math.floor(t.remainingSec / 60), t.remainingSec % 60].map(n => String(n).padStart(2, '0')).join(':');
       $('#timerStart').textContent = t.running ? '暂停' : timerStarted && t.remainingSec ? '继续' : '开始';
+      renderFocusHud();
     }
     const timerStatus = $('#timerStatus');
     const timer = focus.createFocusTimer({onTick: drawTimer, async onComplete({totalSec, demo}) {
@@ -3198,7 +3226,10 @@ import {createUsbMedia, decodeUsbAudio, pcmRms, usbAmbientPcm, usbCameraPreview,
       }
       state.view = name;
       videoChat.syncControls();
-      if (changed) syncUsbFace();
+      if (changed) {
+        syncUsbFace();
+        renderFocusHud();
+      }
       tabs.forEach(b => {
         const on = b.dataset.view === name;
         b.classList.toggle('active', on);
@@ -3396,9 +3427,11 @@ import {createUsbMedia, decodeUsbAudio, pcmRms, usbAmbientPcm, usbCameraPreview,
       state.scene = mode === 'study' ? 'study' : 'companion';
       state.posture = state.scene === 'study';
       videoChat.setScene(state.scene);
+      document.documentElement.dataset.scene = state.scene;
       $('#chkPosture').checked = state.posture;
       $('#calibrate').disabled = !state.posture;
-      $('#focusSuite').classList.toggle('study', state.posture);
+      $('#studyFocusDock').hidden = !state.posture;
+      renderFocusHud();
       $$('[data-scene]').forEach(b => {
         const on = b.dataset.scene === state.scene;
         b.classList.toggle('active', on);
@@ -3687,17 +3720,20 @@ import {createUsbMedia, decodeUsbAudio, pcmRms, usbAmbientPcm, usbCameraPreview,
       $('#usbPortSelect').disabled = usbBusy || !usbAvailable;
     }
 
-    function renderUsbStatus({connected, owned_by_tab, port, buffered_media, full_duplex, emotion_display, call_display}) {
+    function renderUsbStatus({connected, owned_by_tab, port, buffered_media, full_duplex, emotion_display, call_display, focus_display}) {
       const owned = Boolean(connected && owned_by_tab);
       usbAvailable = !connected;
       usbMayOwn = owned;
       state.usbConnected = owned;
       state.usbEmotionDisplay = owned && emotion_display === true;
       state.usbCallDisplay = owned && call_display === true;
+      state.usbFocusDisplay = owned && focus_display === true;
       if (usbMedia.setMode(owned ? 'robot' : connected ? 'unavailable' : 'laptop', buffered_media, full_duplex)) {
         usbFaceSent = usbFaceWrite = undefined;
         callHudWrite = null;
         callHudSent = -1;
+        focusHudWrite = null;
+        focusHudSent = -1;
         lastServoTarget.length = 0;
         manualServoHoldUntil = 0;
         const message = owned ? '已切换到机器人媒体，请重新开启所需功能。'
@@ -3721,6 +3757,7 @@ import {createUsbMedia, decodeUsbAudio, pcmRms, usbAmbientPcm, usbCameraPreview,
       usbButtons();
       syncUsbFace();
       syncCallHud();
+      syncFocusHud(true);
     }
 
     async function readUsbStatus() {

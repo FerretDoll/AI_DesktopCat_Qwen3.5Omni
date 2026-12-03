@@ -22,6 +22,9 @@ UsbDisplayStatus usbDisplayStatus;
 int usbCallLevel = -1;
 uint32_t usbCallAt;
 constexpr uint32_t USB_CALL_LEASE_MS = 1800;
+int usbFocusSeconds = -1;
+uint32_t usbFocusAt;
+constexpr uint32_t USB_FOCUS_LEASE_MS = 10000;
 String usbLine;
 bool usbDiscardLine = false, usbLargeRx = false;
 
@@ -251,13 +254,75 @@ int usbCallMeterLevel(uint32_t now) {
   return level;
 }
 
-void applyUsbCallOverlay(uint16_t* frame) {
+constexpr int USB_GLASS_W = LOCAL_ANIM_ROTATE_CCW_90 ? TFT_H : TFT_W;
+constexpr int USB_GLASS_H = LOCAL_ANIM_ROTATE_CCW_90 ? TFT_W : TFT_H;
+
+uint16_t& usbDisplayPixel(uint16_t* frame, int x, int y) {
+  if (LOCAL_ANIM_ROTATE_CCW_90) return frame[(TFT_H - 1 - x) * TFT_W + y];
+  return frame[y * TFT_W + x];
+}
+
+int usbFocusTime(uint32_t now) {
+  portENTER_CRITICAL(&usbDisplayStatusLock);
+  if (now - usbFocusAt >= USB_FOCUS_LEASE_MS) usbFocusSeconds = -1;
+  const int seconds = usbFocusSeconds;
+  portEXIT_CRITICAL(&usbDisplayStatusLock);
+  return seconds;
+}
+
+void applyUsbFocusOverlay(uint16_t* frame, int seconds, bool border) {
+  constexpr int width = 116, height = 34, left = (USB_GLASS_W - width) / 2, top = 21;
+  static GFXcanvas1 badge(width, height);
+  static int paintedSeconds = -1;
+  if (!badge.getBuffer()) return;
+  if (seconds != paintedSeconds) {
+    paintedSeconds = seconds;
+    badge.fillScreen(0);
+    badge.drawLine(13, 11, 22, 14, 1);
+    badge.drawLine(22, 14, 31, 11, 1);
+    badge.drawFastVLine(13, 11, 12, 1);
+    badge.drawFastVLine(22, 14, 12, 1);
+    badge.drawFastVLine(31, 11, 12, 1);
+    badge.drawLine(13, 22, 22, 25, 1);
+    badge.drawLine(22, 25, 31, 22, 1);
+    char timeText[6];
+    snprintf(timeText, sizeof(timeText), "%02d:%02d", seconds / 60, seconds % 60);
+    badge.setTextColor(1);
+    badge.setTextSize(2);
+    badge.setCursor(42, 10);
+    badge.print(timeText);
+  }
+
+  const uint16_t background = tft.color565(21, 59, 50);
+  const uint16_t foreground = tft.color565(180, 242, 214);
+  for (int y = 0; y < height; ++y) {
+    const int inset = y < 3 || y >= height - 3 ? 3 : 0;
+    for (int x = inset; x < width - inset; ++x) {
+      usbDisplayPixel(frame, left + x, top + y) = badge.getPixel(x, y) ? foreground : background;
+    }
+  }
+  if (!border) return;
+  const uint16_t mint = tft.color565(119, 198, 168);
+  for (int d = 0; d < 4; ++d) {
+    for (int x = 0; x < USB_GLASS_W; ++x) {
+      usbDisplayPixel(frame, x, d) = mint;
+      usbDisplayPixel(frame, x, USB_GLASS_H - 1 - d) = mint;
+    }
+    for (int y = 4; y < USB_GLASS_H - 4; ++y) {
+      usbDisplayPixel(frame, d, y) = mint;
+      usbDisplayPixel(frame, USB_GLASS_W - 1 - d, y) = mint;
+    }
+  }
+}
+
+void applyUsbDisplayOverlays(uint16_t* frame) {
   const uint32_t now = millis();
   const int level = usbCallMeterLevel(now);
+  const int focusSeconds = usbFocusTime(now);
+  if (focusSeconds >= 0) applyUsbFocusOverlay(frame, focusSeconds, level < 0);
   if (level < 0) return;
 
-  constexpr int screenW = LOCAL_ANIM_ROTATE_CCW_90 ? TFT_H : TFT_W;
-  constexpr int screenH = LOCAL_ANIM_ROTATE_CCW_90 ? TFT_W : TFT_H;
+  constexpr int screenW = USB_GLASS_W, screenH = USB_GLASS_H;
   constexpr int glow = 17, core = 6, perimeter = 2 * (screenW + screenH);
   static const uint16_t palette[] = {
     tft.color565(255, 92, 126), tft.color565(255, 165, 100), tft.color565(250, 223, 140),
@@ -271,8 +336,7 @@ void applyUsbCallOverlay(uint16_t* frame) {
   };
   // Lay out the overlay in the same landscape coordinates as the cat artwork.
   const auto screenPixel = [&](int x, int y) -> uint16_t& {
-    if (LOCAL_ANIM_ROTATE_CCW_90) return frame[(TFT_H - 1 - x) * TFT_W + y];
-    return frame[y * TFT_W + x];
+    return usbDisplayPixel(frame, x, y);
   };
   const auto edge = [&](int x, int y, uint16_t color, int depth) {
     auto& pixel = screenPixel(x, y);
@@ -447,6 +511,8 @@ void usbStatus(unsigned long id) {
   s += ",\"emotion_display\":"; s += usbDisplayMutex ? "true" : "false";
   s += ",\"call_display\":"; s += (usbDisplayMutex && frameBuffer && maxAnimIndex) ? "true" : "false";
   s += ",\"call_mic_level\":"; s += usbCallMeterLevel(millis());
+  s += ",\"focus_display\":"; s += (usbDisplayMutex && frameBuffer && maxAnimIndex) ? "true" : "false";
+  s += ",\"focus_seconds\":"; s += usbFocusTime(millis());
   s += ",\"current_animation\":"; s += display.animation;
   s += ",\"emotion_animation\":"; s += display.mood;
   s += ",\"mouth_assets\":"; s += mouthAssetsReady ? "true" : "false";
@@ -489,6 +555,19 @@ void usbCommand(unsigned long id, const String& cmd) {
     usbCallAt = now;
     portEXIT_CRITICAL(&usbDisplayStatusLock);
     usbText(id, "OK", "call display updated");
+    return;
+  }
+  int focusSeconds;
+  if (sscanf(cmd.c_str(), "FOCUSHUD %d", &focusSeconds) == 1) {
+    if (focusSeconds < -1 || focusSeconds > 25 * 60) {
+      usbText(id, "ERR", "invalid focus timer"); return;
+    }
+    const uint32_t now = millis();
+    portENTER_CRITICAL(&usbDisplayStatusLock);
+    usbFocusSeconds = focusSeconds;
+    usbFocusAt = now;
+    portEXIT_CRITICAL(&usbDisplayStatusLock);
+    usbText(id, "OK", "focus display updated");
     return;
   }
   if (cmd == "STOPAUDIO") {

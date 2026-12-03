@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>知途慧伴 · 楚灵智造</title>
-  <link rel="icon" href="data:,">
+  <title>知途慧伴</title>
+  <link rel="icon" href="/static/expressions/smile.webp" type="image/webp">
   <link rel="stylesheet" href="/static/embodied.css">
   <script defer src="/static/twin/firmware-motion.js"></script>
   <script defer src="/static/twin.js"></script>
@@ -16,8 +16,8 @@
 <body>
   <header class="topbar">
     <div class="brand">
-      <span class="brand-seal" aria-hidden="true">楚</span>
-      <h1>知途慧伴 · 楚灵智造</h1>
+      <img class="brand-logo" src="/static/expressions/smile.webp" alt="知学侠" width="36" height="36">
+      <h1>知途慧伴</h1>
     </div>
 
     <div class="top-tools">
@@ -47,7 +47,7 @@
             <span id="userTag" class="meta-tag">访客</span>
             <span id="stageOwnerName" class="meta-tag" hidden></span>
           </div>
-          <p id="personaSub" class="muted">一芯百壳 · 荆楚文创具身伴学终端</p>
+          <p class="muted">桌面伴学机器人</p>
         </div>
         <div class="stage-btns">
           <button id="btnCenter" type="button" class="ghost-btn">回中</button>
@@ -93,8 +93,8 @@
           <label>天气 <select id="weatherMode"><option value="live">实况</option><option value="cold">寒潮</option><option value="hot">酷暑</option><option value="rain">下雨</option></select></label>
         </div></details>
       </div>
-      <div class="persona-dock" aria-label="一芯百壳文创换魂">
-        <span class="dock-label">文创角色</span>
+      <div class="persona-dock" aria-label="互动角色">
+        <span class="dock-label">互动角色</span>
         <div class="persona-pills">
           <button type="button" class="ip-btn active" data-persona="0">知学侠萌猫</button>
           <button type="button" class="ip-btn" data-persona="1">黄鹤灵伴</button>
@@ -123,6 +123,19 @@
         </form>
         <p id="parentUnlockMessage" role="status" hidden></p>
       </section>
+      <div id="studyFocusDock" hidden>
+        <section class="feature" id="focusSuite" aria-labelledby="focusTitle">
+          <div class="focus-clock">
+            <h3 id="focusTitle">专注计时</h3>
+            <output id="timerDisplay" role="timer" aria-label="剩余时间">25:00</output>
+          </div>
+          <div class="focus-controls">
+            <div class="call-row"><select id="timerMinutes" aria-label="专注时长"><option value="25">25 分钟</option><option value="1">1 分钟演示</option></select><button class="primary-btn" id="timerStart">开始</button><button class="ghost-btn" id="timerReset">重置</button></div>
+            <div class="call-row focus-noise"><span>白噪音</span><div class="segmented" aria-label="专注白噪音"><button class="seg-btn active" data-noise="off">关闭</button><button class="seg-btn" data-noise="rain">细雨</button><button class="seg-btn" data-noise="breeze">微风</button></div></div>
+          </div>
+          <p id="timerStatus" class="muted" role="status"></p>
+        </section>
+      </div>
       <div id="view-chat" role="tabpanel" class="deck-view active">
         <div class="view-head"><h2>互动对话</h2></div>
         <section id="dialogue" class="chat-pane" aria-label="互动对话">
@@ -269,24 +282,19 @@
           <div class="v-group">
             <span class="field-label">并发能力</span>
             <div class="check-row">
-              <label class="chk"><input id="chkAruco" type="checkbox" checked><span>ArUco 文创换魂</span></label>
+              <label class="chk"><input id="chkAruco" type="checkbox" checked><span>ArUco 角色卡识别</span></label>
               <label class="chk"><input id="chkPosture" type="checkbox"><span>学习护眼守护</span></label>
             </div>
           </div>
         </div>
         <p id="expressionObservation" class="muted" role="status" aria-live="polite" hidden></p>
         <div class="row-info">
-          <span id="arucoStatus">等待文创卡片</span>
+          <span id="arucoStatus">等待角色卡片</span>
           <div class="call-row">
             <button id="btnOpenIdentity" type="button" class="ghost-btn">人脸与声纹录入</button>
             <button id="calibrate" type="button" class="ghost-btn">校准当前坐姿</button>
           </div>
         </div>
-        <section class="feature" id="focusSuite"><h3>专注白噪音 &amp; 番茄钟</h3>
-          <div class="row-info"><div class="segmented" aria-label="专注白噪音"><button class="seg-btn active" data-noise="off">关闭</button><button class="seg-btn" data-noise="rain">细雨</button><button class="seg-btn" data-noise="breeze">微风</button></div>
-          <div class="call-row"><output id="timerDisplay">25:00</output><select id="timerMinutes" aria-label="专注时长"><option value="25">25 分钟</option><option value="1">1 分钟演示</option></select><button class="soft-btn" id="timerStart">开始</button><button class="ghost-btn" id="timerReset">重置</button></div></div>
-          <p id="timerStatus" class="muted" role="status"></p>
-        </section>
       </div>
 
       <div id="view-growth" role="tabpanel" class="deck-view" hidden>
@@ -773,7 +781,7 @@
           <div class="setting-row">
             <div>
               <h3>伴侣语音播报</h3>
-              <p class="muted">开启后，角色换魂、文字回复与状态提醒会自动用当前选定的统一音色朗读。</p>
+              <p class="muted">开启后，角色切换、文字回复与状态提醒会自动用当前选定的统一音色朗读。</p>
             </div>
             <button type="button" id="btnSound" class="icon-pill active" aria-pressed="true" title="切换伴侣语音播报">语音播报</button>
           </div>

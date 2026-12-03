@@ -995,7 +995,7 @@ void applyMouthOverlay(uint16_t* targetBuffer) {
 }
 
 #if USB_TEST_MODE
-void applyUsbCallOverlay(uint16_t* frame);
+void applyUsbDisplayOverlays(uint16_t* frame);
 #endif
 
 bool displayAnimJPEG(const char* filename, uint16_t* targetBuffer, bool drawIfBuffered, int animId) {
@@ -1005,7 +1005,7 @@ bool displayAnimJPEG(const char* filename, uint16_t* targetBuffer, bool drawIfBu
   }
   if (targetBuffer != nullptr && drawIfBuffered) {
 #if USB_TEST_MODE
-    applyUsbCallOverlay(targetBuffer);
+    applyUsbDisplayOverlays(targetBuffer);
 #endif
     tft.drawRGBBitmap(0, 0, targetBuffer, TFT_W, TFT_H);
   }

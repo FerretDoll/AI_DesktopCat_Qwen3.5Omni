@@ -117,7 +117,7 @@ class AISettingsTests(unittest.IsolatedAsyncioTestCase):
             response = await self.client.get(route, allow_redirects=False)
             self.assertEqual(response.status, 200, route)
             entry = await response.text()
-            for item in ('知途慧伴 · 楚灵智造', 'id="embodiedTwin"', 'id="settingsDialog"',
+            for item in ('<title>知途慧伴</title>', 'id="embodiedTwin"', 'id="settingsDialog"',
                          'id="callMic"', 'id="callVoice"', 'id="voicePreview"'):
                 self.assertIn(item, entry)
             for material in ('book', 'stroke'):

@@ -157,11 +157,14 @@ test('配方、限位、待机权重和表情编号跟固件源码一致', funct
     const weights = [...idleBody.match(/kWeightedIdleActionIds\[\] = \{([\s\S]*?)\}/)[1].matchAll(/\d+/g)].map(Number);
     assert.deepEqual(weights, FM.idleWeights);
 
-    assert.match(ino, /anim1-8: idle1\/idle2\/idle3\/surprise\/happy\/cry\/speechless\/boring/);
+    assert.equal(constexprInt('MAX_ANIMS'), FM.expressions().length);
     assert.deepEqual(FM.expressions().map(function (item) { return item.name; }),
         ['idle1', 'idle2', 'idle3', 'surprise', 'happy', 'cry', 'speechless', 'boring']);
-    assert.deepEqual(weightsIn('int pickRandomAnim'), [15, 30, 15, 5, 15, 5, 5, 10]);
-    assert.deepEqual(weightsIn('int pickIdleLikeAnim'), [15, 30, 15, 10]);
+    assert.deepEqual(weightsIn('int pickIdleLikeAnim'), [15, 30, 15]);
+    const expressionBody = sliceBetween(ino, 'int expressionToAnim', 'void startExpressionAnimation');
+    const animationIds = [...expressionBody.matchAll(/return isAnimAvailable\((\d+)\) \? \1 : pickIdleLikeAnim\(\);/g)]
+        .map(item => Number(item[1]));
+    assert.deepEqual(animationIds, [4, 5, 6, 7, 8]);
 
     const markers = [
         'key == "happy" || key == "excited" || key == "love"',

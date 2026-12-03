@@ -155,6 +155,37 @@ function paintCallOverlay(ctx, level, now) {
     }
 }
 
+function paintFocusOverlay(ctx, seconds, border) {
+    const left = (GLASS_W - 116) / 2, top = 21;
+    if (border) {
+        ctx.strokeStyle = '#77c6a8';
+        ctx.lineWidth = 4;
+        ctx.strokeRect(2, 2, GLASS_W - 4, GLASS_H - 4);
+    }
+    ctx.fillStyle = '#153b32';
+    ctx.fillRect(left + 3, top, 110, 34);
+    ctx.fillRect(left, top + 3, 116, 28);
+    ctx.strokeStyle = '#b4f2d6';
+    ctx.lineWidth = 2;
+    const x = left + 13, y = top + 11;
+    ctx.beginPath();
+    ctx.moveTo(x + 9, y + 3);
+    ctx.lineTo(x, y);
+    ctx.lineTo(x, y + 11);
+    ctx.lineTo(x + 9, y + 14);
+    ctx.lineTo(x + 18, y + 11);
+    ctx.lineTo(x + 18, y);
+    ctx.lineTo(x + 9, y + 3);
+    ctx.lineTo(x + 9, y + 14);
+    ctx.stroke();
+    ctx.fillStyle = '#b4f2d6';
+    ctx.font = 'bold 21px monospace';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    const stamp = [Math.floor(seconds / 60), seconds % 60].map(n => String(n).padStart(2, '0')).join(':');
+    ctx.fillText(stamp, left + 42, top + 18);
+}
+
 export function createFacePlayer(options = {}) {
     const onPaint = options.onPaint || (() => {});
     const canvas = takeCanvas(options.canvas);
@@ -168,7 +199,7 @@ export function createFacePlayer(options = {}) {
     const display = canvas.getContext('2d', {alpha: false}) || canvas.getContext('2d');
     if (!display) throw new Error('无法创建屏幕画布');
     let ctx = display;
-    let cleanFrame, callLevel = -1, callTimer;
+    let cleanFrame, callLevel = -1, callTimer, focusSeconds = -1;
     const cache = new Map();
     const smile = new Image();
     smile.src = SMILE_URL;
@@ -186,29 +217,29 @@ export function createFacePlayer(options = {}) {
     function emit() {
         hasPaint = true;
         readyResolve();
-        if (callLevel < 0) onPaint();
+        if (ctx === display) onPaint();
+        else if (callLevel < 0) composeDisplay();
     }
 
     function enterVisual(target = ctx) {
         target.setTransform(0, -PANEL_H / GLASS_W, PANEL_W / GLASS_H, 0, 0, PANEL_H);
     }
 
-    function composeCallDisplay() {
+    function composeDisplay() {
         display.drawImage(cleanFrame, 0, 0);
-        if (callLevel >= 0 && mode !== 'solid') {
+        if (mode !== 'solid' && (callLevel >= 0 || focusSeconds >= 0)) {
             enterVisual(display);
-            paintCallOverlay(display, callLevel, performance.now());
+            if (focusSeconds >= 0) paintFocusOverlay(display, focusSeconds, callLevel < 0);
+            if (callLevel >= 0) paintCallOverlay(display, callLevel, performance.now());
             display.setTransform(1, 0, 0, 1, 0, 0);
         }
         onPaint();
     }
 
-    function setCallDisplay(level) {
-        const active = level >= 0;
-        const wasActive = callLevel >= 0;
-        callLevel = active ? Math.min(100, level) : -1;
-        if (active === wasActive) return;
-        if (active) {
+    function updateComposition() {
+        const active = callLevel >= 0 || focusSeconds >= 0;
+        const wasActive = ctx !== display;
+        if (active && !wasActive) {
             if (!cleanFrame) {
                 cleanFrame = document.createElement('canvas');
                 cleanFrame.width = PANEL_W;
@@ -216,13 +247,26 @@ export function createFacePlayer(options = {}) {
             }
             ctx = cleanFrame.getContext('2d', {alpha: false});
             ctx.drawImage(canvas, 0, 0);
-            composeCallDisplay();
-            callTimer = setInterval(composeCallDisplay, FRAME_MS);
-        } else {
-            clearInterval(callTimer);
+        } else if (!active && wasActive) {
             ctx = display;
-            composeCallDisplay();
         }
+        if (active || wasActive) composeDisplay();
+    }
+
+    function setCallDisplay(level) {
+        const active = level >= 0;
+        const wasActive = callLevel >= 0;
+        callLevel = active ? Math.min(100, level) : -1;
+        if (active === wasActive) return;
+        updateComposition();
+        if (active) callTimer = setInterval(composeDisplay, FRAME_MS);
+        else clearInterval(callTimer);
+    }
+
+    function setFocusDisplay(seconds) {
+        focusSeconds = seconds;
+        if (seconds >= 0 && mode === 'solid') reset();
+        updateComposition();
     }
 
     function fill(color) {
@@ -542,7 +586,7 @@ export function createFacePlayer(options = {}) {
     return {
         canvas: () => canvas,
         ready: () => ready,
-        play, stop, reset, showColor, showText, setCallDisplay,
+        play, stop, reset, showColor, showText, setCallDisplay, setFocusDisplay,
         setCalmIdle,
         calmIdle: () => calmIdle
     };
