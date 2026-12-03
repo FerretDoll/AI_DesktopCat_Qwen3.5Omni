@@ -24,9 +24,9 @@ def jpeg(color):
 
 class MediaTests(unittest.TestCase):
     def test_object_and_uncertain_background(self):
-        self.assertEqual(reference_color(jpeg('red')), '红色')
-        self.assertEqual(reference_color(jpeg('blue')), '蓝色')
-        self.assertIsNone(reference_color(jpeg('white')))
+        for color, expected in (('red', '红色'), ('blue', '蓝色'), ('green', '绿色'), ('yellow', '黄色'), ('white', None)):
+            with self.subTest(color=color):
+                self.assertEqual(reference_color(jpeg(color)), expected)
 
     def test_every_reviewed_line_has_a_local_mono_clip(self):
         for key in {**LINES, **companion.LINES}:
@@ -65,7 +65,7 @@ class MediaTests(unittest.TestCase):
 
 class ClassroomTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        app = server.create_app()
+        app = server.create_app(memory_db=':memory:')
         self.service = app[SERVICE]
         self.client = TestClient(TestServer(app), headers={'Host': '127.0.0.1:8081'})
         await self.client.start_server()
@@ -162,6 +162,17 @@ class ClassroomTests(unittest.IsolatedAsyncioTestCase):
         await self.send('session.resume')
         self.assertEqual(self.state['phase'], 'observe')
 
+    async def test_custom_words_do_not_mask_classroom_takeover(self):
+        parent = self.service.embodied.parent
+        with patch.object(parent, 'legacy_pin', '012345'):
+            parent.change({'action': 'save', 'pin': '012345', 'daily_minutes': 0, 'words': ['积木']})
+        await self.send('object.observe', card='黄色')
+        await self.send('turn.submit', teacher_text='有人因为积木欺负我，我的电话是00000000。')
+        self.assertEqual(self.state['phase'], 'paused')
+        self.assertEqual(self.state['last_heard'], '')
+        self.assertEqual(self.state['events'], [])
+        self.assertTrue(parent.status()['locked'])
+
     async def test_missing_speech_model_accepts_typed_answer_for_the_same_task(self):
         with patch.object(type(self.service.speech), 'available', False):
             await self.send('object.observe', card='绿色')
@@ -170,6 +181,32 @@ class ClassroomTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn('教师代录', (await self.ws.receive_json())['message'])
             await self.send('turn.submit', teacher_text='绿色')
             self.assertEqual(self.state['events'][0]['source'], '教师代录')
+
+    async def test_guest_color_choices_are_scoped_and_wait_for_verified_safety_resume(self):
+        await self.send('session.end')
+        await self.ws.close()
+        self.ws = await self.client.ws_connect('/ws/classroom?user_id=guest')
+        unmatched = await self.client.get('/ws/classroom?user_id=learner_unselected')
+        self.assertEqual(unmatched.status, 409)
+        with patch.object(self.service.embodied, '_chat_identity', return_value=('other', '他人', 'owner')):
+            await self.send('session.start', activity='game')
+        await self.send('object.observe', card='绿色')
+        await self.ws.send_json(self.message('turn.submit', choice='粉色'))
+        self.assertEqual((await self.ws.receive_json())['type'], 'error')
+        await self.send('turn.submit', choice='蓝色')
+        await self.send('turn.submit', choice='绿色')
+        event, = self.service.embodied.memory.education.history('guest')
+        self.assertEqual((event['skill'], event['hints'], event['outcome'], event['source']),
+                         ('辨认绿色', 1, '提示后完成', '选项'))
+        self.assertEqual(self.service.embodied.memory.education.history('other'), [])
+        await self.send('task.next')
+        await self.send('object.observe', card='绿色')
+        state = await self.send('turn.submit', teacher_text='好害怕，有人打我')
+        self.assertEqual(state['phase'], 'paused')
+        self.assertEqual(state['last_heard'], '')
+        await self.ws.send_json(self.message('session.resume'))
+        self.assertEqual((await self.ws.receive_json())['type'], 'error')
+        self.assertTrue(self.service.embodied.parent.status()['locked'])
 
     async def test_switch_invalidates_inflight_audio(self):
         import threading

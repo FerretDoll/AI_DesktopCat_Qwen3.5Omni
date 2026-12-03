@@ -66,7 +66,9 @@
         </div>
         <div id="callStrip" class="call-preview" aria-hidden="true">
           <video id="callPreview" autoplay muted playsinline aria-label="本机摄像头镜像预览"></video>
-          <img id="callRobotPreview" alt="机器人摄像头预览" hidden>
+          <img id="callRobotPreview" alt="机器人摄像头镜像预览" hidden>
+          <canvas id="callFaceCanvas" class="call-face-canvas" aria-hidden="true"></canvas>
+          <span id="callFaceBadge" class="call-face-badge" data-state="detecting" aria-live="polite" hidden>检测中…</span>
         </div>
       </div>
       <div class="stage-footer">
@@ -106,12 +108,21 @@
     <section class="card deck-card">
     <nav class="main-tabs" role="tablist" aria-label="核心工作区">
       <button type="button" class="nav-tab active" data-view="chat" role="tab" aria-selected="true">互动对话</button>
+      <button type="button" class="nav-tab" data-view="education" role="tab" aria-selected="false" hidden>启蒙任务</button>
       <button type="button" class="nav-tab" data-view="vision" role="tab" aria-selected="false">视觉感知</button>
       <button type="button" class="nav-tab" data-view="growth" role="tab" aria-selected="false">成长与家长</button>
       <button type="button" class="nav-tab" data-view="cognition" role="tab" aria-selected="false">情感与记忆</button>
       <button type="button" class="nav-tab" data-view="hardware" role="tab" aria-selected="false">硬件调试</button>
     </nav>
       <!-- 工作区 1：互动对话 -->
+      <section id="parentBanner" class="feature" aria-label="互动状态" hidden>
+        <p id="parentStatus" role="alert"></p>
+        <form id="parentUnlockForm" class="call-row" hidden>
+          <label>家长验证码 <input id="parentUnlockPin" type="password" inputmode="numeric" maxlength="12" autocomplete="off" required></label>
+          <button type="submit" class="primary-btn">验证并恢复互动</button>
+        </form>
+        <p id="parentUnlockMessage" role="status" hidden></p>
+      </section>
       <div id="view-chat" role="tabpanel" class="deck-view active">
         <div class="view-head"><h2>互动对话</h2></div>
         <section id="dialogue" class="chat-pane" aria-label="互动对话">
@@ -134,10 +145,14 @@
           <div id="chatLog" class="chat-log" role="log" aria-label="对话记录"></div>
           <div class="call-row">
             <button id="callButton" type="button" class="primary-btn" aria-pressed="false" disabled>开启实时对话</button>
+            <button id="wakeToggle" type="button" class="ghost-btn" aria-pressed="true" title="说「你好知学侠」开启实时对话，唤醒词在本机识别" hidden>语音唤醒已开</button>
             <button id="callMic" type="button" class="ghost-btn" aria-pressed="false" hidden><span class="mic-label">静音麦克风</span></button>
             <button id="callCamera" type="button" class="ghost-btn" aria-controls="callStrip" aria-expanded="false">开启视频画面</button>
             <button id="btnVoiceChat" type="button" class="soft-btn" aria-pressed="false"><span>单句语音</span></button>
-            <button id="btnOwnerOnly" type="button" class="soft-btn owner-toggle active" aria-pressed="true" title="默认仅识别主人声音，点击可切换允许听取其他声音">只听主人</button>
+            <button id="btnOwnerOnly" type="button" class="owner-toggle" role="switch" aria-label="只听主人" aria-checked="true">
+              <span aria-hidden="true" data-owner-only="true">只听主人</span>
+              <span aria-hidden="true" data-owner-only="false">听所有人</span>
+            </button>
           </div>
           <small id="voiceHint" role="status">仅供成人本人使用。实时对话将向千问发送声音，开启画面后也会共享视频。</small>
           <form id="chatForm" class="chat-bar">
@@ -147,6 +162,76 @@
         </section>
       </div>
 
+      <div id="view-education" class="deck-view" role="tabpanel" hidden>
+        <div class="view-head"><h2>启蒙任务</h2></div>
+        <nav class="call-row" aria-label="启蒙活动">
+          <button class="soft-btn" id="eduActivityTasks" type="button" aria-pressed="true">问答练习</button>
+          <button class="soft-btn" id="eduActivityBook" type="button" aria-pressed="false">绘本跟读</button>
+          <button class="soft-btn" id="eduActivityStroke" type="button" aria-pressed="false">笔画练习</button>
+        </nav>
+        <section class="feature" id="educationTasks" aria-label="当前任务">
+          <div class="call-row" id="eduRecommendation" hidden>
+            <p class="muted" id="eduNextLesson" role="status"></p>
+            <button class="primary-btn" type="button" id="eduRecommended">开始推荐练习</button>
+          </div>
+          <div class="call-row"><label>主题 <select id="eduTopic">
+            <option value="color">颜色认知</option>
+            <option value="number">数数、比较与加法</option>
+            <option value="sort">物品分类</option>
+            <option value="courtesy">礼貌表达</option>
+            <option value="emotion">情绪识别</option>
+            <option value="habits">生活习惯</option>
+          </select></label>
+            <button class="soft-btn" type="button" id="eduStart" disabled>按主题练习</button></div>
+          <h3 id="eduQuestion"></h3><div id="eduVisual" class="task-visual"></div>
+          <div class="call-row" id="eduChoices"></div>
+          <button class="ghost-btn" type="button" id="eduVoice" hidden>用电脑麦克风作答</button>
+          <p id="eduFeedback" role="status"></p><p id="eduReason" class="muted"></p>
+          <details id="eduCurriculum" hidden>
+            <summary>学习目标与课程依据</summary>
+            <p id="eduObjective"></p>
+            <a id="eduSource" rel="noreferrer"></a>
+          </details>
+        </section>
+        <section class="feature materials" id="educationMaterials" hidden>
+          <div id="materialBook">
+            <div class="setting-row"><div><h3 id="materialBookTitle">绘本跟读</h3><p class="muted" id="materialBookProgress"></p></div>
+              <a class="ghost-btn" href="/api/embodied/learning/material-print/book" target="_blank" rel="noopener">打印绘本</a></div>
+            <div class="book-spread" id="materialBookSpread" hidden>
+              <div class="book-art"><img id="materialArt" alt=""></div>
+              <div class="book-copy">
+                <p id="materialPageCount" class="muted"></p><h4 id="materialPageTitle"></h4>
+                <p id="materialStory"></p>
+                <p class="book-line"><span>跟读</span><strong id="materialLine"></strong></p>
+                <div class="call-row"><button class="soft-btn" type="button" id="materialNarrate">朗读本页</button>
+                  <button class="soft-btn" type="button" id="materialListen">听跟读句</button>
+                  <button class="primary-btn" type="button" id="materialRead">开始跟读</button></div>
+              </div>
+            </div>
+            <div class="call-row"><button class="ghost-btn" type="button" id="materialBack">上一页</button>
+              <button class="soft-btn" type="button" id="materialNext">下一页</button></div>
+          </div>
+          <div id="materialStroke" hidden>
+            <div class="setting-row"><div><h3>笔画练习</h3><p class="muted" id="materialStrokeProgress"></p></div>
+              <a class="ghost-btn" href="/api/embodied/learning/material-print/stroke" target="_blank" rel="noopener">打印 AR 练习卡</a></div>
+            <div class="stroke-layout">
+              <canvas id="materialTrace" width="360" height="360" aria-label="田字格，按笔顺拖动描写"></canvas>
+              <div><label>练习汉字 <select id="materialGlyph"></select></label>
+                <p id="materialStrokeHint"></p>
+                <div class="call-row"><button class="soft-btn" type="button" id="materialDemo">播放笔顺</button>
+                  <button class="ghost-btn" type="button" id="materialClear">重新描写</button>
+                  <button class="primary-btn" type="button" id="materialNextStroke" hidden>练习下一个汉字</button></div>
+                <p><a id="materialStrokeSource" rel="noreferrer">笔顺规范</a></p>
+              </div>
+            </div>
+          </div>
+          <p id="materialFeedback" role="status"></p>
+          <div class="call-row"><button class="soft-btn" type="button" id="materialCamera">开启摄像头</button>
+            <p class="muted" id="materialCameraStatus" role="status"></p></div>
+          <canvas id="materialPreview" width="640" height="360" aria-label="绘本或 AR 练习卡的本机取景" hidden></canvas>
+          <video id="materialVideo" autoplay playsinline muted hidden></video>
+        </section>
+      </div>
       <!-- 工作区 2：视觉感知（手势 ⇄ 人脸 + 录入 + ArUco + 学习模式护眼） -->
       <div id="view-vision" role="tabpanel" class="deck-view" hidden>
         <div class="view-head">
@@ -156,6 +241,7 @@
           </div>
           <div class="head-right">
             <span id="postureBadge" class="status-badge">护眼与门禁 · 专注模式生效</span>
+            <a class="soft-btn" href="/classroom">观察物品</a>
             <button id="btnCamera" type="button" class="primary-btn">开启摄像头</button>
           </div>
         </div>
@@ -163,7 +249,7 @@
         <div id="introBanner" hidden role="status">遇见新朋友了。在互动对话里告诉我你的名字，我会记住你的脸和这次相遇。</div>
         <div class="camera-stage">
           <video id="camVideo" autoplay muted playsinline></video>
-          <img id="camRobotPreview" alt="机器人摄像头预览" hidden>
+          <img id="camRobotPreview" alt="机器人摄像头镜像预览" hidden>
           <canvas id="visionCanvas" width="640" height="360"></canvas>
           <div id="camEmpty" class="cam-empty">开启摄像头，查看镜像预览。</div>
           <div id="camLegend" class="cam-legend">摄像头未开启</div>
@@ -175,6 +261,7 @@
             <div class="segmented" role="radiogroup" aria-label="追踪模式">
               <button type="button" class="seg-btn active" role="radio" data-track="hand" aria-checked="true">手势跟随</button>
               <button type="button" class="seg-btn" role="radio" data-track="face" aria-checked="false">人脸识别</button>
+              <button type="button" class="seg-btn" role="radio" data-track="expression" aria-checked="false">表情观察</button>
               <button type="button" class="seg-btn" role="radio" data-track="off" aria-checked="false">关闭</button>
             </div>
           </div>
@@ -187,6 +274,7 @@
             </div>
           </div>
         </div>
+        <p id="expressionObservation" class="muted" role="status" aria-live="polite" hidden></p>
         <div class="row-info">
           <span id="arucoStatus">等待文创卡片</span>
           <div class="call-row">
@@ -197,13 +285,47 @@
         <section class="feature" id="focusSuite"><h3>专注白噪音 &amp; 番茄钟</h3>
           <div class="row-info"><div class="segmented" aria-label="专注白噪音"><button class="seg-btn active" data-noise="off">关闭</button><button class="seg-btn" data-noise="rain">细雨</button><button class="seg-btn" data-noise="breeze">微风</button></div>
           <div class="call-row"><output id="timerDisplay">25:00</output><select id="timerMinutes" aria-label="专注时长"><option value="25">25 分钟</option><option value="1">1 分钟演示</option></select><button class="soft-btn" id="timerStart">开始</button><button class="ghost-btn" id="timerReset">重置</button></div></div>
+          <p id="timerStatus" class="muted" role="status"></p>
         </section>
       </div>
 
       <div id="view-growth" role="tabpanel" class="deck-view" hidden>
         <div class="view-head"><div><h2>成长与家长</h2><p id="insightStatus" class="muted" role="status">本机记录的陪伴足迹</p></div>
-          <button id="demoHistory" class="soft-chip" type="button" aria-label="显示历史演示基线" aria-pressed="false" disabled>仅看今日实时</button>
+          <button id="demoHistory" class="soft-chip" type="button" aria-pressed="false" hidden>图表演示</button>
         </div>
+        <section class="feature" aria-labelledby="officialResourcesHeading" hidden>
+          <h3 id="officialResourcesHeading">官方学习资源</h3>
+          <div class="call-row">
+            <a class="soft-btn" href="https://www.smartedu.cn/" rel="noreferrer">国家智慧教育公共服务平台</a>
+            <a class="soft-btn" href="https://basic.smartedu.cn/" rel="noreferrer">国家中小学智慧教育平台</a>
+          </div>
+        </section>
+        <section class="feature" hidden><h3>启蒙知识点掌握曲线</h3>
+          <div id="eduHistory"></div>
+          <details id="eduRecaps" open hidden>
+            <summary>最近练习小结</summary>
+            <ol id="eduRecapList"></ol>
+          </details>
+          <details id="eduMaterialCompletions" open hidden>
+            <summary>绘本与笔画完成记录</summary>
+            <ol id="eduMaterialList"></ol>
+          </details>
+          <div class="call-row"><label>报告月份 <input type="month" id="eduMonth"></label>
+            <a class="soft-btn" id="eduReport" download>导出成长月报 HTML</a>
+            <button type="button" class="soft-btn" id="eduReportPDF">导出成长月报 PDF</button></div>
+          <div class="call-row"><label>周内任一天 <input type="date" id="eduWeek"></label>
+            <a class="soft-btn" id="eduWeekReport" download>导出成长周报 HTML</a>
+            <button type="button" class="soft-btn" id="eduWeekReportPDF">导出成长周报 PDF</button></div>
+          <p id="eduReportMessage" class="muted" role="status"></p>
+        </section>
+        <section class="feature" hidden><h3>本机家长管控</h3>
+          <p id="parentUsage" role="status"></p>
+          <label>每日互动限额（分钟，0 为不限） <input id="parentMinutes" type="number" min="0" max="1440" value="0"></label>
+          <label>封禁词（每行一个） <textarea id="parentWords" rows="2"></textarea></label>
+          <label>家长验证码 <input id="parentPin" type="password" inputmode="numeric" maxlength="12" autocomplete="off"></label>
+          <button id="parentSave" class="soft-btn">保存管控设置</button>
+          <p id="parentMessage" role="status"></p>
+        </section>
         <div class="metrics">
           <div>相识天数<b id="daysTogether">—</b></div><div>连续打卡<b id="streakDays">—</b></div>
           <div>羁绊进化<b id="bondLevel">—</b><progress id="bondProgress" max="100" value="0" aria-label="羁绊经验"></progress></div>
@@ -332,6 +454,22 @@
             </div>
 
             <div class="sub-card">
+              <div class="sub-head"><strong>屏幕测试</strong></div>
+              <div class="call-row" aria-label="纯色测试">
+                <button type="button" class="soft-btn" data-screen-color="0">红色</button>
+                <button type="button" class="soft-btn" data-screen-color="1">绿色</button>
+                <button type="button" class="soft-btn" data-screen-color="2">蓝色</button>
+                <button type="button" class="soft-btn" data-screen-color="3">白色</button>
+                <button type="button" class="soft-btn" data-screen-color="4">黑色</button>
+              </div>
+              <form id="screenTestForm" class="inline-form">
+                <input id="screenText" maxlength="48" aria-label="测试文字" value="你好，知学侠机器人！" required>
+                <button type="submit" class="soft-btn">显示文字</button>
+              </form>
+              <small id="screenTestStatus" role="status"></small>
+            </div>
+
+            <div class="sub-card">
               <div class="sub-head">
                 <strong>USB 实机串口连接</strong>
                 <span id="usbState" class="muted" role="status">未连接（当前为本地预演）</span>
@@ -361,6 +499,84 @@
             </div>
           </div>
         </div>
+        <details class="feature" id="desktopMap" hidden>
+          <summary>桌面定位与地图</summary>
+          <p class="muted">标定后可选择平面地标或无标记视觉定位。</p>
+          <div class="call-row">
+            <a class="soft-btn" href="/api/desktop-map/print/calibrate">标定棋盘</a>
+            <a class="soft-btn" href="/api/desktop-map/print/landmarks">定位地标</a>
+            <button id="mapCamera" type="button" class="primary-btn" aria-pressed="false">开启定位相机</button>
+          </div>
+          <div class="desktop-map-grid">
+            <div>
+              <div class="desktop-map-media" id="mapMedia" hidden>
+                <video id="mapVideo" autoplay muted playsinline></video>
+                <img id="mapRobotVideo" alt="定位用机器人摄像头画面" hidden>
+              </div>
+              <div class="call-row" id="mapCalibrationControls">
+                <button id="mapSample" type="button" class="soft-btn" disabled>采集棋盘画面</button>
+                <button id="mapDiscard" type="button" class="ghost-btn" disabled>撤销上张</button>
+                <button id="mapCalibrate" type="button" class="primary-btn" disabled>计算标定</button>
+              </div>
+              <div class="call-row" id="mapTrackControls" hidden>
+                <label for="mapMode">定位方式</label><select id="mapMode"><option value="track">平面地标</option><option value="visual">无标记视觉</option></select>
+                <button id="mapTrack" type="button" class="primary-btn" aria-pressed="false">开始定位</button>
+                <button id="mapClear" type="button" class="ghost-btn">清除地图</button>
+                <button id="mapRecalibrate" type="button" class="ghost-btn">重设标定</button>
+              </div>
+              <p id="mapStatus" class="muted" role="status" aria-live="polite">采集至少 8 个不同角度的棋盘画面，或导入已有标定。</p>
+              <div class="call-row">
+                <button id="mapExport" type="button" class="soft-btn" disabled>保存地图 JSON</button>
+                <button id="mapScale" type="button" class="soft-btn" disabled hidden>用 30 号地标校准米制</button>
+                <button id="mapVisualExport" type="button" class="soft-btn" disabled hidden>导出视觉轨迹</button>
+                <label class="desktop-map-file">导入地图 <input id="mapFile" type="file" accept="application/json,.json"></label>
+              </div>
+            </div>
+            <div>
+              <canvas id="mapPlot" width="560" height="320" aria-label="桌面定位地图与相机轨迹"></canvas>
+              <div class="call-row" id="mapTargetControls"><label>目标地标 <select id="mapTarget" disabled><option value="">未选择</option></select></label>
+                <output id="mapDistance" aria-live="polite"></output></div>
+              <div class="call-row" id="mapProjectionControl" hidden><label for="mapProjection">视图</label>
+                <select id="mapProjection"><option value="z">X–Z 平面</option><option value="y">X–Y 平面</option></select></div>
+              <p class="muted" id="mapPose"></p>
+            </div>
+          </div>
+          <details class="depth-map" id="depthMap">
+            <summary>深度障碍地图与路线预演</summary>
+            <p class="muted">上传同一取景的配准图像。彩色图中应完整看到平贴在地面的 30 号地标，黑边外侧为 60 毫米。</p>
+            <form id="depthForm" class="call-row">
+              <label>彩色图 <input id="depthColor" type="file" accept="image/jpeg,.jpeg,.jpg" required></label>
+              <label>16 位深度 PNG <input id="depthInput" type="file" accept="image/png,.png" required></label>
+              <label>每米深度数值 <input id="depthUnits" type="number" min="1" max="65535" step="1" value="1000" required></label>
+              <button id="depthUpload" type="submit" class="soft-btn" disabled>加入取景</button>
+            </form>
+            <p class="muted">每格 5 厘米。浅色是已观测地面，棕色是障碍，灰色是未知区域。依次点击起点和终点，也可用方向键和回车键选点。</p>
+            <canvas id="depthCanvas" width="432" height="432" tabindex="0" aria-label="障碍网格，方向键移动，回车选点" hidden></canvas>
+            <div class="call-row">
+              <label>预演净距（厘米） <input id="depthClearance" type="number" min="0" max="40" step="1" value="15" required></label>
+              <button id="depthPlan" type="button" class="soft-btn" disabled>预演路线</button>
+              <button id="depthClear" type="button" class="ghost-btn" disabled>清空障碍地图</button>
+            </div>
+            <p class="muted" id="depthStatus" role="status">请先完成或导入相机标定。</p>
+          </details>
+        </details>
+        <details class="feature" id="spectralWorkbench" hidden>
+          <summary>可见光与近红外配准</summary>
+          <p class="muted">选择同一场景、取景范围接近的两张图。配准成功后可查看近红外边缘在可见光图中的位置。</p>
+          <form id="spectralForm" class="call-row">
+            <label class="desktop-map-file">可见光图像 <input id="spectralRgb" type="file" accept="image/jpeg,image/png,image/tiff,.tif,.tiff" required></label>
+            <label class="desktop-map-file">近红外图像 <input id="spectralNir" type="file" accept="image/jpeg,image/png,image/tiff,.tif,.tiff" required></label>
+            <button type="submit" class="primary-btn" id="spectralApply">对齐并叠加</button>
+          </form>
+          <p id="spectralStatus" class="muted" role="status" aria-live="polite"></p>
+          <p id="spectralScene" class="muted" role="status" aria-live="polite" hidden></p>
+          <div id="spectralResult" class="spectral-results" hidden>
+            <figure><img id="spectralShowRgb" alt="处理后的可见光参考图"><figcaption>可见光</figcaption></figure>
+            <figure><img id="spectralShowNir" alt="对齐到可见光坐标的近红外图"><figcaption>对齐的近红外</figcaption></figure>
+            <figure><img id="spectralShowOverlay" alt="可见光上以橙色显示的近红外结构边缘"><figcaption>近红外边缘叠加</figcaption>
+              <a id="spectralDownload" class="soft-btn" download="desktopcat-nir-overlay.jpg">保存叠加图</a></figure>
+          </div>
+        </details>
       </div>
     </section>
   </main>
@@ -480,6 +696,10 @@
               <button id="faceSetFamily" type="button" class="text-btn" disabled>设为家庭成员</button>
               <button id="faceDeleteSelected" type="button" class="text-btn danger-text" disabled>删除所选</button>
             </div>
+            <form id="faceRenameForm" class="inline-form" hidden>
+              <input id="faceRenameName" aria-label="新称呼" placeholder="输入新称呼" maxlength="24" required>
+              <button type="submit" class="soft-btn">保存新称呼</button>
+            </form>
           </div>
           <small id="faceEnrollHint" class="muted" role="status"></small>
         </section>
@@ -575,7 +795,8 @@
           <div class="setting-row">
             <div>
               <h3>本地隐私与数据主权</h3>
-              <p class="muted">一键清除本机保存的三层记忆、成长足迹、人脸特征、声纹模型与 MCP 审计记录。</p>
+              <p id="localStorageStatus" class="muted" role="status">正在检查当前数据库。</p>
+              <p class="muted">清除当前数据库中的陪伴记忆、成长足迹、人脸、声纹与 MCP 审计记录。备份需单独管理。</p>
             </div>
             <button class="ghost-btn danger-text" id="clearLocal" type="button">清空本地数据</button>
           </div>

@@ -81,6 +81,40 @@ class VoiceprintTests(unittest.TestCase):
         self.assertAlmostEqual(float(np.linalg.norm(vector)), 1.0, places=6)
         self.assertLess(elapsed_ms, 15.0)
 
+    def test_reenrolling_same_owner_keeps_id_and_uses_the_new_model(self):
+        class SpeakerModel:
+            vector = np.eye(192, dtype=np.float32)[0]
+
+            def embedding(self, _pcm):
+                return self.vector
+
+        with tempfile.TemporaryDirectory() as directory:
+            db = Path(directory) / 'voice.db'
+            old = VoiceprintEngine(db_path=db)
+            owner = old.enroll('主人', self.owner_clips, role='owner')
+            previous_scope = old.profile_id(owner['speaker_id'])
+            old.close()
+
+            model = SpeakerModel()
+            upgraded = VoiceprintEngine(db_path=db, models=model)
+            try:
+                self.assertFalse(upgraded.list_speakers()[0]['neural_ready'])
+                self.assertTrue(upgraded.check_study_gate(self.owner_probe, study_mode=True)['allowed'])
+                result = upgraded.enroll('主人', self.owner_clips, role='owner')
+                self.assertEqual(result['speaker_id'], owner['speaker_id'])
+                self.assertEqual(upgraded.profile_id(result['speaker_id']), previous_scope)
+                self.assertTrue(upgraded.list_speakers()[0]['neural_ready'])
+            finally:
+                upgraded.close()
+
+            reopened = VoiceprintEngine(db_path=db, models=model)
+            try:
+                self.assertTrue(reopened.check_study_gate(self.owner_probe, study_mode=True)['allowed'])
+                model.vector = np.eye(192, dtype=np.float32)[1]
+                self.assertFalse(reopened.check_study_gate(self.owner_probe, study_mode=True)['allowed'])
+            finally:
+                reopened.close()
+
     def test_short_speech_is_rejected_and_wav_roundtrip_keeps_pcm(self):
         with self.assertRaises(ValueError) as caught:
             extract_embedding(synth_voice(125, seconds=0.12, kind="male", seed=1))

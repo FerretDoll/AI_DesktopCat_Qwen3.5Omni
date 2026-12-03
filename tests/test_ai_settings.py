@@ -21,7 +21,7 @@ class AISettingsTests(unittest.IsolatedAsyncioTestCase):
         env = patch.dict(os.environ, {}, clear=True)
         env.start()
         self.addCleanup(env.stop)
-        self.client = TestClient(TestServer(usb_test_server.create_app(settings_file=self.file)),
+        self.client = TestClient(TestServer(usb_test_server.create_app(settings_file=self.file, memory_db=':memory:')),
                                  headers={'Host': '127.0.0.1:8081'})
         await self.client.start_server()
         self.addAsyncCleanup(self.client.close)
@@ -120,7 +120,10 @@ class AISettingsTests(unittest.IsolatedAsyncioTestCase):
             for item in ('知途慧伴 · 楚灵智造', 'id="embodiedTwin"', 'id="settingsDialog"',
                          'id="callMic"', 'id="callVoice"', 'id="voicePreview"'):
                 self.assertIn(item, entry)
-            self.assertNotIn('target="_blank"', entry)
+            for material in ('book', 'stroke'):
+                self.assertIn(f'href="/api/embodied/learning/material-print/{material}" '
+                              'target="_blank" rel="noopener"', entry)
+            self.assertEqual(entry.count('target="_blank"'), 2)
         for route, target in (('/hardware', '/?tab=hardware'), ('/settings', '/?modal=settings'),
                               ('/video-chat', '/?tab=chat&mode=video')):
             redirect = await self.client.get(route, allow_redirects=False)

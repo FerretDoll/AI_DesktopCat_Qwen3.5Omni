@@ -5,7 +5,6 @@ never the original photographs.
 """
 
 import re
-import sqlite3
 import threading
 import time
 import uuid
@@ -15,6 +14,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from .database import connect
 from .identity_roles import name_key, role_fields
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -61,7 +61,7 @@ def _smooth(old, target):
 class FaceIdentityEngine:
     """Detect all faces, recognize enrolled people simultaneously, and follow primary face."""
 
-    def __init__(self, models_dir=None, db_path=None):
+    def __init__(self, models_dir=None, db_path=None, *, db_key=None):
         cascade = cv2.data.haarcascades + 'haarcascade_frontalface_alt2.xml'
         self._cascade = cv2.CascadeClassifier(cascade)
         self._yunet = None
@@ -77,11 +77,10 @@ class FaceIdentityEngine:
         self._recognizers = {}
         self._streaks = {}
         if db_path is not None:
-            self._init_db(db_path)
+            self._init_db(db_path, db_key)
 
-    def _init_db(self, db_path):
-        self._db = sqlite3.connect(str(db_path), timeout=10.0, check_same_thread=False)
-        self._db.row_factory = sqlite3.Row
+    def _init_db(self, db_path, db_key):
+        self._db = connect(db_path, key=db_key, timeout=10.0)
         with self._db:
             self._db.execute('PRAGMA secure_delete=ON')
             self._db.execute("""
@@ -184,6 +183,15 @@ class FaceIdentityEngine:
         found = self._cascade.detectMultiScale(
             gray, scaleFactor=1.1, minNeighbors=3, minSize=(24, 24))
         return [(int(x), int(y), int(w), int(h)) for x, y, w, h in found]
+
+    @property
+    def has_landmarks(self):
+        return self._yunet is not None
+
+    def detect_landmarks(self, image):
+        """Return YuNet geometry without touching identity templates or recognition streaks."""
+        with self._lock:
+            return self._detect_faces(image) if self.has_landmarks else []
 
     def _largest_face(self, bgr):
         boxes = self._detect_faces(bgr)
@@ -515,16 +523,25 @@ class FaceIdentityEngine:
             for user_id, user in self._users.items()
         )
 
-    def rename_owner(self, name, *, user_id):
+    def rename_user(self, name, *, user_id, required_role=None):
         with self._lock:
-            owner = self._users.get(user_id)
-            if owner is None or owner['role'] != 'owner' or owner['name'] == name:
-                return
+            user = self._users.get(user_id)
+            if user is None or (required_role and user['role'] != required_role):
+                return {'ok': False, 'updated': 0}
+            if user['name'] == name:
+                return {'ok': True, 'updated': 0}
+            if not required_role and any(uid != user_id and name_key(other['name']) == name_key(name)
+                   for uid, other in self._users.items()):
+                raise ValueError('该称呼已属于另一张人脸，请换个称呼')
             if self._db is not None:
                 with self._db:
                     self._db.execute('UPDATE enrolled_faces SET name=? WHERE user_id=?', (name, user_id))
-            owner['name'] = name
+            user['name'] = name
             self._publish_user_summary()
+            return {'ok': True, 'updated': 1}
+
+    def rename_owner(self, name, *, user_id):
+        return self.rename_user(name, user_id=user_id, required_role='owner')
 
     def delete_user(self, user_id=None) -> dict:
         return self.delete_users(None if user_id is None else [user_id])

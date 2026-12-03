@@ -120,15 +120,17 @@ class InsightsTests(unittest.TestCase):
 
     def test_demo_is_repeatable_opt_in_history_never_fabricates_today(self):
         engine = InsightsEngine()
-        plain = engine.build_overview(include_demo_history=False)
-        seeded = engine.build_overview()
-        self.assertEqual(engine.build_overview(), seeded)
+        plain = engine.build_overview()
+        seeded = engine.build_overview(include_demo_history=True)
+        self.assertEqual(engine.build_overview(include_demo_history=True), seeded)
         self.assertEqual(plain["days_together"], 0)
         self.assertFalse(plain["is_demo_baseline"])
         self.assertIsNone(plain["posture_good_rate"])
         self.assertTrue(seeded["is_demo_baseline"])
-        self.assertEqual(seeded["days_together"], 14)
-        self.assertEqual(seeded["streak_days"], 13)
+        self.assertEqual(seeded["demo_days"], 13)
+        for field in ("days_together", "streak_days", "total_interactions", "posture_good_rate", "parent_report",
+                      "how_robot_sees_owner", "education", "recent_practice"):
+            self.assertEqual(seeded[field], plain[field], field)
         cells = seeded["heatmap"]
         self.assertEqual(len(cells), 84)
         for i, cell in enumerate(cells):
@@ -136,13 +138,25 @@ class InsightsTests(unittest.TestCase):
             self.assertEqual((cell["date"], cell["weekday"], cell["is_today"]), (day.isoformat(), day.weekday(), i == 83))
             self.assertIn(cell["level"], range(5))
         self.assertEqual(cells[-1]["count"], 0)
+        self.assertEqual(sum(cell["count"] > 0 for cell in cells), 13)
+        self.assertEqual(sum(cell["is_demo"] for cell in cells), 13)
+        self.assertFalse(cells[-1]["is_demo"])
+        self.assertFalse(any(cell["is_demo"] for cell in plain["heatmap"]))
+        self.assertTrue(any(seeded["radar6"]["current"] + seeded["radar6"]["previous"]))
         self.assertEqual(seeded["parent_report"]["today_timeline"], [])
         engine.record_activity("guest", kind="feed", summary="")
-        updated = engine.build_overview()
+        updated = engine.build_overview(include_demo_history=True)
         self.assertEqual(updated["heatmap"][:-1], cells[:-1])
-        self.assertEqual(updated["streak_days"], 14)
+        self.assertEqual(updated["streak_days"], 1)
         self.assertEqual(updated["heatmap"][-1]["count"], 1)
-        self.assertEqual(engine.build_overview(include_demo_history=False)["total_interactions"], 1)
+        self.assertEqual(engine.build_overview()["total_interactions"], 1)
+        self.assertEqual(updated["total_interactions"], 1)
+        engine.record_activity("guest", kind="learning", summary="", now=at(self.today - timedelta(days=2)))
+        preview = engine.build_overview(include_demo_history=True)
+        self.assertEqual(preview["demo_days"], 11)
+        self.assertEqual([(day["count"], day["is_demo"]) for day in preview["heatmap"][-3:]],
+                         [(1, False), (0, False), (1, False)])
+        self.assertEqual(preview["streak_days"], 1)
 
     def test_portrait_favorite_emotions_and_true_earliest_memory(self):
         oldest = self.today - timedelta(days=42)

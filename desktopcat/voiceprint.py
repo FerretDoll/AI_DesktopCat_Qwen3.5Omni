@@ -6,17 +6,21 @@ to disk.
 
 import io
 import hashlib
-import sqlite3
 import threading
 import time
 import wave
 
 import numpy as np
 
+from .database import connect
 from .identity_roles import name_key, role_fields
+from .speaker_models import EMBEDDING_DIM
 
 SHORT_SPEECH = "说话时间太短，请对着麦克风说满 2 秒"
 MATCH_THRESHOLD = 0.60
+NEURAL_MATCH_THRESHOLD = 0.48
+NEURAL_OWNER_THRESHOLD = 0.53
+NEURAL_MARGIN = 0.08
 N_MELS = 26
 N_MFCC = 16
 MEL_MIN_HZ = 100.0
@@ -219,17 +223,17 @@ def extract_embedding(pcm16_bytes, sample_rate=16000) -> np.ndarray:
 class VoiceprintEngine:
     """Local speaker enroll, cosine identify, SQLite persistence, and study-mode owner gate."""
 
-    def __init__(self, db_path=None):
+    def __init__(self, db_path=None, *, db_key=None, models=None):
         self._lock = threading.RLock()
         self._db = None
         self._speakers = {}
         self._next_id = 1
+        self.models = models
         if db_path is not None:
-            self._init_db(db_path)
+            self._init_db(db_path, db_key)
 
-    def _init_db(self, db_path):
-        self._db = sqlite3.connect(str(db_path), timeout=10.0, check_same_thread=False)
-        self._db.row_factory = sqlite3.Row
+    def _init_db(self, db_path, db_key):
+        self._db = connect(db_path, key=db_key, timeout=10.0)
         with self._db:
             self._db.execute("PRAGMA secure_delete=ON")
             self._db.execute("""
@@ -248,6 +252,8 @@ class VoiceprintEngine:
                 self._db.execute("UPDATE enrolled_speakers SET role='owner' WHERE is_owner=1")
             if not any(row["name"] == "templates_blob" for row in self._db.execute("PRAGMA table_info(enrolled_speakers)")):
                 self._db.execute("ALTER TABLE enrolled_speakers ADD COLUMN templates_blob BLOB")
+            if not any(row["name"] == "eres2netv2_blob" for row in self._db.execute("PRAGMA table_info(enrolled_speakers)")):
+                self._db.execute("ALTER TABLE enrolled_speakers ADD COLUMN eres2netv2_blob BLOB")
         self._load_from_db()
 
     @staticmethod
@@ -276,7 +282,7 @@ class VoiceprintEngine:
         if self._db is None:
             return
         rows = self._db.execute(
-            "SELECT speaker_id, name, is_owner, samples, embedding_blob, created_at, role, templates_blob "
+            "SELECT speaker_id, name, is_owner, samples, embedding_blob, created_at, role, templates_blob, eres2netv2_blob "
             "FROM enrolled_speakers ORDER BY created_at, speaker_id"
         ).fetchall()
         max_num = 0
@@ -286,6 +292,9 @@ class VoiceprintEngine:
                 continue
             vec = np.frombuffer(blob, dtype="<f8").copy()
             templates = self._decode_templates(blob, row["templates_blob"])
+            neural = bytes(row["eres2netv2_blob"] or b"")
+            neural = ([vec.copy() for vec in np.frombuffer(neural, dtype="<f4").reshape(-1, EMBEDDING_DIM)]
+                      if neural and len(neural) % (EMBEDDING_DIM * 4) == 0 else [])
             sid = str(row["speaker_id"])
             if sid.startswith("s") and sid[1:].isdigit():
                 max_num = max(max_num, int(sid[1:]))
@@ -295,6 +304,7 @@ class VoiceprintEngine:
                 "samples": int(row["samples"]),
                 "embedding": vec,
                 "templates": templates,
+                "neural": neural,
                 "created_at": row["created_at"],
             }
         self._next_id = max(self._next_id, max_num + 1)
@@ -317,10 +327,14 @@ class VoiceprintEngine:
             raise ValueError("至少需要一段语音")
         vectors = [self._embed_clip(clip, sample_rate) for clip in pcm_samples]
         embedding = _l2_normalize(np.mean(np.stack(vectors, axis=0), axis=0))
+        neural = self._neural_embedding(pcm_samples, sample_rate) if self.models else None
         name = name.strip()
         with self._lock:
-            best_id, similarity = self._best_match(embedding, self._speakers)
-            matched_id = best_id if similarity >= MATCH_THRESHOLD else None
+            if neural is not None:
+                matched_id, _ = self._neural_match(neural, self._speakers, NEURAL_OWNER_THRESHOLD)
+            else:
+                best_id, similarity = self._best_match(embedding, self._speakers)
+                matched_id = best_id if similarity >= MATCH_THRESHOLD else None
             named = next((sid for sid, item in self._speakers.items()
                           if name_key(item["name"]) == name_key(name)), None)
             if matched_id and named and matched_id != named:
@@ -341,18 +355,22 @@ class VoiceprintEngine:
                 templates = self._merge_templates(previous.get("templates") or [previous["embedding"]], embedding)
             else:
                 templates = [embedding.copy()]
+            neural_templates = previous.get("neural", []) if previous else []
+            if neural is not None:
+                neural_templates = self._merge_templates(neural_templates, neural)
             if self._db is not None:
                 blob = np.ascontiguousarray(embedding, dtype="<f8").tobytes()
                 tpl_blob = np.ascontiguousarray(np.stack(templates, axis=0), dtype="<f8").tobytes()
+                neural_blob = np.asarray(neural_templates, dtype="<f4").tobytes() if neural_templates else None
                 with self._db:
                     if fields["is_owner"]:
                         self._db.execute("UPDATE enrolled_speakers SET is_owner=0, role='guest' WHERE is_owner=1")
                     self._db.execute(
-                        "INSERT INTO enrolled_speakers(speaker_id, name, is_owner, samples, embedding_blob, created_at, role, templates_blob) "
-                        "VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(speaker_id) DO UPDATE SET name=excluded.name, "
+                        "INSERT INTO enrolled_speakers(speaker_id, name, is_owner, samples, embedding_blob, created_at, role, templates_blob, eres2netv2_blob) "
+                        "VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(speaker_id) DO UPDATE SET name=excluded.name, "
                         "is_owner=excluded.is_owner, samples=excluded.samples, embedding_blob=excluded.embedding_blob, "
-                        "role=excluded.role, templates_blob=excluded.templates_blob",
-                        (speaker_id, name, int(fields["is_owner"]), len(pcm_samples), blob, created_at, role, tpl_blob),
+                        "role=excluded.role, templates_blob=excluded.templates_blob, eres2netv2_blob=excluded.eres2netv2_blob",
+                        (speaker_id, name, int(fields["is_owner"]), len(pcm_samples), blob, created_at, role, tpl_blob, neural_blob),
                     )
             if fields["is_owner"]:
                 for item in self._speakers.values():
@@ -363,6 +381,7 @@ class VoiceprintEngine:
             self._speakers[speaker_id] = {
                 "name": name, **fields, "samples": len(pcm_samples),
                 "embedding": embedding, "templates": templates, "created_at": created_at,
+                "neural": neural_templates,
             }
         return {
             "ok": True,
@@ -382,6 +401,64 @@ class VoiceprintEngine:
         return max(((sid, score(item)) for sid, item in speakers.items()),
                    key=lambda match: match[1], default=("", -1.0))
 
+    def _neural_embedding(self, clips, sample_rate):
+        vectors = []
+        for clip in clips:
+            pcm, rate = pcm_from_wav_or_raw(clip, sample_rate)
+            if rate != 16000:
+                samples = np.frombuffer(pcm, dtype="<i2")
+                times = np.arange(round(samples.size * 16000 / rate)) * (rate / 16000)
+                pcm = np.interp(times, np.arange(samples.size), samples).astype("<i2").tobytes()
+            vectors.append(self.models.embedding(pcm))
+        return _l2_normalize(np.mean(vectors, axis=0))
+
+    @staticmethod
+    def _neural_match(probe, speakers, threshold):
+        ranked = sorted(((max(float(np.dot(probe, v)) for v in item["neural"]), sid)
+                         for sid, item in speakers.items() if item.get("neural")), reverse=True)
+        if not ranked:
+            return None, 0.0
+        score, sid = ranked[0]
+        if not np.isfinite(score) or score < threshold or (len(ranked) > 1 and score - ranked[1][0] < NEURAL_MARGIN):
+            return None, score
+        return sid, score
+
+    @property
+    def neural_owner_ready(self):
+        with self._lock:
+            return bool(self.models and any(item["is_owner"] and item.get("neural")
+                                            for item in self._speakers.values()))
+
+    def separate_owner(self, pcm_bytes):
+        """Return an isolated verified owner clip, or None for a single-source turn."""
+        if not self.neural_owner_ready or not self.models.can_separate:
+            return None
+        tracks = self.models.separate(pcm_bytes)
+        if len(tracks) != 2 or not all(np.isfinite(track).all() for track in tracks):
+            return None
+        levels = [float(np.std(track)) for track in tracks]
+        if not max(levels) or min(levels) < .16 * max(levels):
+            return None
+
+        source_level = float(np.std(np.frombuffer(pcm_bytes, dtype="<i2"))) / 32768
+        normalized_level = max(.025, min(.12, source_level))
+        accepted = []
+        for track, level in zip(tracks, levels):
+            samples = np.clip(track * (normalized_level / level), -1, 32767 / 32768)
+            clip = (samples * 32768).astype("<i2").tobytes()
+            try:
+                gate = self.check_study_gate(clip, study_mode=True, neural_only=True)
+            except ValueError:
+                continue
+            if gate["allowed"] and gate["is_owner"]:
+                accepted.append((clip, gate))
+        accepted.sort(key=lambda candidate: candidate[1]["similarity"], reverse=True)
+        if accepted and (len(accepted) == 1 or accepted[0][1]["similarity"] - accepted[1][1]["similarity"] >= NEURAL_MARGIN):
+            return accepted[0]
+        return b"", {**role_fields(), "recognized": False, "speaker_id": "", "name": "未确认的声音",
+                     "similarity": 0.0, "allowed": False, "reason": "overlapping_speakers",
+                     "reply": "我听到了几个人在说话，还没确认哪一句是主人说的。"}
+
     def profile_id(self, speaker_id):
         with self._lock:
             item = self._speakers.get(speaker_id)
@@ -391,7 +468,8 @@ class VoiceprintEngine:
             token = hashlib.sha256(f'{speaker_id}:{item["created_at"]}'.encode()).hexdigest()[:16]
             return "voice_" + token.translate(str.maketrans("0123456789", "ghijklmnop"))
 
-    def identify(self, pcm_bytes: bytes, *, sample_rate: int = 16000, threshold: float = MATCH_THRESHOLD) -> dict:
+    def identify(self, pcm_bytes: bytes, *, sample_rate: int = 16000, threshold: float = MATCH_THRESHOLD,
+                 owner_check=False, neural_only=False) -> dict:
         # Enrollment may change on the HTTP loop while a live worker computes MFCCs.
         with self._lock:
             speakers = {sid: item.copy() for sid, item in self._speakers.items()}
@@ -406,25 +484,39 @@ class VoiceprintEngine:
         }
         if not speakers:
             return unknown
-        probe = self._embed_clip(pcm_bytes, sample_rate)
-        best_id, best_score = self._best_match(probe, speakers)
-        best = speakers[best_id]
-        recognized = best_score >= float(threshold)
-        if not recognized:
-            unknown["similarity"] = best_score
+        best_id = None
+        if self.models and any(item.get("neural") for item in speakers.values()):
+            neural_threshold = NEURAL_OWNER_THRESHOLD if owner_check else NEURAL_MATCH_THRESHOLD
+            try:
+                best_id, unknown["similarity"] = self._neural_match(
+                    self._neural_embedding([pcm_bytes], sample_rate), speakers, neural_threshold)
+            except ValueError:
+                if neural_only:
+                    raise
+        if not best_id and not neural_only:
+            remaining = {sid: item for sid, item in speakers.items() if not (self.models and item.get("neural"))}
+            if remaining:
+                sid, score = self._best_match(self._embed_clip(pcm_bytes, sample_rate), remaining)
+                if score >= float(threshold):
+                    best_id, unknown["similarity"] = sid, score
+                elif not unknown["similarity"]:
+                    unknown["similarity"] = score
+        if not best_id:
             return unknown
+        best = speakers[best_id]
         return {
             "recognized": True,
             "speaker_id": best_id,
             "name": best["name"],
             **role_fields(best["role"]),
-            "similarity": best_score,
+            "similarity": unknown["similarity"],
             "has_owner": has_owner,
         }
 
     def check_study_gate(self, pcm_bytes: bytes, *, study_mode: bool, sample_rate: int = 16000,
-                         threshold: float = MATCH_THRESHOLD) -> dict:
-        heard = self.identify(pcm_bytes, sample_rate=sample_rate, threshold=threshold)
+                         threshold: float = MATCH_THRESHOLD, neural_only=False) -> dict:
+        heard = self.identify(pcm_bytes, sample_rate=sample_rate, threshold=threshold,
+                              owner_check=study_mode, neural_only=neural_only)
         if not study_mode or not heard["has_owner"]:
             return {**heard, "allowed": True}
         if heard["is_owner"]:
@@ -444,6 +536,7 @@ class VoiceprintEngine:
                     "name": item["name"],
                     **role_fields(item["role"]),
                     "samples": int(item["samples"]),
+                    **({"neural_ready": bool(item.get("neural"))} if self.models else {}),
                 }
                 for speaker_id, item in self._speakers.items()
             ]
@@ -458,6 +551,19 @@ class VoiceprintEngine:
                     self._db.execute('UPDATE enrolled_speakers SET name=? WHERE is_owner=1', (name,))
             for owner in owners:
                 owner['name'] = name
+
+    def rename_speaker(self, speaker_id, name):
+        with self._lock:
+            speaker = self._speakers.get(speaker_id)
+            if speaker is None:
+                return
+            if any(sid != speaker_id and name_key(other["name"]) == name_key(name)
+                   for sid, other in self._speakers.items()):
+                raise ValueError("该称呼已属于另一份声纹，请换个称呼")
+            if self._db is not None:
+                with self._db:
+                    self._db.execute("UPDATE enrolled_speakers SET name=? WHERE speaker_id=?", (name, speaker_id))
+            speaker["name"] = name
 
     def delete_speaker(self, speaker_id=None) -> dict:
         with self._lock:

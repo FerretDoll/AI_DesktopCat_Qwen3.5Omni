@@ -25,6 +25,46 @@ test('robot PDM rejects invalid PCM, removes DC, amplifies AC and limits peaks',
   assert.throws(() => conditionUsbMic(new Uint8Array(1)), /有效/);
 });
 
+test('USB conversation meter reports input level before recognition gain', () => {
+  const levels = [];
+  const packet = level => encodePcm16(Int16Array.from({length: 1600}, (_, i) => 1200 + (i % 2 ? level : -level)));
+  const farther = packet(60), closer = packet(210);
+  const background = usbMicStream(level => levels.push(level))(farther);
+  usbMicStream(level => levels.push(level))(closer);
+  assert.ok(levels[0] < .1 && levels[1] > .8, levels);
+  assert.deepEqual(background, usbMicStream()(farther), 'ASR receives the same processed PCM');
+});
+
+test('USB echo reduction removes aligned playback and preserves independent speech', () => {
+  let seed = 1234, smooth = 0;
+  const speaker = Float64Array.from({length: 5600}, () => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    smooth = .7 * smooth + (seed / 2 ** 32 - .5) * 1200;
+    return smooth;
+  });
+  let last = 0, highPass = 0;
+  const pole = Math.exp(-2 * Math.PI * 110 / 16000);
+  const reference = speaker.map(value => {
+    highPass = pole * (highPass + value - last);
+    last = value;
+    return highPass;
+  });
+  const echo = Float64Array.from({length: 1600}, (_, i) => .28 * speaker[i + 423] + .10 * speaker[i + 415]);
+  const voice = echo.map((_, i) => 46 * Math.sin(i * .09) + 18 * Math.sin(i * .28));
+  const withEcho = encodePcm16(echo.map((value, i) => value + voice[i]));
+  const clean = encodePcm16(voice);
+  const echoOnly = encodePcm16(echo);
+  const difference = (a, b) => {
+    const target = readPcm(b);
+    return pcmRms(encodePcm16(readPcm(a).map((sample, i) => sample - target[i])));
+  };
+  assert.ok(pcmRms(usbMicStream()(echoOnly, reference)) < pcmRms(usbMicStream()(echoOnly)) * .25);
+  assert.deepEqual(usbMicStream()(clean, reference), usbMicStream()(clean));
+  const wanted = usbMicStream()(clean);
+  assert.ok(difference(usbMicStream()(withEcho, reference), wanted) <
+    difference(usbMicStream()(withEcho), wanted) * .5);
+});
+
 test('robot playback decodes without an output device, downmixes and resamples to 16 kHz', async t => {
   assert.deepEqual(readPcm(realtimeUsbPcm(encodePcm16([300, 600, 900, -300, -600, -900]))), [400, 800, -400, -800]);
   assert.deepEqual(readPcm(resampleMono16([[0, 1000]], 8000)), [0, 500, 1000, 1000]);
@@ -42,9 +82,12 @@ test('robot playback decodes without an output device, downmixes and resamples t
 });
 
 test('each HTTP PCM block uses live volume; mute sends no data and TONE maps into 1–50', async () => {
-  const sent = [], tones = [];
-  const usb = createUsbMedia('tab1', async (url, {body}) => {
-    if (url === '/api/play') sent.push(readPcm(body));
+  const sent = [], tones = [], speech = [];
+  const usb = createUsbMedia('tab1', async (url, {body, headers}) => {
+    if (url === '/api/play') {
+      sent.push(readPcm(body));
+      speech.push(headers['X-USB-Speech']);
+    }
     else tones.push(JSON.parse(body));
     return Response.json({confirmed: true});
   });
@@ -56,6 +99,8 @@ test('each HTTP PCM block uses live volume; mute sends no data and TONE maps int
   await usb.play(constantPcm(2560, 32767), () => slider.shift());
   assert.deepEqual(sent.map(chunk => [chunk.length, chunk[0], chunk.at(-1)]),
     [[640, 32767, 32767], [640, 16384, 16384], [640, 8192, 8192]]);
+  await usb.play(constantPcm(10, 1000), () => 1, undefined, {ambient: true});
+  assert.deepEqual(speech, ['1', '1', '1', undefined]);
   assert.deepEqual(readPcm(scaleUsbPcm(encodePcm16([-32768, 32767]), 0)), [0, 0]);
   assert.deepEqual([0, .01, .25, .5, 1, 2].map(usbToneVolume), [0, 1, 13, 25, 50, 50]);
   assert.equal(await usb.tone(440, () => 0), false);
@@ -186,6 +231,27 @@ test('full duplex overlaps PLAY, MIC and CAMERA and stops output before PLAY ACK
   pendingPlay.resolve(Response.json({confirmed: true}));
   await output;
   assert.equal(usb.playing, false);
+});
+
+test('USB speaker makes room for overlapping capture without changing the saved volume', {timeout: 1000}, async () => {
+  const capture = deferred();
+  const levels = [];
+  const usb = createUsbMedia('tab', async (url, {body}) => {
+    if (url === '/api/play') levels.push(readPcm(body)[0]);
+    else if (JSON.parse(body).action === 'MIC') return capture.promise;
+    return Response.json({confirmed: true});
+  });
+  usb.setMode('robot', true, true);
+  const signal = new AbortController(), volume = () => .8;
+  const tone = constantPcm(640, 10000);
+  await usb.play(tone, volume);
+  const mic = assert.rejects(usb.microphone(signal.signal, () => {}), {name: 'AbortError'});
+  await usb.play(tone, volume);
+  signal.abort();
+  capture.resolve(new Response(micPcm()));
+  await mic;
+  await usb.play(tone, volume);
+  assert.deepEqual(levels, [8000, 5200, 8000]);
 });
 
 test('camera keeps its regular cadence while a microphone read is in flight', {timeout: 850}, async () => {

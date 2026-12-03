@@ -4,9 +4,11 @@ import json
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from itertools import count
+from pathlib import Path
 from threading import Event
 from unittest.mock import patch
 
+from desktopcat.reports import FONT_PATH
 from desktopcat.usb import REPLY_TIMEOUT, SERIAL_LIMITS, STALL_TIMEOUT
 from usb_test_server import Device, screen_pixels
 
@@ -38,6 +40,15 @@ def packet(seq, kind, data):
 
 
 class SchedulingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_full_duplex_services_waiting_mic_before_play_and_camera(self):
+        device = Device()
+        device.buffered_media = device.full_duplex = True
+        with patch.object(device, 'exchange', return_value=('OK', b'fixture')) as exchange:
+            await asyncio.gather(device.request('PLAY 2', b'ab'), device.request('CAMERA'),
+                                 device.request('MIC'))
+        self.assertEqual([call.args[0] for call in exchange.call_args_list],
+                         ['MIC POLL', 'PLAY 2', 'CAMERA'])
+
     async def test_stop_runs_after_current_packet_and_invalidates_queued_retry_and_late_play(self):
         device = Device()
         device.buffered_media = device.full_duplex = True
@@ -80,6 +91,7 @@ class SchedulingTests(unittest.IsolatedAsyncioTestCase):
                     await job
             await device.request('PLAY 10', bytes(10), playback_epoch=1)
         self.assertEqual(calls[:3], ['PLAY 192', 'CAMERA', 'STOPAUDIO'])
+        self.assertEqual(calls[3], 'MIC POLL')
         self.assertCountEqual(calls[3:], ['MIC POLL', 'STATUS', 'PLAY 10'])
 
     async def test_reserved_slots_and_queue_bound_under_a_playback_burst(self):
@@ -348,7 +360,10 @@ class ProtocolTests(unittest.TestCase):
             device.exchange('CAMERA')
 
     def test_chinese_screen_matches_firmware_dimensions(self):
-        self.assertEqual(len(screen_pixels('你好，知学侠机器人')), 240 * 284 * 2)
+        exists = Path.exists
+        with patch.object(Path, 'exists', lambda path: path == FONT_PATH and exists(path)):
+            pixels = screen_pixels('你好，知学侠机器人')
+        self.assertEqual(len(pixels), 240 * 284 * 2)
 
     def test_disconnected_command_fails(self):
         with self.assertRaises(RuntimeError):

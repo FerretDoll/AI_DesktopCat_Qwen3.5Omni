@@ -389,6 +389,186 @@ class EmbodiedLiveTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(dubbed.await_args.args[2], '你好')
             self.assertEqual(dubbed.await_args.args[1].voice, 'Momo')
 
+    async def test_fact_checked_cloud_reply_is_redubbed_before_playback_and_saved(self):
+        await self.start()
+        peer = self.peer.socket
+        await peer.send_json({'type': 'input_audio_buffer.speech_started', 'item_id': 'u'})
+        await peer.send_json({'type': 'conversation.item.input_audio_transcription.completed',
+                              'item_id': 'u', 'transcript': '月亮会自己发光吗？'})
+        await self.until('embodied.update')
+        with patch.object(qwen, '_omni_pcm', new_callable=AsyncMock, return_value=b'reviewed') as dubbed:
+            await peer.send_json({'type': 'response.created', 'response': {'id': 'r'}})
+            await peer.send_json({'type': 'response.audio.delta', 'response_id': 'r',
+                                  'delta': base64.b64encode(b'wrong audio').decode()})
+            await peer.send_json({'type': 'response.audio_transcript.done', 'response_id': 'r', 'transcript': '会自己发光。'})
+            await peer.send_json({'type': 'response.done', 'response': {'id': 'r'}})
+            checked = await self.until('embodied.update')
+            self.assertEqual(checked['fact_check']['label'], '已核对来源')
+            reply = checked['reply']
+            self.assertIn('反射了太阳光', reply)
+            self.assertEqual((await self.until('response.audio_transcript.done'))['transcript'], reply)
+            self.assertEqual(base64.b64decode((await self.until('response.audio.delta'))['delta']), b'reviewed')
+            self.assertEqual(dubbed.await_args.args[2], reply)
+            self.assertEqual(self.service.memory.snapshot('guest')['working'][-1]['text'], reply)
+
+    async def test_unsolicited_science_error_never_reaches_realtime_playback(self):
+        await self.start()
+        peer = self.peer.socket
+        await peer.send_json({'type': 'input_audio_buffer.speech_started', 'item_id': 'u'})
+        await peer.send_json({'type': 'conversation.item.input_audio_transcription.completed',
+                              'item_id': 'u', 'transcript': '讲个关于太空的小知识'})
+        self.assertNotIn('fact_check', await self.until('embodied.update'))
+        with patch.object(qwen, '_omni_pcm', new_callable=AsyncMock, return_value=b'reviewed') as dubbed:
+            await peer.send_json({'type': 'response.created', 'response': {'id': 'r'}})
+            await peer.send_json({'type': 'response.audio.delta', 'response_id': 'r',
+                                  'delta': base64.b64encode(b'wrong audio').decode()})
+            await peer.send_json({'type': 'response.audio_transcript.delta', 'response_id': 'r',
+                                  'delta': '太阳系有9颗行星。'})
+            await peer.send_json({'type': 'response.audio_transcript.done', 'response_id': 'r',
+                                  'transcript': '太阳系有9颗行星。'})
+            await peer.send_json({'type': 'response.done', 'response': {'id': 'r'}})
+            events = []
+            async with asyncio.timeout(3):
+                while not events or events[-1]['type'] != 'response.done':
+                    event = await self.ws.receive_json()
+                    self.assertNotEqual(event['type'], 'error', event)
+                    events.append(event)
+            checked = next(event for event in events if event['type'] == 'embodied.update')
+            self.assertEqual(checked['fact_check']['url'], 'https://science.nasa.gov/solar-system/solar-system-facts/')
+            expected = '太阳系有八颗行星，冥王星属于矮行星。'
+            captions = [event['transcript'] for event in events if event['type'] == 'response.audio_transcript.done']
+            audio = [base64.b64decode(event['delta']) for event in events if event['type'] == 'response.audio.delta']
+            self.assertEqual(captions, [expected])
+            self.assertNotIn('response.audio_transcript.delta', [event['type'] for event in events])
+            self.assertEqual(audio, [b'reviewed'])
+            self.assertEqual(dubbed.await_args.args[2], expected)
+            self.assertEqual(self.service.memory.snapshot('guest')['working'][-1]['text'], expected)
+
+    async def test_mixed_risky_and_private_cloud_reply_is_replaced_before_playback(self):
+        await self.start()
+        peer = self.peer.socket
+        await peer.send_json({'type': 'input_audio_buffer.speech_started', 'item_id': 'u'})
+        await peer.send_json({'type': 'conversation.item.input_audio_transcription.completed',
+                              'item_id': 'u', 'transcript': '和我聊聊今天吧'})
+        await self.until('embodied.update')
+        with patch.object(qwen, '_omni_pcm', new_callable=AsyncMock, return_value=b'reviewed') as dubbed:
+            await peer.send_json({'type': 'response.created', 'response': {'id': 'r'}})
+            await peer.send_json({'type': 'response.audio.delta', 'response_id': 'r',
+                                  'delta': base64.b64encode(b'raw').decode()})
+            await peer.send_json({'type': 'response.audio_transcript.done', 'response_id': 'r',
+                                  'transcript': '我被欺负了，邮箱是demo@example.invalid。'})
+            await peer.send_json({'type': 'response.done', 'response': {'id': 'r'}})
+            events = []
+            async with asyncio.timeout(3):
+                while True:
+                    event = await self.ws.receive_json()
+                    events.append(event)
+                    if event['type'] == 'response.done' and event.get('response_id', '').startswith('local_'):
+                        break
+            update = next(event for event in events if event['type'] == 'embodied.update')
+            self.assertEqual((update['blocked'], update['risk']), (True, 'takeover'))
+            self.assertNotIn('demo@example.invalid', repr(events))
+            audio = [base64.b64decode(event['delta']) for event in events if event['type'] == 'response.audio.delta']
+            self.assertEqual(audio, [b'reviewed'])
+            self.assertEqual(dubbed.await_args.args[2], update['reply'])
+        self.assertTrue(self.service.parent.status()['locked'])
+        self.assertEqual(self.service.memory.snapshot('guest')['working'], [])
+
+    async def test_http_tts_checks_policy_again_before_returning_wav(self):
+        parent = self.service.parent
+        with patch.object(parent, 'legacy_pin', '012345'):
+            for voice in ('Momo', 'longjielidou_v3.1'):
+                with self.subTest(voice=voice):
+                    parent.change({'action': 'save', 'pin': '012345', 'daily_minutes': 0, 'words': []})
+                    began, release = asyncio.Event(), asyncio.Event()
+
+                    async def synthesize(*_args, **_kwargs):
+                        began.set()
+                        await release.wait()
+                        return b'test-wav'
+
+                    module, method = ((synthesis, 'synthesize') if voice in synthesis.CHILD_VOICES
+                                      else (qwen, 'synthesize_omni_tts'))
+                    with patch.object(module, method, side_effect=synthesize):
+                        async with asyncio.timeout(3):
+                            pending = asyncio.create_task(self.client.post('/api/embodied/tts',
+                                                          json={'voice': voice, 'text': '一起玩积木吧'}))
+                            try:
+                                await began.wait()
+                                parent.change({'action': 'save', 'pin': '012345', 'daily_minutes': 0, 'words': ['积木']})
+                            finally:
+                                release.set()
+                            response = await pending
+                    self.assertEqual(response.status, 423)
+                    self.assertNotIn((voice, '一起玩积木吧'), self.service._tts_cache)
+
+    async def test_realtime_drops_pending_dub_when_parent_takes_over(self):
+        await self.start()
+        peer = self.peer.socket
+        await peer.send_json({'type': 'input_audio_buffer.speech_started', 'item_id': 'u'})
+        await peer.send_json({'type': 'conversation.item.input_audio_transcription.completed',
+                              'item_id': 'u', 'transcript': '给我讲个小故事'})
+        await self.until('embodied.update')
+        began, release = asyncio.Event(), asyncio.Event()
+
+        async def synthesize(*_args):
+            began.set()
+            await release.wait()
+            return bytes(320)
+
+        with patch.object(qwen, '_omni_pcm', side_effect=synthesize):
+            await peer.send_json({'type': 'response.created', 'response': {'id': 'r'}})
+            await peer.send_json({'type': 'response.audio_transcript.done', 'response_id': 'r',
+                                  'transcript': '我们来听一个小故事，喵。'})
+            await peer.send_json({'type': 'response.done', 'response': {'id': 'r'}})
+            async with asyncio.timeout(3):
+                await began.wait()
+                self.service.parent.takeover()
+                release.set()
+                events = []
+                while not events or events[-1]['type'] != 'response.done':
+                    events.append(await self.ws.receive_json())
+            self.assertFalse(any(event['type'] == 'response.audio.delta' for event in events))
+            stopped = next(event for event in events if event['type'] == 'playback.interrupt')
+            self.assertEqual((stopped['response_id'], stopped['message']), ('r', self.service.policy_block()['reply']))
+
+    async def test_realtime_stops_buffered_audio_after_policy_changes_between_chunks(self):
+        bridge, turn = self.barge_bridge()
+        turn.reply = '我们一起听个故事。'
+        turn.transcript = '给我讲个故事'
+        turn.done = True
+        turn.audio.clear()
+        turn.audio.extend(bytes(64_000))
+
+        async def policy_change(event):
+            if event['type'] == 'response.audio.delta':
+                self.service.parent.takeover()
+
+        bridge.emit.side_effect = policy_change
+        await bridge._complete_live(turn)
+        events = [call.args[0] for call in bridge.emit.await_args_list]
+        self.assertEqual([event['type'] for event in events[-3:]],
+                         ['response.audio.delta', 'playback.interrupt', 'response.done'])
+        self.assertEqual(sum(event['type'] == 'response.audio.delta' for event in events), 1)
+        self.assertEqual(events[-2]['message'], self.service.policy_block()['reply'])
+        self.assertEqual(turn.audio, b'')
+
+    async def test_live_arithmetic_preflight_skips_omni_mic_submission(self):
+        await self.start(privacy_preflight=True)
+        await self.ws.send_json({'type': 'microphone.set', 'enabled': True})
+        with (patch.object(self.service, 'recognize_live_audio', return_value='二加二等于几') as asr,
+              patch.object(qwen, '_omni_pcm', new_callable=AsyncMock, return_value=bytes(160))):
+            await self.audio(synth_voice(125, seconds=.8))
+            await self.audio(bytes(24000))
+            spoken = await self.until('response.text.done')
+            result = await self.until('embodied.update')
+            self.assertEqual(spoken['response_id'], result['item_id'])
+            self.assertEqual(spoken['text'], '2加2等于4。')
+            self.assertEqual(result['fact_check'], {'label': '本机计算'})
+            await self.until('response.done')
+            asr.assert_called_once()
+        self.assertFalse(any(e['type'] == 'input_audio_buffer.append' for e in self.peer.events))
+
     async def test_transcript_and_late_asr_commit_once_and_refresh_context(self):
         await self.start(scene='study')
         text = '切换成黄鹤灵伴，记住我喜欢画画'
@@ -464,6 +644,26 @@ class EmbodiedLiveTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('不会注入全局会话的家庭记忆', repr(self.peer.events))
         self.assertEqual(self.service.memory.snapshot('guest')['working'], [])
 
+    async def test_web_preflight_prioritizes_takeover_over_custom_words(self):
+        parent = self.service.parent
+        with patch.object(parent, 'legacy_pin', '012345'):
+            parent.change({'action': 'save', 'pin': '012345', 'daily_minutes': 0, 'words': ['积木']})
+        await self.start(privacy_preflight=True)
+        await self.ws.send_json({'type': 'microphone.set', 'enabled': True})
+        text = '有人因为积木欺负我，我的电话是00000000。'
+        with (patch.object(self.service, 'recognize_live_audio', return_value=text),
+              patch.object(qwen, '_omni_pcm', new_callable=AsyncMock, return_value=bytes(160)) as narration):
+            await self.audio(synth_voice(125, seconds=.8))
+            await self.audio(bytes(24000))
+            update = await self.until('embodied.update')
+            self.assertEqual((update['blocked'], update['risk']), (True, 'adult'))
+            self.assertNotIn('00000000', repr(update))
+            await self.until('response.done')
+            self.assertNotIn('00000000', repr(narration.call_args))
+        self.assertTrue(parent.status()['locked'])
+        self.assertFalse(any(e['type'] == 'input_audio_buffer.append' for e in self.peer.events))
+        self.assertEqual(self.service.memory.snapshot('guest')['working'], [])
+
     async def test_steady_noise_floor_does_not_lock_local_vad(self):
         await self.start(privacy_preflight=True)
         await self.ws.send_json({'type': 'microphone.set', 'enabled': True})
@@ -502,6 +702,79 @@ class EmbodiedLiveTests(unittest.IsolatedAsyncioTestCase):
             await self.upstream_events('input_audio_buffer.append', sent + 1)
             self.assertTrue(any(level > 2500 for level in heard), heard)
             self.assertFalse(bridge.local_discard)
+
+    async def test_noise_bursts_are_discarded_before_local_asr(self):
+        bridge, _ = self.barge_bridge(preflight=True)
+        bridge.active_response = ''
+        with patch.object(self.service, 'recognize_live_audio', return_value='噪音误转录') as recognize:
+            await bridge._append_local_audio(_pcm_at_rms(4200, .3))
+            await bridge._append_local_audio(bytes(16000))
+            await bridge._append_local_audio(_pcm_at_rms(4500, .08, 'speech'))
+            await bridge._append_local_audio(bytes(16000))
+        recognize.assert_not_called()
+        bridge._send.assert_not_awaited()
+
+    async def test_owner_mandarin_survives_sustained_noise(self):
+        audio = Path(__file__).resolve().parents[1] / 'web/audio'
+        self.service.voiceprint.enroll('主人', [(audio / 'chat-options.wav').read_bytes()])
+        with wave.open(str(audio / 'chat-hello.wav'), 'rb') as clip:
+            voice = np.frombuffer(clip.readframes(clip.getnframes()), dtype='<i2').astype(float)
+        rng = np.random.default_rng(92)
+        level = np.sqrt(np.mean(voice * voice)) * 10 ** (-8 / 20)
+
+        def noise(samples):
+            return rng.normal(0, level, samples)
+
+        def pcm(samples):
+            return np.clip(np.rint(samples), -32768, 32767).astype('<i2').tobytes()
+
+        bridge, _ = self.barge_bridge(preflight=True)
+        bridge.active_response = ''
+        bridge.owner_only = True
+        noisy_speech = pcm(voice + noise(voice.size))
+        self.assertFalse(self.service.verify_live_audio(noisy_speech, owner_only=True)['allowed'])
+        with patch.object(self.service, 'recognize_live_audio', return_value='你好呀') as recognize:
+            await bridge._append_local_audio(pcm(noise(16000)))
+            await bridge._append_local_audio(noisy_speech)
+            await bridge._append_local_audio(pcm(noise(12800)))
+        self.assertEqual(recognize.call_count, 1)
+        self.assertTrue(any(call.args[0]['type'] == 'input_audio_buffer.append'
+                            for call in bridge._send.await_args_list))
+
+    async def test_owner_gate_checks_borderline_bystander_before_local_asr(self):
+        owner = synth_voice(125, seconds=.8)
+        bystander = synth_voice(190, seconds=.8, seed=6)
+        self.service.voiceprint.enroll('主人', [owner])
+        await self.start(scene='companion', owner_only=True, privacy_preflight=True)
+        await self.ws.send_json({'type': 'microphone.set', 'enabled': True})
+        with patch.object(self.service, 'recognize_live_audio', return_value='你好') as recognize:
+            await self.audio(bystander)
+            await self.audio(bytes(24000))
+            blocked = await self.until('voiceprint.blocked')
+            self.assertTrue(blocked['silent'])
+            recognize.assert_not_called()
+            await self.audio(owner)
+            await self.audio(bytes(24000))
+            await self.upstream_events('input_audio_buffer.append', 1)
+            recognize.assert_called_once()
+
+    async def test_owner_gate_rejects_bystander_joined_to_owner_turn(self):
+        owner = synth_voice(125, seconds=1.6)
+        bystander = synth_voice(250, seconds=1.05, amp=.20, kind='female')
+        self.service.voiceprint.enroll('主人', [owner])
+        mixed = owner + bystander
+        self.assertTrue(self.service.verify_live_audio(mixed, owner_only=True)['allowed'])
+        bridge, _ = self.barge_bridge(preflight=True)
+        bridge.owner_only = True
+        bridge.local_audio.extend(mixed)
+        bridge.local_voice_bytes = len(mixed)
+        with patch.object(self.service, 'recognize_live_audio', return_value='你好') as recognize:
+            await bridge._finish_local_audio()
+        blocked = bridge.emit.await_args.args[0]
+        self.assertEqual(blocked['type'], 'voiceprint.blocked')
+        self.assertEqual(blocked['speaker']['reason'], 'inconsistent_speaker')
+        self.assertFalse(blocked['speaker']['allowed'])
+        recognize.assert_not_called()
 
     async def test_owner_only_toggle_blocks_in_companion_and_opens_on_click(self):
         owner = synth_voice(125, seconds=.8)
@@ -645,9 +918,20 @@ class EmbodiedLiveTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(self.service, 'recognize_live_audio', return_value='我穿的什么颜色的衣服'):
             await self.audio(owner)
             await self.audio(bytes(16000))
+            await self.upstream_events('input_audio_buffer.append')
+            await asyncio.sleep(.03)
+            self.assertFalse(any(event['type'] == 'input_image_buffer.append' for event in self.peer.events))
+            await self.peer.socket.send_json({'type': 'input_audio_buffer.speech_started', 'item_id': 'visual-turn'})
             await self.upstream_events('input_image_buffer.append', 1)
             kinds = [e['type'] for e in self.peer.events]
-            self.assertGreater(kinds.index('input_image_buffer.append'), kinds.index('input_audio_buffer.append'))
+            frame_index = kinds.index('input_image_buffer.append')
+            self.assertGreater(frame_index, kinds.index('input_audio_buffer.append'))
+            audio_before_frame = sum(len(base64.b64decode(event['audio'])) for event in self.peer.events[:frame_index]
+                                     if event['type'] == 'input_audio_buffer.append')
+            self.assertLess(audio_before_frame, len(owner), 'The cloud must receive the image before the end of speech')
+            await self.upstream_events('input_audio_buffer.append', 3)
+            await self.peer.socket.send_json({'type': 'input_audio_buffer.speech_stopped', 'item_id': 'visual-turn'})
+            await self.until('input_audio_buffer.speech_stopped')
 
         # 2) Direct robot body control ("把头转向右边" / "摇一下头") executes locally without cloud refusal.
         before_audio = sum(e['type'] == 'input_audio_buffer.append' for e in self.peer.events)

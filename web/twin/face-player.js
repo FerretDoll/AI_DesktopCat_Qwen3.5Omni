@@ -95,6 +95,66 @@ export function afterShown(state) {
     };
 }
 
+// Same landscape coordinates, palette and meter envelope as usb_test.h.
+const CALL_PALETTE = [[255, 92, 126], [255, 165, 100], [250, 223, 140],
+    [93, 224, 187], [83, 182, 250], [167, 117, 255]];
+
+function paintCallOverlay(ctx, level, now) {
+    const glow = 17;
+    const perimeter = 2 * (GLASS_W + GLASS_H);
+    const span = perimeter / CALL_PALETTE.length;
+    const drift = Math.floor(now / 9) % perimeter;
+    function colorAt(position, white = 0) {
+        const step = ((position + drift) % perimeter) / span;
+        const segment = Math.floor(step);
+        const index = segment % CALL_PALETTE.length;
+        const first = CALL_PALETTE[index];
+        const next = CALL_PALETTE[(index + 1) % CALL_PALETTE.length];
+        return `rgb(${first.map((value, i) =>
+            Math.round((value + (next[i] - value) * (step - segment)) * (1 - white) + 255 * white)).join(',')})`;
+    }
+    function edge(x1, y1, x2, y2, start, length, stripe) {
+        const gradient = ctx.createLinearGradient(x1, y1, x2, y2);
+        gradient.addColorStop(0, colorAt(start));
+        for (let stop = span - ((start + drift) % span); stop < length; stop += span) {
+            gradient.addColorStop(stop / length, colorAt(start + stop));
+        }
+        gradient.addColorStop(1, colorAt(start + length));
+        ctx.fillStyle = gradient;
+        for (let depth = 0; depth < glow; depth++) {
+            ctx.globalAlpha = (depth < 6 ? 235 - 8 * depth : 175 * (glow - depth) / 11) / 256;
+            stripe(depth);
+        }
+    }
+    edge(0, 0, GLASS_W, 0, 0, GLASS_W, d => ctx.fillRect(0, d, GLASS_W, 1));
+    edge(GLASS_W, 0, GLASS_W, GLASS_H, GLASS_W, GLASS_H,
+        d => ctx.fillRect(GLASS_W - 1 - d, glow, 1, GLASS_H - 2 * glow));
+    edge(GLASS_W, GLASS_H, 0, GLASS_H, GLASS_W + GLASS_H, GLASS_W,
+        d => ctx.fillRect(0, GLASS_H - 1 - d, GLASS_W, 1));
+    edge(0, GLASS_H, 0, 0, 2 * GLASS_W + GLASS_H, GLASS_H,
+        d => ctx.fillRect(d, glow, 1, GLASS_H - 2 * glow));
+
+    const bars = 15, pitch = 8, width = bars * pitch + 12, height = 27;
+    const left = (GLASS_W - width) / 2, top = GLASS_H - height - glow - 5;
+    ctx.globalAlpha = 212 / 256;
+    ctx.fillStyle = '#0d111f';
+    for (let row = 0; row < height; row++) {
+        const inset = Math.max(0, 5 - Math.min(row, height - 1 - row));
+        ctx.fillRect(left + inset, top + row, width - 2 * inset, 1);
+    }
+    ctx.globalAlpha = 1;
+    for (let i = 0; i < bars; i++) {
+        const x = left + 7 + i * pitch;
+        const taper = 1 - .62 * Math.abs(i - 7) / 7;
+        const motion = .69 + .31 * Math.sin((now % 1800) * .017 + i * 1.2);
+        const size = Math.floor(3 + level * .18 * taper * motion);
+        const y = top + Math.floor((height - size) / 2);
+        ctx.fillStyle = colorAt(i * perimeter / bars, 100 / 256);
+        ctx.fillRect(x + 1, y, 3, size);
+        ctx.fillRect(x, y + 1, 5, size - 2);
+    }
+}
+
 export function createFacePlayer(options = {}) {
     const onPaint = options.onPaint || (() => {});
     const canvas = takeCanvas(options.canvas);
@@ -105,8 +165,10 @@ export function createFacePlayer(options = {}) {
     canvas.dataset.orientation = 'ccw90';
     canvas.style.transform = `rotate(${PREVIEW_ROTATION}deg)`;
     canvas.style.transformOrigin = 'center';
-    const ctx = canvas.getContext('2d', {alpha: false}) || canvas.getContext('2d');
-    if (!ctx) throw new Error('无法创建屏幕画布');
+    const display = canvas.getContext('2d', {alpha: false}) || canvas.getContext('2d');
+    if (!display) throw new Error('无法创建屏幕画布');
+    let ctx = display;
+    let cleanFrame, callLevel = -1, callTimer;
     const cache = new Map();
     const smile = new Image();
     smile.src = SMILE_URL;
@@ -124,11 +186,43 @@ export function createFacePlayer(options = {}) {
     function emit() {
         hasPaint = true;
         readyResolve();
+        if (callLevel < 0) onPaint();
+    }
+
+    function enterVisual(target = ctx) {
+        target.setTransform(0, -PANEL_H / GLASS_W, PANEL_W / GLASS_H, 0, 0, PANEL_H);
+    }
+
+    function composeCallDisplay() {
+        display.drawImage(cleanFrame, 0, 0);
+        if (callLevel >= 0 && mode !== 'solid') {
+            enterVisual(display);
+            paintCallOverlay(display, callLevel, performance.now());
+            display.setTransform(1, 0, 0, 1, 0, 0);
+        }
         onPaint();
     }
 
-    function enterVisual() {
-        ctx.setTransform(0, -PANEL_H / GLASS_W, PANEL_W / GLASS_H, 0, 0, PANEL_H);
+    function setCallDisplay(level) {
+        const active = level >= 0;
+        const wasActive = callLevel >= 0;
+        callLevel = active ? Math.min(100, level) : -1;
+        if (active === wasActive) return;
+        if (active) {
+            if (!cleanFrame) {
+                cleanFrame = document.createElement('canvas');
+                cleanFrame.width = PANEL_W;
+                cleanFrame.height = PANEL_H;
+            }
+            ctx = cleanFrame.getContext('2d', {alpha: false});
+            ctx.drawImage(canvas, 0, 0);
+            composeCallDisplay();
+            callTimer = setInterval(composeCallDisplay, FRAME_MS);
+        } else {
+            clearInterval(callTimer);
+            ctx = display;
+            composeCallDisplay();
+        }
     }
 
     function fill(color) {
@@ -256,7 +350,7 @@ export function createFacePlayer(options = {}) {
         const old = document.createElement('canvas');
         old.width = PANEL_W;
         old.height = PANEL_H;
-        old.getContext('2d').drawImage(canvas, 0, 0);
+        old.getContext('2d').drawImage(callLevel >= 0 ? cleanFrame : canvas, 0, 0);
         const start = performance.now();
         return new Promise(resolve => {
             let done = false;
@@ -448,7 +542,7 @@ export function createFacePlayer(options = {}) {
     return {
         canvas: () => canvas,
         ready: () => ready,
-        play, stop, reset, showColor, showText,
+        play, stop, reset, showColor, showText, setCallDisplay,
         setCalmIdle,
         calmIdle: () => calmIdle
     };

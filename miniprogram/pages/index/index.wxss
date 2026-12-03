@@ -1,0 +1,18 @@
+.page { padding: 32rpx; }
+.masthead { margin: 16rpx 0 30rpx; }
+.title, .heading, .muted, .notice, label { display: block; }
+.title { font-size: 54rpx; font-weight: 700; }
+.heading { font-size: 37rpx; font-weight: 650; }
+.muted { color: #4c6458; font-size: 27rpx; line-height: 1.45; }
+.card { border: 1rpx solid #d6ded6; border-radius: 20rpx; padding: 26rpx; margin-bottom: 22rpx; background: #fffdf8; }
+.card button, .notice { margin-top: 18rpx; }
+.notice { color: #744020; margin-bottom: 20rpx; }
+label { margin: 22rpx 0; font-size: 28rpx; }
+input, textarea, picker { box-sizing: border-box; border: 1rpx solid #8a9d91; border-radius: 10rpx; padding: 12rpx; margin-top: 9rpx; }
+input { min-height: 76rpx; }
+textarea { width: 100%; min-height: 148rpx; }
+.actions, .filters { display: flex; flex-wrap: wrap; gap: 14rpx; }
+.actions { margin-top: 10rpx; }
+.filters { margin: 16rpx 0; font-size: 26rpx; }
+.count, .section-title { display: block; font-weight: 600; margin-top: 22rpx; }
+.row { padding: 14rpx 0; border-bottom: 1rpx solid #d6ded6; overflow-wrap: anywhere; }

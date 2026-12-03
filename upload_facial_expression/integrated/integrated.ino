@@ -350,6 +350,7 @@ uint32_t lastInteractionMs = 0;
 uint32_t nextIdleActionMs = 0;
 uint32_t lastDirectServoUpdateMs = 0;
 int currentAnim = 0;
+int usbMoodAnim = 0;
 int currentFrame = 1;
 bool animLoop = false;
 bool crossfadeActive = false;
@@ -931,7 +932,7 @@ void stopTalkingAnimationLoop() {
 }
 
 void updateMouthFromAudioChunk(const int16_t* samples, size_t sampleCount) {
-  if (!mouthTalkingMode || !ttsPlaying || samples == nullptr || sampleCount == 0) {
+  if (!mouthTalkingMode || (!USB_TEST_MODE && !ttsPlaying) || samples == nullptr || sampleCount == 0) {
     mouthVisible = false;
     return;
   }
@@ -950,7 +951,7 @@ void updateMouthFromAudioChunk(const int16_t* samples, size_t sampleCount) {
   mouthEnergySmoothed = mouthEnergySmoothed * 0.72f + energy * 0.28f;
   mouthBrightnessSmoothed = mouthBrightnessSmoothed * 0.72f + brightness * 0.28f;
 
-  if (mouthEnergySmoothed < 0.02f) {
+  if (mouthEnergySmoothed < (USB_TEST_MODE ? 0.007f : 0.02f)) {
     mouthVisible = false;
     return;
   }
@@ -970,7 +971,7 @@ void updateMouthFromAudioChunk(const int16_t* samples, size_t sampleCount) {
 }
 
 void applyMouthOverlay(uint16_t* targetBuffer) {
-  if (targetBuffer == nullptr || !mouthTalkingMode || !ttsPlaying || !mouthVisible || !mouthAssetsReady ||
+  if (targetBuffer == nullptr || !mouthTalkingMode || (!USB_TEST_MODE && !ttsPlaying) || !mouthVisible || !mouthAssetsReady ||
       mouthMaskAlpha == nullptr || mouthFrameBuffer == nullptr) {
     return;
   }
@@ -988,17 +989,24 @@ void applyMouthOverlay(uint16_t* targetBuffer) {
   for (int i = 0; i < TFT_W * TFT_H; ++i) {
     uint8_t alpha = mouthMaskAlpha[i];
     if (!alpha) continue;
-    if (rgb565Luma(mouthFrameBuffer[i]) > 240) continue;
+    if (!USB_TEST_MODE && rgb565Luma(mouthFrameBuffer[i]) > 240) continue;
     targetBuffer[i] = (alpha >= 250) ? mouthFrameBuffer[i] : blendRGB565(targetBuffer[i], mouthFrameBuffer[i], alpha);
   }
 }
 
+#if USB_TEST_MODE
+void applyUsbCallOverlay(uint16_t* frame);
+#endif
+
 bool displayAnimJPEG(const char* filename, uint16_t* targetBuffer, bool drawIfBuffered, int animId) {
   if (!displayJPEG(filename, targetBuffer, false, LOCAL_ANIM_ROTATE_CCW_90)) return false;
-  if (isTalkingAnim(animId)) {
+  if (USB_TEST_MODE || isTalkingAnim(animId)) {
     applyMouthOverlay(targetBuffer);
   }
   if (targetBuffer != nullptr && drawIfBuffered) {
+#if USB_TEST_MODE
+    applyUsbCallOverlay(targetBuffer);
+#endif
     tft.drawRGBBitmap(0, 0, targetBuffer, TFT_W, TFT_H);
   }
   return true;
@@ -1411,13 +1419,6 @@ bool isAnimAvailable(int animId) {
   return animId >= 1 && animId <= maxAnimIndex && animFrames[animId] > 0;
 }
 
-int firstAvailableAnim() {
-  for (int i = 1; i <= maxAnimIndex; ++i) {
-    if (animFrames[i] > 0) return i;
-  }
-  return 0;
-}
-
 int pickWeightedAnim(const int* animIds, const int* weights, int count) {
   int totalWeight = 0;
   for (int i = 0; i < count; ++i) {
@@ -1437,20 +1438,16 @@ int pickWeightedAnim(const int* animIds, const int* weights, int count) {
   return 0;
 }
 
-int pickRandomAnim() {
-  // anim1-8: idle1/idle2/idle3/surprise/happy/cry/speechless/boring
-  // 权重: 15/30/15/5/15/5/5/10
-  const int animIds[] = {1, 2, 3, 4, 5, 6, 7, 8};
-  const int weights[] = {15, 30, 15, 5, 15, 5, 5, 10};
-  int nextAnim = pickWeightedAnim(animIds, weights, 8);
-  return nextAnim > 0 ? nextAnim : firstAvailableAnim();
+int pickIdleLikeAnim() {
+  const int animIds[] = {1, 2, 3};
+  const int weights[] = {15, 30, 15};
+  return pickWeightedAnim(animIds, weights, 3);
 }
 
-int pickIdleLikeAnim() {
-  const int animIds[] = {1, 2, 3, 8};
-  const int weights[] = {15, 30, 15, 10};
-  int nextAnim = pickWeightedAnim(animIds, weights, 4);
-  return nextAnim > 0 ? nextAnim : pickRandomAnim();
+int nextAutomaticAnim() {
+  if (USB_TEST_MODE && isAnimAvailable(usbMoodAnim)) return usbMoodAnim;
+  if (!USB_TEST_MODE && mouthTalkingMode) return pickTalkingAnim();
+  return pickIdleLikeAnim();
 }
 
 void startIdleAnimationLoop() {
@@ -1460,7 +1457,7 @@ void startIdleAnimationLoop() {
   expressionAnimNotifyPending = false;
   expressionAnimNotifyToken = "";
   animLoop = true;
-  currentAnim = pickRandomAnim();
+  currentAnim = nextAutomaticAnim();
   currentFrame = 1;
   lastFrameTime = 0;
   crossfadeActive = false;
@@ -1470,18 +1467,18 @@ void startIdleAnimationLoop() {
 int expressionToAnim(const String& expr) {
   String key = expr;
   key.toLowerCase();
-  if (key == "surprised" || key == "surprise") return isAnimAvailable(4) ? 4 : pickRandomAnim();
-  if (key == "happy" || key == "excited" || key == "love") return isAnimAvailable(5) ? 5 : pickRandomAnim();
-  if (key == "sad" || key == "fear" || key == "cry") return isAnimAvailable(6) ? 6 : pickRandomAnim();
+  if (key == "surprised" || key == "surprise") return isAnimAvailable(4) ? 4 : pickIdleLikeAnim();
+  if (key == "happy" || key == "excited" || key == "love") return isAnimAvailable(5) ? 5 : pickIdleLikeAnim();
+  if (key == "sad" || key == "fear" || key == "cry") return isAnimAvailable(6) ? 6 : pickIdleLikeAnim();
   if (key == "speechless" || key == "shy" || key == "confused" || key == "angry") {
-    return isAnimAvailable(7) ? 7 : pickRandomAnim();
+    return isAnimAvailable(7) ? 7 : pickIdleLikeAnim();
   }
   if (key == "boring" || key == "sleepy" || key == "tired") return isAnimAvailable(8) ? 8 : pickIdleLikeAnim();
   if (key == "neutral" || key == "thinking" || key == "sleepy" || key == "confused" || key == "idle" ||
       key == "listening") {
     return pickIdleLikeAnim();
   }
-  return pickRandomAnim();
+  return pickIdleLikeAnim();
 }
 
 void startExpressionAnimation(int animId) {
@@ -1490,7 +1487,9 @@ void startExpressionAnimation(int animId) {
   }
   if (!mouthTalkingMode) resetMouthState();
   animLoop = false;
-  if (frameBuffer != nullptr && crossfadeOldBuf != nullptr && crossfadeNewBuf != nullptr && currentAnim > 0) {
+  crossfadeActive = false;
+  if (!USB_TEST_MODE &&
+      frameBuffer != nullptr && crossfadeOldBuf != nullptr && crossfadeNewBuf != nullptr && currentAnim > 0) {
     memcpy(crossfadeOldBuf, frameBuffer, TFT_W * TFT_H * sizeof(uint16_t));
     char filename[32];
     sprintf(filename, "%s/%04d.jpg", animPaths[animId], 1);
@@ -1532,61 +1531,21 @@ void playAnimationFrame() {
   if (currentAnim < 1 || currentAnim > maxAnimIndex || animFrames[currentAnim] == 0) return;
   char filename[32];
   sprintf(filename, "%s/%04d.jpg", animPaths[currentAnim], currentFrame);
-  if (displayAnimJPEG(filename, frameBuffer, frameBuffer != nullptr, currentAnim)) {
-    currentFrame++;
-    if (currentFrame > animFrames[currentAnim]) {
-      if (animLoop) {
-        int nextAnim = mouthTalkingMode ? pickTalkingAnim() : pickRandomAnim();
-        if (nextAnim > 0 && nextAnim != currentAnim) {
-          if (frameBuffer != nullptr && crossfadeOldBuf != nullptr && crossfadeNewBuf != nullptr) {
-            memcpy(crossfadeOldBuf, frameBuffer, TFT_W * TFT_H * sizeof(uint16_t));
-            char nextFilename[32];
-            sprintf(nextFilename, "%s/%04d.jpg", animPaths[nextAnim], 1);
-            if (displayAnimJPEG(nextFilename, crossfadeNewBuf, false, nextAnim)) {
-              crossfadeActive = true;
-              crossfadeStartMs = millis();
-              currentAnim = nextAnim;
-              currentFrame = 2;
-            } else {
-              currentAnim = nextAnim;
-              currentFrame = 1;
-            }
-          } else {
-            currentAnim = nextAnim;
-            currentFrame = 1;
-          }
-        } else {
-          currentFrame = 1;
-        }
-      } else {
-        notifyExpressionAnimDone();
-        int nextAnim = mouthTalkingMode ? pickTalkingAnim() : pickRandomAnim();
-        if (nextAnim > 0) {
-          animLoop = true;
-          if (frameBuffer != nullptr && crossfadeOldBuf != nullptr && crossfadeNewBuf != nullptr) {
-            memcpy(crossfadeOldBuf, frameBuffer, TFT_W * TFT_H * sizeof(uint16_t));
-            char nextFilename[32];
-            sprintf(nextFilename, "%s/%04d.jpg", animPaths[nextAnim], 1);
-            if (displayAnimJPEG(nextFilename, crossfadeNewBuf, false, nextAnim)) {
-              crossfadeActive = true;
-              crossfadeStartMs = millis();
-              currentAnim = nextAnim;
-              currentFrame = 2;
-            } else {
-              currentAnim = nextAnim;
-              currentFrame = 1;
-            }
-          } else {
-            currentAnim = nextAnim;
-            currentFrame = 1;
-          }
-        }
-      }
-    }
-  } else {
+  if (!displayAnimJPEG(filename, frameBuffer, frameBuffer != nullptr, currentAnim)) {
     notifyExpressionAnimDone();
     startIdleAnimationLoop();
+    return;
   }
+  if (++currentFrame <= animFrames[currentAnim]) return;
+  if (!animLoop) notifyExpressionAnimDone();
+  const int nextAnim = nextAutomaticAnim();
+  if (nextAnim <= 0) {
+    currentFrame = animFrames[currentAnim];
+    return;
+  }
+  if (nextAnim == currentAnim) currentFrame = 1;
+  else startExpressionAnimation(nextAnim);
+  animLoop = true;
 }
 
 void scanAnimationFolders() {
@@ -2845,12 +2804,11 @@ void refreshExpressionScreenIfNeeded() {
 #endif
 
 void setup() {
-#if USB_TEST_MODE && ARDUINO_USB_CDC_ON_BOOT && ARDUINO_USB_MODE
-  usbLargeRx = Serial.setRxBufferSize(8192) >= 3220;
-  Serial.setTxBufferSize(4096);
-  Serial.setTxTimeoutMs(25);
-#endif
+#if USB_TEST_MODE
+  beginUsbTestTransport();
+#else
   Serial.begin(115200);
+#endif
   delay(300);
   randomSeed(esp_random());
 
@@ -2901,7 +2859,12 @@ void setup() {
   tft.setTextColor(ST77XX_WHITE);
   tft.setTextSize(2);
   tft.print("USB TEST READY");
-  Serial.setTimeout(1500);
+  if (pickIdleLikeAnim()) {
+    screenPageMode = SCREEN_PAGE_EXPRESSION;
+    usbAnimate = true;
+    startIdleAnimationLoop();
+  }
+  startUsbDisplay();
   LOGLN("[USB] test firmware ready; open http://127.0.0.1:8081");
   return;
 #endif
@@ -2929,7 +2892,6 @@ void setup() {
 void loop() {
 #if USB_TEST_MODE
   serviceUsbTest();
-  if (usbAnimate) refreshExpressionScreenIfNeeded();
   delay(1);
   return;
 #endif

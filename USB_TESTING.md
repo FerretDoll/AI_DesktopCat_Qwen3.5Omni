@@ -17,7 +17,7 @@ Arduino IDE 选择：
 烧录后关闭串口监视器，避免占用串口。屏幕应显示 `USB TEST READY`。
 程序不会自动格式化 LittleFS；文件系统未就绪会显示异常。动画素材需要沿用仓库中的素材写入流程，单独烧录程序不会补齐动画。
 
-预编译产物位于 `build/usb/`。它沿用主 README 和当前源码的功放接线（BCLK GPIO6、LRCLK GPIO5、DIN GPIO1）。如果实机使用旧版共线接法，先按实际接线核对 `I2S_SPK_BCLK_PIN`、`I2S_SPK_LRCK_PIN` 和 `I2S_SPK_DIN_PIN`，再用对应参数编译；不要用默认产物覆盖不同接线的板子。USB 模式无论采用哪种接线，都先停 PDM，再启动 I²S 输出，等 DMA 播完后才恢复收音。
+部署包附带固件源码。执行下方编译命令后，产物位于 `build/usb/`，并沿用主 README 和当前源码的功放接线（BCLK GPIO6、LRCLK GPIO5、DIN GPIO1）。如果实机使用旧版共线接法，先按实际接线核对 `I2S_SPK_BCLK_PIN`、`I2S_SPK_LRCK_PIN` 和 `I2S_SPK_DIN_PIN`，再用对应参数编译；不要用默认产物覆盖不同接线的板子。USB 模式无论采用哪种接线，都先停 PDM，再启动 I²S 输出，等 DMA 播完后才恢复收音。
 
 本机只编译、不烧录的命令：
 
@@ -30,18 +30,18 @@ Arduino IDE 选择：
 
 ## 2. 启动电脑测试台
 
-macOS 可以直接双击项目根目录的 `start_usb_test.command` 启动；首次使用会安装基础依赖。
+macOS 可双击项目根目录的 `start_usb_test.command`。首次启动会安装基础依赖和 SQLCipher，新装设备会创建加密数据库。
 
 也可以在项目根目录运行：
 
 ```sh
-python3 -m venv .venv
+python3.12 -m venv .venv
 source .venv/bin/activate
 python -m pip install -r requirements.txt
 python usb_test_server.py
 ```
 
-Windows 激活命令为 `.venv\Scripts\activate`。
+Ubuntu 精简系统需先安装 OpenCV 的系统库。[Linux 安装步骤](README.md#7-安装-python-并启动测试台)
 
 打开 <http://127.0.0.1:8081/hardware>，第一个标签是「连接设备」，默认进入「笔记本模拟」。点击「让小猫开心一下」可同时看到屏幕表情与四路关节动作。「舵机」提供互动固件的动作清单和自动待机开关，「表情屏幕」可选八组烧录素材，也能预演纯色和文字。摄像头与麦克风在操作对应控件时申请浏览器权限。
 
@@ -79,11 +79,13 @@ python -m pip install -r requirements-usb-vision.txt
 - 握手超时：确认烧录的是 integrated 的 USB 模式；`board_self_test` 只输出日志，不支持此协议。
 - 串口占用：关闭 Arduino 串口监视器及其他串口程序。
 - 屏幕传图失败：检查 PSRAM 是否启用。
-- 中文字体缺失：macOS 使用系统黑体/苹方，Windows 使用微软雅黑；Linux 安装 Noto Sans CJK。
+- 中文字体缺失时，检查部署包内的 `desktopcat/assets/report-font/NotoSansSC-Regular.ttf` 是否存在。
 - 识别不可用：安装可选依赖，并检查模型文件存在。
 - 连接中断：停止当前测试，重新选择串口连接。
 
 ## 开发验证
+
+以下前端测试命令使用 Node.js 24。
 
 ```sh
 python -m unittest discover -s tests -v

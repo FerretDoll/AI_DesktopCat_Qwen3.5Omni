@@ -4,9 +4,13 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 import math
-import sqlite3
 from threading import RLock
+from types import ModuleType
 import time
+
+from .education_cards import curriculum_reference
+from .learning_materials import completion_evidence
+from .reports import Report, ReportTable, summary_table
 
 
 AXES = ("语言表达", "荆楚文化", "逻辑探索", "专注自律", "情绪共情", "安全习惯")
@@ -138,9 +142,11 @@ class InsightsEngine:
         self.persona_engine = persona_engine
         self._events = defaultdict(list)
         # LocalMemoryStore owns the connection and serializes its transactions with this lock.
-        self._db = getattr(memory_store, "_db", None)
+        driver = getattr(memory_store, "_database_api", None)
+        db = getattr(memory_store, "_db", None)
+        self._db = db if isinstance(driver, ModuleType) and isinstance(db, driver.Connection) else None
         self._lock = RLock()
-        if isinstance(self._db, sqlite3.Connection):
+        if self._db is not None:
             self._lock = getattr(memory_store, "_lock", None) or self._lock
             try:
                 with self._lock, self._db:
@@ -148,10 +154,8 @@ class InsightsEngine:
                         user_id TEXT NOT NULL, stamp REAL NOT NULL, kind TEXT NOT NULL,
                         category TEXT NOT NULL, minutes INTEGER NOT NULL, persona TEXT NOT NULL)""")
                     self._db.execute("CREATE INDEX IF NOT EXISTS insights_by_user ON insights_activity(user_id, stamp)")
-            except sqlite3.Error:
+            except driver.Error:
                 self._db = None
-        else:
-            self._db = None
 
     def _personas(self):
         aliases = DEFAULT_PERSONAS.copy()
@@ -257,19 +261,24 @@ class InsightsEngine:
         return dict(nodes=list(nodes.values()), edges=list(edges.values()),
                     stats=dict(node_count=len(nodes), edge_count=len(edges)))
 
-    def build_overview(self, user_id="guest", user_name="主人", *, include_demo_history=True) -> dict:
+    def build_overview(self, user_id="guest", user_name="主人", *, include_demo_history=False) -> dict:
         user_id = _user_id(user_id)
         today = date.today()
         snapshot = _optional(self.memory_store, "snapshot", {}, user_id)
         days = defaultdict(list)
+        education, recent_practice = _optional(getattr(self.memory_store, "education", None), "review", ([], []), user_id)
+        for item in education:
+            day = date.fromtimestamp(item['time'])
+            days[day].append(_Activity(item['time'], 'learning', 'learning', 0, ''))
         for event in self._activities(user_id):
             day = date.fromtimestamp(event.stamp)
             if day <= today:
                 days[day].append(event)
+        for entries in days.values():
+            entries.sort(key=lambda event: event.stamp, reverse=True)
         observed = {day for day in _memory_dates(snapshot) if day <= today} | set(days)
         demo = _demo_days(today, min(observed, default=today)) if include_demo_history else {}
-        days.update(demo)
-        observed.update(demo)
+        chart_days = days | demo
         streak, cursor = 0, today if today in observed else today - DAY
         while cursor in observed:
             streak += 1
@@ -277,20 +286,19 @@ class InsightsEngine:
         heatmap = []
         for offset in reversed(range(84)):
             day = today - offset * DAY
-            entries = days.get(day, [])
+            entries = chart_days.get(day, [])
             count = len(entries)
             highlights = list(dict.fromkeys(ACTIVITIES[e.kind][0] for e in entries))
             heatmap.append(dict(date=day.isoformat(), weekday=day.weekday(), count=count,
                                 level=sum(count >= n for n in (1, 3, 5, 8)),
                                 minutes=sum(e.minutes for e in entries),
                                 focus_minutes=sum(e.minutes for e in entries if e.kind in FOCUS_KINDS),
-                                highlights=highlights, is_today=day == today))
+                                highlights=highlights, is_today=day == today, is_demo=day in demo))
         counts = Counter(e.kind for entries in days.values() for e in entries)
         good = counts["posture_good"]
         posture_checks = good + counts["posture_alert"]
         active, aliases = self._personas()
-        real_choices = Counter(e.persona for day, entries in days.items() if day not in demo
-                               for e in entries if e.persona)
+        real_choices = Counter(e.persona for entries in days.values() for e in entries if e.persona)
         core = {r["key"]: r["value"] for r in snapshot.get("core", [])}
         favorite = (real_choices.most_common(1)[0][0] if real_choices else
                     aliases.get(core.get("favorite_ip")) or active)
@@ -300,10 +308,13 @@ class InsightsEngine:
         life = _optional(self.bio_life, "snapshot", {})
         moods = Counter(row["label"] for row in emotion.get("history", []) if row.get("label"))
         return dict(days_together=(today - min(observed)).days + 1 if observed else 0,
-                    streak_days=streak, is_demo_baseline=bool(demo), total_interactions=sum(counts.values()),
+                    streak_days=streak, is_demo_baseline=bool(demo), demo_days=len(demo),
+                    total_interactions=sum(counts.values()),
                     favorite_persona=favorite, posture_good_rate=round(100 * good / posture_checks, 1) if posture_checks else None,
                     privacy_blocks=counts["privacy_blocked"], how_robot_sees_owner=portrait,
-                    heatmap=heatmap, radar6=radar, parent_report=_parent_report(days.get(today, [])),
+                    education=education, recent_practice=recent_practice,
+                    heatmap=heatmap, radar6=_radar(chart_days, today) if demo else radar,
+                    parent_report=_parent_report(days.get(today, [])),
                     emotion_stats=dict(current_mood=emotion.get("label"), mood_counts=dict(moods),
                                        affinity=emotion.get("affinity"), affection=life.get("affection")))
 
@@ -328,3 +339,83 @@ class InsightsEngine:
         traits = [dict(label=label, weight=scores[axis]) for label, axis in
                   (("好奇心", 2), ("温柔度", 4), ("文化热爱", 1), ("自律度", 3))]
         return dict(title=title, monologue="".join(parts), traits=traits)
+
+
+def learning_period(month=None, *, week_of=None):
+    """Return a local calendar label and a half-open time range."""
+    try:
+        if week_of is not None:
+            if month is not None:
+                raise ValueError
+            day = date.fromisoformat(week_of)
+            if day.isoformat() != week_of:
+                raise ValueError
+            start = day - timedelta(days=day.weekday())
+            end = start + timedelta(days=7)
+            label = f'{start.isoformat()} 至 {(end - DAY).isoformat()}'
+        else:
+            month = month if month is not None else date.today().isoformat()[:7]
+            start = date.fromisoformat(month + '-01')
+            if start.isoformat()[:7] != month:
+                raise ValueError
+            end = date(start.year + 1, 1, 1) if start.month == 12 else start.replace(month=start.month + 1)
+            label = f'{start:%Y 年 %m 月}'
+    except (ValueError, OverflowError):
+        raise ValueError('请选择有效的报告月份或周内日期') from None
+    return (label, datetime.combine(start, datetime.min.time()).timestamp(),
+            datetime.combine(end, datetime.min.time()).timestamp())
+
+
+def learning_report(memory, uid, name, month=None, *, week_of=None):
+    """Summarize completed observations from one learning profile."""
+    label, since, until = learning_period(month, week_of=week_of)
+    title = '启蒙成长周报' if week_of else '启蒙成长月报'
+    empty = f'本{"周" if week_of else "月"}还没有完成的启蒙题卡或实物辨色记录。'
+    events, recent_practice = memory.education.review(uid, since, until)
+    skills = defaultdict(list)
+    for event in events:
+        skills[event['skill']].append(event)
+    rows = tuple((skill, len(items), sum(event['first_correct'] for event in items),
+                  sum(event['hints'] for event in items), sum(event['unclear'] for event in items),
+                  f"{items[-1]['probability']:.0%}", items[-1]['reason']) for skill, items in skills.items())
+    sources = []
+    for skill in skills:
+        if source := curriculum_reference(skill):
+            sources.append((f'{skill} · {source["objective"]}',
+                            f'{source["title"]} · {source["section"]} · 第 {source["page"]} 页', source['url']))
+    headers = ('知识点', '完成次数', '首次独立答对', '提示次数', '未听清轮次', '期末掌握估计', '下次练习建议')
+    note = '掌握概率按首次有效作答更新，未听清的轮次单独记录。' if events else empty
+    tables = [ReportTable('', headers, rows)]
+    if recent_practice:
+        recaps = []
+        for item in recent_practice:
+            practice = f"{datetime.fromtimestamp(item['time']):%Y-%m-%d %H:%M} · {item['skill']}"
+            if item['question']:
+                practice += f" · {item['question']}"
+            first = '答对' if item['first_correct'] else '答错'
+            recaps.append((practice, f"{first}（{item['source']}）", item['hints'], item['unclear'], item['outcome']))
+        tables.append(ReportTable('最近练习小结', ('时间与题目', '首次有效作答', '提示次数', '未听清轮次', '结果'),
+                                  tuple(recaps)))
+    materials = completion_evidence(memory.material_completions(uid, since, until))
+    subtitle = f'{label} · 完成 {len(events)} 次任务'
+    if materials:
+        completions = tuple((f"{datetime.fromtimestamp(item['time']):%Y-%m-%d %H:%M}",
+                             item['activity'], item['title']) for item in materials)
+        tables.append(ReportTable('绘本与笔画完成记录', ('首次完成时间', '练习', '内容'), completions))
+        subtitle += f' · 绘本与笔画完成 {len(materials)} 项'
+    return Report(title, f'{name}的{title}', subtitle, tuple(tables), note, tuple(sources))
+
+
+def class_learning_report(summary):
+    materials = summary['materials']
+    practice_rows = materials['members'] if materials['participating'] else ()
+    practice = tuple((row['name'], row['book'], row['stroke']) for row in practice_rows)
+    tables = (summary_table('按学习档案', '学习称呼', 'name', summary['members']),
+              summary_table('按知识点', '知识点', 'skill', summary['skills']),
+              ReportTable('绘本与笔画', ('学习称呼', '跟读完成页数', '笔画完成字数'), practice))
+    count = len(summary['members'])
+    subtitle = (f'{summary["period"]} · 题卡与辨色 {summary["participating"]}/{count} 人参与'
+                f' · 完成 {summary["completed"]} 次任务')
+    note = (f'绘本与笔画 {materials["participating"]}/{count} 人参与 · 跟读 {materials["book"]} 页'
+            f' · 描写 {materials["stroke"]} 字')
+    return Report('班级成长汇总', f'{summary["name"]} · 班级成长汇总', subtitle, tables, note)

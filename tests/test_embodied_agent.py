@@ -12,11 +12,14 @@ from agno.agent import Agent
 from agno.models.openai.like import OpenAILike
 from agno.run.agent import RunOutput
 from agno.run.base import RunStatus
+from aiohttp import web
+from aiohttp.test_utils import TestServer
 from openai import OpenAI
 
 from desktopcat import ai_settings
 from desktopcat.aruco_persona import get_persona
 from desktopcat.embodied_agent import EmbodiedAgent
+from desktopcat.education import make_card
 from desktopcat.mcp_hub import EmbodiedMCPHub
 from desktopcat.memory_store import LocalMemoryStore
 
@@ -86,6 +89,112 @@ class EmbodiedAgentTests(unittest.IsolatedAsyncioTestCase):
         runner.assert_not_called()
         self.assertEqual([(t["source"], t["tool"]) for t in self.hub.traces()],
                          [("agno_guard", "safety.audit_input")])
+
+    async def test_supported_facts_stay_local_and_unknown_explicit_checks_abstain(self):
+        runner = Mock(side_effect=AssertionError('verified questions should not need a model'))
+        brain = EmbodiedAgent(self.hub, runner=runner)
+        result = await brain.respond('太阳绕着地球转吗？', **self.context)
+        self.assertEqual(result['reply'], '地球绕着太阳转，绕一圈大约要一年。')
+        self.assertEqual(result['fact_check']['url'], 'https://science.nasa.gov/earth/facts/')
+        for question, answer in [('太阳围绕地球公转吗？', '地球绕着太阳转'), ('月球是一颗行星吗？', '天然卫星'),
+                                 ('太阳系一共有 9 颗行星吗？', '太阳系有八颗行星'),
+                                 ('核验：在海平面上，水在90℃会沸腾吗？', '一百摄氏度会沸腾'),
+                                 ('纯水的冰点是多少摄氏度？', '冰点是零摄氏度')]:
+            with self.subTest(question=question):
+                result = await brain.respond(question, **self.context)
+                self.assertIn(answer, result['reply'])
+                self.assertEqual(result['fact_check']['label'], '已核对来源')
+        for question, answer in [('二十三加七等于几？', '23加7等于30。'), ('５×６＝２０对吗？', '5乘6等于30。'),
+                                 ('8÷3', '8除以3，商是2，余2。'), ('3除以零', '除数不能是零。')]:
+            with self.subTest(question=question):
+                result = await brain.respond(question, **self.context)
+                self.assertEqual(result['reply'], answer)
+                self.assertEqual(result['fact_check'], {'label': '本机计算'})
+        self.assertEqual((await brain.respond('核验：下周会下雨吗？', **self.context))['fact_check'], {'label': '待核实'})
+        blocked = await brain.respond('核验：我的电话是13800138000', **self.context)
+        self.assertEqual(blocked['risk'], 'privacy')
+        self.assertNotIn('fact_check', blocked)
+        runner.assert_not_called()
+
+    async def test_reviews_science_assertions_in_generated_replies(self):
+        cases = (
+            ('太阳围绕地球公转。', '地球绕着太阳转', 'earth/facts/'),
+            ('月球是一颗行星。', '地球的天然卫星', 'moon/top-moon-questions/'),
+            ('月亮会自己发光。', '反射了太阳光', 'moon/top-moon-questions/'),
+            ('太阳系有九颗行星。', '太阳系有八颗行星', 'solar-system/solar-system-facts/'),
+            ('纯水的冰点是10摄氏度。', '冰点是零摄氏度', 'gip219.pdf'),
+            ('在标准大气压下，水在90℃沸腾。', '一百摄氏度会沸腾', 'gip219.pdf'),
+            ('在海平面上，水的沸点是九十摄氏度。', '一百摄氏度会沸腾', 'gip219.pdf'),
+        )
+        for statement, expected, source in cases:
+            with self.subTest(statement=statement):
+                runner = Mock(return_value='一起看看吧。' + statement)
+                result = await EmbodiedAgent(self.hub, runner=runner).respond('讲一个自然小知识', **self.context)
+                self.assertIn(expected, result['reply'])
+                self.assertNotIn(statement, result['reply'])
+                self.assertEqual(result['fact_check']['label'], '已核对来源')
+                self.assertIn(source, result['fact_check']['url'])
+
+        for statement in ('有人曾说“太阳绕地球转”，现在我们知道地球绕着太阳转。',
+                          '太阳围绕地球转吗？', '太阳系有8颗行星。', '海水的冰点低于0摄氏度。',
+                          '海拔高的地方，水在90摄氏度会沸腾。', '水的冰点是32华氏度。',
+                          '在标准大气压下，水在一百摄氏度才会沸腾。'):
+            with self.subTest(statement=statement):
+                runner = Mock(return_value=statement)
+                result = await EmbodiedAgent(self.hub, runner=runner).respond('讲一个自然小知识', **self.context)
+                self.assertNotIn('fact_check', result)
+                self.assertEqual(result['reply'], statement)
+
+    async def test_generated_wrong_equation_is_corrected_without_grading_quoted_examples(self):
+        brain = EmbodiedAgent(self.hub, runner=Mock(return_value='我们来看这里。2+2=5。'))
+        result = await brain.respond('给我一个办法练习算术。', **self.context)
+        self.assertEqual(result['reply'], '2加2等于4。')
+        self.assertEqual(result['fact_check']['label'], '本机计算')
+        brain.runner.return_value = '你能找出“2+2=5”的错误吗？'
+        result = await brain.respond('给我一个错例。', **self.context)
+        self.assertNotIn('fact_check', result)
+        self.assertIn('2+2=5', result['reply'])
+
+    async def test_educational_hint_uses_only_reviewed_candidates_and_local_settings(self):
+        requests = []
+        replies = ['select', '不在审核过的候选里', 'redirect']
+        card = make_card('number', 0, False)
+        fallback = '再试一次。' + card['hint']
+        task = {**card, 'feedback': fallback, 'learner_name': '家庭私有昵称', 'user_id': '非公开学习档案'}
+        wrong = next(choice for choice in card['choices'] if choice != card['answer'])
+
+        async def inference(request):
+            data = await request.json()
+            requests.append(data)
+            self.assertNotIn('Authorization', request.headers)
+            self.assertEqual(data['model'], 'default_model')
+            self.assertEqual(data['max_tokens'], 1)
+            self.assertEqual(set(data['logit_bias']), {'32', '33'})
+            payload = json.loads(data['messages'][1]['content'])
+            self.assertEqual(set(payload), {'skill', 'difficulty', 'question', 'visual', 'choice', 'hints', '偏差'})
+            self.assertEqual(payload['choice'], wrong)
+            self.assertNotIn(task['learner_name'], str(data))
+            mode = replies.pop(0)
+            if mode == 'select':
+                mode = next(key for key, hint in payload['hints'].items() if hint != fallback)
+            if mode == 'redirect':
+                raise web.HTTPFound(location='/elsewhere')
+            return web.json_response({'choices': [{'message': {'content': mode}}]})
+
+        api = web.Application()
+        api.router.add_post('/v1/chat/completions', inference)
+        server = TestServer(api)
+        await server.start_server()
+        self.addAsyncCleanup(server.close)
+        self.env_path.write_text(f'DESKTOPCAT_CHILD_HINTS_URL={server.make_url("/v1")}\nQWEN_COMPAT_API_KEY=fake-cloud-key\n')
+        agent = EmbodiedAgent(self.hub)
+        self.assertIn('做个记号', await agent.task_hint(task, wrong))
+        self.assertEqual(await agent.task_hint(task, wrong), fallback)
+        self.assertEqual(await agent.task_hint(task, wrong), fallback)
+        self.assertEqual(await agent.task_hint(task, '自由输入的文本'), fallback)
+        self.assertEqual(len(requests), 3)
+        self.env_path.write_text('DESKTOPCAT_CHILD_HINTS_URL=https://example.com/v1\nQWEN_COMPAT_API_KEY=fake-cloud-key\n')
+        self.assertEqual(await EmbodiedAgent(self.hub).task_hint(task, wrong), fallback)
 
     async def test_runner_uses_scoped_memory_persona_and_servo_guard(self):
         for i in range(4):
@@ -341,6 +450,73 @@ class EmbodiedAgentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.moved, [(0, 110), (1, 70)])
         moves = [t["source"] for t in reversed(self.hub.traces()) if t["tool"] == "robot.move_joint"]
         self.assertEqual(moves, ["agno_agent", "local_agent_fallback"])
+
+    async def test_explicit_remember_persists_even_when_cloud_skips_tool(self):
+        runner = Mock(return_value="好的，主人，我已经记下啦。你是位温柔的老师呢。")
+        brain = EmbodiedAgent(self.hub, runner=runner)
+        result = await brain.respond("记住我的职业是教师", trusted=True, **self.context)
+        self.assertEqual(result["engine"], "agno")
+        self.assertEqual(result["tool_calls"], ["memory.remember"])
+        core = {row["key"]: row["value"] for row in self.memory.snapshot("student")["core"]}
+        self.assertEqual(core.get("职业"), "教师")
+
+    async def test_explicit_remember_not_duplicated_when_cloud_calls_tool(self):
+        def runner(agent, _prompt):
+            tools = {tool.__name__: tool for tool in agent.tools}
+            tools["remember_user_info"]("职业是教师", "职业", "教师")
+            return "好的，已经记住你的职业是教师啦。"
+
+        brain = EmbodiedAgent(self.hub, runner=runner)
+        result = await brain.respond("记住我的职业是教师", trusted=True, **self.context)
+        self.assertEqual(result["tool_calls"], ["memory.remember"])
+        self.assertEqual(self.hub.traces()[0]["source"], "agno_agent")
+
+    async def test_explicit_remember_variants_live_and_privacy_guard(self):
+        brain = EmbodiedAgent(self.hub)
+        r1 = brain.dispatch_live_intent("记住我的职业是教师", "student", trusted=True)
+        self.assertEqual(r1["tool_calls"], ["memory.remember"])
+        self.assertIn("职业是教师", r1["action_notice"])
+
+        r2 = brain.dispatch_live_intent("记住我是一名小学老师", "student", trusted=True)
+        self.assertEqual(r2["tool_calls"], ["memory.remember"])
+
+        r3 = brain.dispatch_live_intent("记住我每天七点起床", "student", trusted=True)
+        self.assertEqual(r3["tool_calls"], ["memory.remember"])
+
+        r4 = brain.dispatch_live_intent("你记住我了吗？", "student", trusted=True)
+        self.assertEqual(r4["tool_calls"], [])
+
+        snap = self.memory.snapshot("student")
+        core = {row["key"]: row["value"] for row in snap["core"]}
+        self.assertEqual(core.get("职业"), "教师")
+        self.assertEqual(core.get("身份"), "小学老师")
+        self.assertTrue(any("每天七点起床" in ep["summary"] for ep in snap["episodic"]))
+
+        blocked = await brain.respond("记住我的手机号是13812345678", trusted=True, **self.context)
+        self.assertTrue(blocked["blocked"])
+        self.assertNotIn("手机号", {row["key"] for row in self.memory.snapshot("student")["core"]})
+
+    async def test_direct_motion_executes_even_when_cloud_skips_tool(self):
+        runner = Mock(return_value="我慢慢把头转向右边啦。")
+        brain = EmbodiedAgent(self.hub, runner=runner)
+        for phrase, expected in (
+            ("脑袋转向左边", [(2, 110)]),
+            ("脑袋转向右边", [(2, 70)]),
+            ("耳朵朝向两边", [(0, 125), (1, 55)]),
+        ):
+            self.moved.clear()
+            with self.subTest(phrase=phrase):
+                result = await brain.respond(phrase, trusted=True, **self.context)
+                self.assertEqual(result["engine"], "agno")
+                self.assertIn("robot.move_joint", result["tool_calls"])
+                self.assertEqual(self.moved, expected)
+
+        refuse_runner = Mock(return_value="我不能真的把头转向右边，因为我没有身体。")
+        refuse_brain = EmbodiedAgent(self.hub, runner=refuse_runner)
+        self.moved.clear()
+        fixed = await refuse_brain.respond("脑袋转向右边", trusted=True, **self.context)
+        self.assertEqual(self.moved, [(2, 70)])
+        self.assertNotIn("没有身体", fixed["reply"])
 
 
 if __name__ == "__main__":

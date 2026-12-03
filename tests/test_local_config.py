@@ -1,6 +1,7 @@
 import importlib
 import os
 from pathlib import Path
+from shutil import copyfile
 import subprocess
 import sys
 import tempfile
@@ -63,9 +64,14 @@ class LocalConfigTests(unittest.TestCase):
 
     def test_private_paths_ignored_but_template_trackable(self):
         root = SERVER.parents[2]
-        for path in ['upload_facial_expression/integrated/server/.env', 'upload_facial_expression/integrated/wifi_config.local.h']:
-            self.assertEqual(subprocess.run(['git', 'check-ignore', '-q', path], cwd=root).returncode, 0)
-        self.assertEqual(subprocess.run(['git', 'check-ignore', '-q', 'upload_facial_expression/integrated/server/.env.example'], cwd=root).returncode, 1)
+        with tempfile.TemporaryDirectory() as directory:
+            subprocess.run(['git', 'init', '-q'], cwd=directory, check=True)
+            copyfile(root / '.gitignore', Path(directory) / '.gitignore')
+            for path in ['upload_facial_expression/integrated/server/.env',
+                         'upload_facial_expression/integrated/wifi_config.local.h']:
+                self.assertEqual(subprocess.run(['git', 'check-ignore', '-q', path], cwd=directory).returncode, 0)
+            template = 'upload_facial_expression/integrated/server/.env.example'
+            self.assertEqual(subprocess.run(['git', 'check-ignore', '-q', template], cwd=directory).returncode, 1)
 
 
 if __name__ == '__main__':

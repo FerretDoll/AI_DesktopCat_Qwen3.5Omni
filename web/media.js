@@ -379,7 +379,7 @@ export class Booth {
     this.videoStream = null;
   }
 
-  async startMic(onLimit, dialogue = null) {
+  async startMic(onLimit, dialogue = null, sampleLimit = PCM_MAX_SAMPLES) {
     this.stopMic();
     if (!navigator.mediaDevices?.getUserMedia) throw new Error('需要用本机地址打开');
     const request = this.token;
@@ -410,6 +410,7 @@ export class Booth {
     source.connect(this.node);
     this.node.connect(this.mute);
     this.mute.connect(this.context.destination);
+    this.sampleLimit = sampleLimit;
     this.recording = true;
     const token = this.token;
     this.node.port.onmessage = (event) => {
@@ -423,19 +424,20 @@ export class Booth {
     };
   }
 
-  startPcm() {
+  startPcm(sampleLimit = PCM_MAX_SAMPLES) {
     this.abandonMic();
+    this.sampleLimit = sampleLimit;
     this.recording = true;
   }
 
   pushMicPcm(piece, onLimit) {
     if (!this.recording) return;
-    const take = piece.subarray(0, PCM_MAX_SAMPLES - this.samples);
+    const take = piece.subarray(0, this.sampleLimit - this.samples);
     if (!take.length) return;
     this.chunks.push(take);
     this.samples += take.length;
     this.onLevel?.(pcmMeterLevel(take));
-    if (this.samples >= PCM_MAX_SAMPLES) onLimit?.(this.finishMic());
+    if (this.samples === this.sampleLimit) onLimit?.(this.finishMic());
   }
 
   stopMic() {

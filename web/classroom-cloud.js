@@ -1,10 +1,11 @@
-import {cameraJpeg, captureCameraImage, pcmMeterLevel, toBase64} from './media.js';
+import {cameraJpeg, captureCameraImage, pcmMeterLevel, SpeechTurns, toBase64} from './media.js';
 import {decodeUsbAudio, pcmRms, realtimeUsbPcm, usbCameraPreview} from './usb-media.js';
 
 export function createVideoChat(container, {
   video, onChange, onSampleChange, onSelectVoice, onTurn, onVoiceprintIdentified, onVoiceprintBlocked,
-  onEmbodiedUpdate, onCameraChanged, onSceneChanged, onOwnerOnlyChanged, onMicLevel, onPlaybackInterrupt, beforeCamera, beforeStart, canStart,
-  ownerOnly = null, autoMic = false, startWithCamera = true, volume: initialVolume = .8,
+  onEmbodiedUpdate, onCameraChanged, onSceneChanged, onOwnerOnlyChanged, onMicLevel, onPlaybackInterrupt,
+  onPreviewState, onPreviewFrame, beforeCamera, beforeStart, canStart, canWake, onWakePending, idleTimeoutMs = 0,
+  ownerOnly = null, autoMic = false, startWithCamera = true, volume: initialVolume = .8, ownerMeter = false,
   usbMedia, usbVolume, robotPreview,
 }) {
   const callButton = container.querySelector('#callButton');
@@ -12,22 +13,148 @@ export function createVideoChat(container, {
   const sampleText = container.querySelector('#sampleText');
   const micButton = container.querySelector('#callMic'), voicePicker = container.querySelector('#callVoice');
   const note = container.querySelector('[role=status]');
-  const audioConstraints = {echoCancellation: true, noiseSuppression: true, channelCount: 1};
+  const audioConstraints = {echoCancellation: true, noiseSuppression: true, autoGainControl: false, channelCount: 1};
   let epoch = 0, open = false, ready = false, active = false;
   let socket, context, camera, microphone, inputSource, worklet, monitor, nextTime = 0;
   let micRequest = 0, requestingMic = false, changingVoice = false, selectedVoice = '', defaultVoice = '';
+  const wakeButton = canWake && container.querySelector('#wakeToggle');
+  let wakeEnabled = true, wakeAvailable = false, wakeRun, wakeCue, woke, wakeFirstTurn, idleTimer;
+  if (wakeButton) {
+    try { wakeEnabled = localStorage.getItem('desktopcat.voice-wake') !== 'off'; } catch {}
+  }
   const cameraButton = container.querySelector('#callCamera');
   let announcementPlaying = false;
+  let lastMicMeter, ownerMeterUntil = -Infinity;
   let cameraRequest = 0, cameraWanted = false, configRequest = 0;
   let scene = 'companion', ownerOnlyMode = ownerOnly, startOptions, contextDirty = false, savingVoice = false;
   const usingRobot = () => usbMedia?.mode === 'robot';
   const mediaBlocked = () => usbMedia?.mode === 'unavailable';
   const robotVolume = () => usbVolume?.() ?? volume;
   const cameraPreview = robotPreview && usbCameraPreview(video, robotPreview);
+
+  function stopWake() {
+    wakeRun?.abort();
+    wakeRun = null;
+  }
+
+  function syncWake() {
+    if (!wakeButton) return;
+    wakeButton.hidden = !usingRobot() || !wakeAvailable;
+    wakeButton.disabled = active || !ready;
+    wakeButton.setAttribute('aria-pressed', String(wakeEnabled));
+    wakeButton.textContent = wakeEnabled ? '语音唤醒已开' : '语音唤醒已关';
+    if (!open || !ready || active || wakeButton.hidden || !wakeEnabled || !canWake()) {
+      stopWake();
+      return;
+    }
+    if (wakeRun) return;
+    const run = wakeRun = new AbortController();
+    let pending = false, confirmTimer;
+    function clearConfirm() {
+      if (confirmTimer === undefined) return;
+      clearTimeout(confirmTimer);
+      confirmTimer = undefined;
+      onWakePending?.(false);
+    }
+    run.signal.addEventListener('abort', clearConfirm, {once: true});
+    const detector = new SpeechTurns(() => {}, async bytes => {
+      if (pending || run.signal.aborted) return;
+      const confirm = confirmTimer !== undefined;
+      pending = true;
+      try {
+        const response = await fetch('/api/voice/wake', {
+          method: 'POST', signal: run.signal,
+          headers: {'Content-Type': 'application/json', 'X-USB-Tab': usbMedia.tabId},
+          body: JSON.stringify({pcm16_b64: toBase64(bytes), confirm}),
+        });
+        if (!response.ok) return;
+        const result = await response.json();
+        if (wakeRun !== run || !canWake() || (confirm && confirmTimer === undefined)) return;
+        if (result.matched) start(true, confirm ? bytes : null);
+        else if (result.needs_owner) {
+          onWakePending?.(true);
+          note.textContent = '听到唤醒词 · 请继续说一句话，核验主人声纹';
+          confirmTimer = setTimeout(() => {
+            clearConfirm();
+            detector.reset();
+            note.textContent = '待唤醒 · 请说「你好知学侠」';
+          }, 10000);
+        }
+      } catch {
+        // A failed local request must not close the manual call controls.
+      } finally { pending = false; }
+    });
+    note.textContent = '待唤醒 · 请说「你好知学侠」';
+    usbMedia.microphone(run.signal, bytes => {
+      if (samplePlaying() || announcementPlaying || usbMedia.playing) {
+        detector.reset();
+        return;
+      }
+      detector.push(new Int16Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 2));
+    }, {standby: true}).catch(() => {
+      if (wakeRun !== run) return;
+      stopWake();
+      note.textContent = '语音唤醒暂不可用，可以手动开启实时对话。';
+    });
+  }
+
+  function clearIdleTimer() {
+    clearTimeout(idleTimer);
+    idleTimer = undefined;
+  }
+  function syncIdleTimer() {
+    if (!idleTimeoutMs || !active || phase !== 'listening' || wakeCue) {
+      clearIdleTimer();
+    } else if (idleTimer === undefined) {
+      idleTimer = setTimeout(() => {
+        stop();
+        note.textContent = wakeRun ? '已退出实时对话 · 可说「你好知学侠」重新唤醒'
+          : '一段时间未检测到讲话，已退出实时对话。';
+      }, idleTimeoutMs);
+    }
+  }
+
+  async function acknowledgeWake() {
+    const run = wakeCue = new AbortController();
+    const token = epoch;
+    phase = 'speaking';
+    publish();
+    try {
+      if (robotVolume()) {
+        const response = await fetch('/api/embodied/tts', {
+          method: 'POST', headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({text: '我在。', voice: selectedVoice || defaultVoice}),
+          signal: AbortSignal.any([run.signal, AbortSignal.timeout(3000)]),
+        });
+        if (response.ok) {
+          const clip = await decodeUsbAudio(await response.arrayBuffer());
+          if (!run.signal.aborted) await usbMedia.play(clip, robotVolume, run.signal);
+        }
+      }
+    } catch {
+      // A missing acknowledgement clip should still leave the call usable.
+    } finally {
+      if (wakeCue === run) {
+        wakeCue = null;
+        const firstTurn = wakeFirstTurn;
+        wakeFirstTurn = null;
+        phase = 'listening';
+        if (!microphone && !requestingMic) await toggleVideoMic();
+        if (epoch !== token) return;
+        if (firstTurn && microphone) {
+          for (let at = 0; at < firstTurn.length; at += 12800)
+            send('audio.append', audioPacket(firstTurn.subarray(at, at + 12800), true));
+          send('audio.append', audioPacket(new Uint8Array(16000), true));
+        }
+        publish();
+      }
+    }
+  }
   function send(type, fields = {}) {
     if (!active || phase === 'connecting' || socket?.readyState !== WebSocket.OPEN) return;
     socket.send(JSON.stringify({type, ...fields}));
   }
+  let lastPreviewKey = '';
   function cameraControls() {
     if (!cameraButton) return;
     cameraButton.textContent = cameraWanted ? (usingRobot() ? '关闭机器人画面' : '关闭画面')
@@ -35,6 +162,13 @@ export function createVideoChat(container, {
     cameraButton.setAttribute('aria-expanded', String(Boolean(camera)));
     const strip = container.querySelector('#callStrip') || (typeof document !== 'undefined' ? document.querySelector('#callStrip') : null);
     strip?.setAttribute('aria-hidden', String(!camera));
+    const activePreview = Boolean(camera);
+    const robot = Boolean(camera && usingRobot());
+    const key = `${activePreview}:${robot}`;
+    if (key !== lastPreviewKey) {
+      lastPreviewKey = key;
+      onPreviewState?.({active: activePreview, robot});
+    }
   }
   async function setCamera(enabled) {
     if (enabled && cameraWanted) return;
@@ -60,6 +194,7 @@ export function createVideoChat(container, {
         usbMedia.camera(preview.signal, async blob => {
           await cameraPreview.show(blob);
           preview.signal.throwIfAborted();
+          onPreviewFrame?.(blob);
           // The cloud only needs a reference image per second. Local preview
           // above runs at the USB camera cadence, independent of all audio.
           if (!microphone || performance.now() - lastFrame < 1000 ||
@@ -197,6 +332,7 @@ export function createVideoChat(container, {
     }
   }
   function publish() {
+    syncIdleTimer();
     const turn = turns.find(t => t.id === turnId);
     const visiblePhase = phase === 'listening' && !microphone ? 'muted' : phase;
     onChange({phase: visiblePhase, text: turn?.cat || '', turnId, turns: turns.map(({id,user,cat}) => ({id,user,cat}))});
@@ -222,13 +358,14 @@ export function createVideoChat(container, {
     callButton.textContent = active ? (autoMic ? '结束实时对话' : '挂断') : (autoMic ? '开启实时对话' : '开始视频通话');
     callButton.setAttribute('aria-pressed', String(active));
     if (autoMic) micButton.hidden = !active;
-    micButton.disabled = !active || phase === 'connecting';
+    micButton.disabled = !active || phase === 'connecting' || Boolean(wakeCue);
     micButton.setAttribute('aria-pressed', String(Boolean(microphone)));
     const micLabel = usingRobot() ? '机器人麦克风' : '麦克风';
     micButton.querySelector('.mic-label').textContent = requestingMic ? '取消开麦' : (microphone ? '静音' : '打开') + micLabel;
     voicePicker.disabled = (!onSelectVoice && !ready && !Object.keys(sampleUrls).length) || phase === 'connecting'
       || savingVoice || changingVoice || voicePicker.options.length < 2;
     sampleButton.disabled = mediaBlocked() || savingVoice || (!ready && !sampleUrls[voicePicker.value]) || phase === 'connecting' || changingVoice;
+    syncWake();
   }
   function releaseMicrophone() {
     micRequest++;
@@ -241,10 +378,25 @@ export function createVideoChat(container, {
     worklet?.disconnect();
     monitor?.disconnect();
     inputSource = worklet = monitor = null;
+    lastMicMeter = null;
+    ownerMeterUntil = -Infinity;
     onMicLevel?.(0, {active: false});
+  }
+
+  function publishMicLevel(level, source, paused = false) {
+    lastMicMeter = {level, meta: {active: true, paused, source}};
+    const show = !paused && (!ownerMeter || !ownerOnlyMode || performance.now() < ownerMeterUntil);
+    onMicLevel?.(show ? level : 0, lastMicMeter.meta);
   }
   function stop() {
     epoch++;
+    wakeFirstTurn = null;
+    clearIdleTimer();
+    if (wakeCue) {
+      wakeCue.abort();
+      wakeCue = null;
+      usbMedia.stopOutput?.()?.catch(() => {});
+    }
     stopSample();
     active = answering = changingVoice = false;
     phase = 'idle';
@@ -338,7 +490,8 @@ export function createVideoChat(container, {
       if (contextDirty) send('session.refresh_context');
       contextDirty = false;
       if (selectedVoice && selectedVoice !== (event.voice || startOptions.voice)) setVoice(selectedVoice);
-      if (autoMic) toggleVideoMic();
+      if (woke && usingRobot()) acknowledgeWake();
+      else if (autoMic) toggleVideoMic();
       controls();
     } else if (kind === 'voice.changed' || kind === 'voice.rejected') {
       changingVoice = false;
@@ -349,6 +502,19 @@ export function createVideoChat(container, {
       if (kind === 'voice.changed' && !onSelectVoice) audition(event.voice);
     } else if (kind === 'voice.notice') {
       note.textContent = event.message;
+    } else if (kind === 'microphone.activity') {
+      clearIdleTimer();
+      syncIdleTimer();
+      return;
+    } else if (kind === 'microphone.owner') {
+      if (ownerMeter && ownerOnlyMode) {
+        ownerMeterUntil = event.matched ? performance.now() + 950 : -Infinity;
+        if (lastMicMeter) {
+          const {level, meta} = lastMicMeter;
+          publishMicLevel(level, meta.source, meta.paused);
+        }
+      }
+      return;
     } else if (kind === 'camera.changed') {
       onCameraChanged?.(event);
     } else if (kind === 'session.scene') {
@@ -358,17 +524,23 @@ export function createVideoChat(container, {
     } else if (kind === 'voiceprint.identified') {
       onVoiceprintIdentified?.(event);
     } else if (kind === 'voiceprint.blocked') {
+      ownerMeterUntil = -Infinity;
+      if (ownerMeter && ownerOnlyMode && lastMicMeter) onMicLevel?.(0, lastMicMeter.meta);
       onVoiceprintBlocked?.(event);
     } else if (kind === 'embodied.update') {
       onEmbodiedUpdate?.(event);
     } else if (kind === 'playback.interrupt') {
+      if (event.message && event.response_id !== responseId) return;
+      const stopAnnouncement = announcementPlaying && usingRobot() && !usbPlayback && usbMedia.playing;
       clearPlayback();
+      if (stopAnnouncement) usbMedia.stopOutput?.()?.catch(() => {});
       answering = false;
       responseId = '';
       phase = 'listening';
-      note.textContent = '已停播，继续听你说。';
+      note.textContent = event.message || '已停播，继续听你说。';
       onPlaybackInterrupt?.();
     } else if (kind === 'input_audio_buffer.speech_started') {
+      clearIdleTimer();
       clearPlayback();
       answering = false;
       turnId = event.item_id;
@@ -422,6 +594,7 @@ export function createVideoChat(container, {
       const cfg = await response.json();
       if (!open || token !== configRequest) return;
       ready = cfg.ready;
+      wakeAvailable = cfg.wake_available === true;
       samples.clear();
       sampleUrls = cfg.voice_samples || {};
       defaultVoice = cfg.voice;
@@ -473,12 +646,13 @@ export function createVideoChat(container, {
     }
     worklet.port.onmessage = ({data}) => {
       if (sampleSource || announcementPlaying || request !== micRequest || phase === 'connecting' || ws.readyState !== WebSocket.OPEN) {
-        onMicLevel?.(0, {active: true, paused: true, source: 'browser'});
+        publishMicLevel(0, 'browser', true);
         return;
       }
       if (ws.bufferedAmount > 512000) return fail('网络传输太慢，请重新连接。');
       const bytes = new Uint8Array(data);
-      onMicLevel?.(pcmMeterLevel(bytes), {active: true, paused: false, source: 'browser'});
+      const level = Math.max(0, (pcmMeterLevel(bytes) - .22) / .78) ** 1.5;
+      publishMicLevel(level, 'browser');
       ws.send(JSON.stringify({type: 'audio.append', ...audioPacket(bytes, false)}));
       sendFrame();
     };
@@ -510,13 +684,13 @@ export function createVideoChat(container, {
         const controller = microphone = new AbortController();
         const ws = socket;
         send('microphone.set', {enabled: true});
-        usbMedia.microphone(controller.signal, bytes => {
-          if (samplePlaying() || announcementPlaying || ws.readyState !== WebSocket.OPEN) {
-            onMicLevel?.(0, {active: true, paused: true, source: 'robot'});
+        usbMedia.microphone(controller.signal, (bytes, level) => {
+          if (samplePlaying() || (announcementPlaying && !usbMedia.fullDuplex) || ws.readyState !== WebSocket.OPEN) {
+            publishMicLevel(0, 'robot', true);
             return;
           }
           if (ws.bufferedAmount > 512000) return fail('网络传输太慢，请重新连接。');
-          onMicLevel?.(pcmMeterLevel(bytes), {active: true, paused: false, source: 'robot'});
+          publishMicLevel(level, 'robot');
           send('audio.append', audioPacket(bytes, true));
         }).catch(err => {
           if (request === micRequest) muteVideoMic('机器人麦克风不可用 · ' + err.message);
@@ -540,12 +714,15 @@ export function createVideoChat(container, {
     }
   }
 
-  async function start() {
+  async function start(fromWake = false, firstTurn = null) {
     if (active || !ready || mediaBlocked() || (canStart && !canStart())) return;
+    stopWake();
     beforeStart?.();
     stopSample();
     const token = ++epoch;
     active = true;
+    woke = fromWake;
+    wakeFirstTurn = firstTurn;
     phase = 'connecting';
     turns = []; turnId = '';
     controls(); publish();
@@ -570,6 +747,7 @@ export function createVideoChat(container, {
         if (token !== epoch) return;
         startOptions = {type: 'session.start', confirm_self: true, share_camera: Boolean(camera), scene,
           voice: selectedVoice || defaultVoice, privacy_preflight: true};
+        if (idleTimeoutMs) startOptions.report_mic_activity = true;
         if (typeof ownerOnlyMode === 'boolean') startOptions.owner_only = ownerOnlyMode;
         ws.send(JSON.stringify(startOptions));
       };
@@ -581,6 +759,12 @@ export function createVideoChat(container, {
     }
   }
   callButton.onclick = () => { if (active) { stop(); note.textContent = '通话已结束。'; } else start(); };
+  if (wakeButton) wakeButton.onclick = () => {
+    wakeEnabled = !wakeEnabled;
+    try { localStorage.setItem('desktopcat.voice-wake', wakeEnabled ? 'on' : 'off'); } catch {}
+    if (!wakeEnabled) note.textContent = '语音唤醒已关闭，可以手动开启实时对话。';
+    syncWake();
+  };
   micButton.onclick = toggleVideoMic;
   sampleButton.onclick = () => sampleController ? stopSample() : audition(voicePicker.value);
   if (cameraButton) cameraButton.onclick = () => setCamera(!cameraWanted);
@@ -628,6 +812,11 @@ export function createVideoChat(container, {
     },
     setOwnerOnly(value) {
       ownerOnlyMode = Boolean(value);
+      ownerMeterUntil = -Infinity;
+      if (lastMicMeter) {
+        const {level, meta} = lastMicMeter;
+        publishMicLevel(level, meta.source, meta.paused);
+      }
       send('session.owner_only', {enabled: ownerOnlyMode});
     },
     refreshContext() {

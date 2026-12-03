@@ -27,7 +27,7 @@ class Lesson:
         self.reference = self.line = ''
         self.practice_color = ''
         self.notice = ''
-        self.hints = 0
+        self.unclear = self.hints = 0
         self.first_correct = None
         self.first_source = ''
 
@@ -52,7 +52,8 @@ class Lesson:
             self.notice = f'巩固练习：请教师换一件{self.practice_color}物品。'
         elif completed:
             self.notice = completed['next_kind'] + '：请选择另一件物品。'
-        self.hints, self.first_correct, self.first_source = 0, None, ''
+        self.unclear = self.hints = 0
+        self.first_correct, self.first_source = None, ''
 
     def observe(self, color):
         if self.phase != 'observe':
@@ -92,6 +93,7 @@ class Lesson:
         self.reaction = 'thinking'
         color = answer_color(text)
         if not color:
+            self.unclear += 1
             self.line = 'unclear'
             self.notice = '本轮没有可判定的答案，未计分。'
             return

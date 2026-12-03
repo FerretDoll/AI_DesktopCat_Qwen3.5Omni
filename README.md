@@ -1,37 +1,34 @@
 # 知学侠的发现小屋
 
-## 启动学院展示
+## 网页入口
 
-双击 `start_usb_test.command`。要直接与小猫视频聊天，在互动课堂选择「视频对话」，或直接打开[课堂视频模式](http://127.0.0.1:8081/?activity=video)，点击「开始视频通话」预览摄像头，再点「打开麦克风」开始对话。再次点击即可静音。要体验儿歌、唐诗和成语接龙，打开[互动课堂与 3D 小猫](http://127.0.0.1:8081/)。未组装机器人时选择「使用笔记本」。三个页面右上角都有「切换页面」菜单。
+设备服务启动后，在同一台电脑的浏览器打开[知途慧伴](http://127.0.0.1:8081/)。本机服务负责连接 USB 机器人、提供离线语音和保存成长记录。[设备端部署](#7-安装-python-并启动测试台) · [家长验证码设置和换码](LOCAL_CONFIG.md#学习档案与班级管理)
 
-- **自由对话**。这是进入课堂时默认的活动。点击「麦克风对话」开启连续收音。试着说「动动耳朵」「唱儿歌」「背唐诗」或「成语接龙」。小猫说话时可以插话。下方按轮显示双方字幕，再点麦克风即可关闭。也可以点击活动或打字。
-- **视频对话**。3D 小猫与摄像头预览同屏，小猫会随倾听、思考和回复切换表情与动作。双方字幕在下方。「小猫的声音」提供龙杰力豆男童声、龙铃女童声和原有音色。每次切换都会播放同一句问候，也可以点「试听」重听。
-- **连接机器人**。本机活动可以使用 USB 板载采集和播放。固件按次收音，网页上的小猫按固件动作配方预演。需要查看实机确认角度时打开机器人调试台。
+- **互动对话**。成人可在「设置 → 身份」完成人脸和声纹录入，再使用文字或单句语音。配置千问后可开启实时对话，按需打开摄像头。双方字幕显示在互动对话区。
+- **观察物品**。用本机或 USB 机器人的摄像头取景，也可以由陪练者选择色卡。孩子通过麦克风或颜色选项作答，完成后可继续观察下一件物品。安装本机中文识别模型后，语音作答可离线使用。
 
 | 页面 | 用途 |
 | --- | --- |
-| [课堂](http://127.0.0.1:8081/) | 3D 模型、双工麦克风、字幕和本地小游戏在同一页。结束体验会清空本场记录。 |
-| [大模型设置](http://127.0.0.1:8081/settings) | 管理通用和服务专用 API Key、业务空间、模型、接口地址和音色。教师面板和数字孪生调试台均有入口。 |
+| [观察物品](http://127.0.0.1:8081/classroom) | 实物辨色、课堂提示和下一件物品的练习建议。 |
+| [大模型设置](http://127.0.0.1:8081/settings) | 管理通用和服务专用 API Key、业务空间、模型、接口地址和音色。 |
 | [数字孪生调试台](http://127.0.0.1:8081/hardware) | 从「连接设备」选择笔记本模拟或机器人。可以预演固件动作和八组表情，调试摄像头、麦克风及扬声器，查看调试记录。 |
+| 远程家长和教师网页 | 通过已部署的 HTTPS 地址查看有权限的成长报告。家长还可以调整日限额和封禁词。[远程端部署](LOCAL_CONFIG.md#远程家长端与微信小程序) |
 
 调试台的机身、头壳、双耳、前爪、尾巴和颈架来自项目的 [3D 打印原件](3Dprint.3mf)。网页加载[离线装配模型](web/twin/printed.glb)。已对照爆炸图装入 10 个打印件，另一个内支架 `c.obj` 的位置待实物核对。四个关节在本地即可预演，方向与中位可在装机后校准。模型可用 `python3 scripts/export_twin.py` 重新生成。课堂与三维屏幕使用[项目自带的小猫表情](upload_facial_expression/表情)。
 
-自由对话的 35 段问候、儿歌、唐诗、成语和课堂提示已用千问「龙杰力豆」男童声配好。网页和 USB 扬声器都能离线播放。[试听与重制方法](docs/小猫的本地语音.md)
-
-在新电脑上建议使用 Python 3.12。首次准备中文语音时，在项目根目录运行以下命令。约 44 MB 的模型仅需下载一次，准备完成后可以断网开课。缺少模型或麦克风时可由教师代录。
-
-```sh
-python3 -m venv .venv-classroom
-.venv-classroom/bin/python -m pip install -r requirements-classroom.txt
-.venv-classroom/bin/python scripts/prepare_speech.py
-.venv-classroom/bin/python usb_test_server.py
-```
-
-Windows 可用 `py -3.12 -m venv .venv-classroom`，再把上面命令中的解释器换成 `.venv-classroom\Scripts\python.exe`。语音模型也可以通过环境变量 `VOSK_MODEL_PATH` 指向已安装的中文 Vosk 模型目录。
+仓库附带 35 段预录的问候、儿歌、唐诗、成语和课堂提示。「观察物品」使用其中的课堂提示，可在网页或 USB 扬声器离线播放。[试听与重制方法](docs/小猫的本地语音.md)
 
 人脸识别的深度模型是可选的。把 [YuNet](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet) 的 `face_detection_yunet_2023mar.onnx` 和 [SFace](https://github.com/opencv/opencv_zoo/tree/main/models/face_recognition_sface) 的 `face_recognition_sface_2021dec.onnx` 下载到项目根目录的 `.models/`。两者均可加载时会启用端侧深度识别，仅有 YuNet 时使用 YuNet 检测和 LBPH 匹配，两者都没有则使用 Haar + LBPH。模型不纳入 Git。
 
 在具身桌宠的「设置 → 身份」可按正视、微左、微右三个角度录入，也可单帧补采。采集过程只保留本机特征模板，不保存原始照片。
+
+四页绘本和六类题卡的示范、题目、审核提示与反馈随项目提供普通话音频，无外网和系统中文音色时也可播放。
+
+### 部署包
+
+从 Git 工作区运行 `python3 scripts/build_deployment.py`，会在 `dist/` 生成 `知途慧伴_部署包.zip`。管理员解压后进入 `ZhituHuiban/` 并启动设备服务。归档包含网页、设备服务、固件与素材、远程家长网页及小程序源码。API 密钥、设备配对文件、现有数据库和可选识别模型由各设备单独配置。首次安装依赖和语音识别模型需要联网。[设备端部署](#7-安装-python-并启动测试台)
+
+新装设备首次启动会创建加密的学习数据库。原有明文库可继续使用，并可按文档迁移既有记录。[数据库迁移与备份](LOCAL_CONFIG.md#本地数据库加密与备份)
 
 ## USB 安装与硬件测试
 
@@ -70,7 +67,7 @@ Windows 可用 `py -3.12 -m venv .venv-classroom`，再把上面命令中的解�
 | Arduino IDE | 把程序编译后写入 ESP32，即“烧录” |
 | 固件 | 写进 ESP32、负责读取传感器和控制硬件的程序 |
 | Python 服务 | 在电脑上运行，连接 USB 设备并提供测试网页 |
-| 串口 | 电脑与开发板通信的接口，如 Windows 的 `COM5`、macOS 的 `/dev/cu.usbmodem…` |
+| 串口 | 电脑与开发板通信的接口，如 macOS 的 `/dev/cu.usbmodem…` 或 Linux 的 `/dev/ttyACM…` |
 | 项目根目录 | 放着本 README、`requirements.txt` 和 `usb_test_server.py` 的文件夹 |
 | LittleFS | ESP32 内部存放表情图片的区域；不是电脑上的文件夹 |
 
@@ -153,7 +150,7 @@ git clone https://github.com/FerretDoll/AI_DesktopCat_Qwen3.5Omni.git
 ```text
 项目根目录/
 ├── README.md
-├── requirements.txt                  # USB 测试台基础依赖
+├── requirements.txt                  # 本机服务、OpenCV 视觉和 PDF 导出的基础依赖
 ├── requirements-usb-vision.txt       # 手部识别的可选依赖
 ├── usb_test_server.py                # 本教程启动的服务
 ├── desktopcat/usb.py                 # 电脑端串口协议与设备驱动
@@ -175,9 +172,8 @@ git clone https://github.com/FerretDoll/AI_DesktopCat_Qwen3.5Omni.git
 
 1. 打开 [Arduino 官方下载页](https://www.arduino.cc/en/software/)，下载 **Arduino IDE 2**。
 2. 按电脑系统选择安装包，不要选择 Arduino Cloud 或只下载命令行工具。
-3. Windows：运行下载的安装程序，按向导完成安装。
-4. macOS：选择适合 Intel 或 Apple Silicon（M 系列）电脑的安装包，打开后把 Arduino IDE 拖入“应用程序”，再从“应用程序”启动。
-5. 首次打开等待 IDE 初始化完成。若询问是否安装所需组件或设备驱动，按官方安装流程完成。
+3. macOS：选择适合 Intel 或 Apple Silicon（M 系列）电脑的安装包，打开后把 Arduino IDE 拖入“应用程序”，再从“应用程序”启动。
+4. 首次打开等待 IDE 初始化完成。若询问是否安装所需组件或设备驱动，按官方安装流程完成。
 
 菜单名称可能因语言不同而略有差异。下文同时写中文和英文名称。安装界面可参考 [Arduino 官方安装说明](https://docs.arduino.cc/software/ide-v2/tutorials/getting-started/ide-v2-downloading-and-installing/)。
 
@@ -185,7 +181,7 @@ git clone https://github.com/FerretDoll/AI_DesktopCat_Qwen3.5Omni.git
 
 ### 5.1 安装开发板支持
 
-1. Windows/Linux：打开 **文件 → 首选项（File → Preferences）**；macOS：打开 **Arduino IDE → Settings / Preferences**。
+1. 在 Linux 打开 **文件 → 首选项（File → Preferences）**。在 macOS 打开 **Arduino IDE → Settings / Preferences**。
 2. 找到 **附加开发板管理器网址（Additional boards manager URLs）**，添加下面一行；已有其他网址时另起一行，不要覆盖原内容：
 
    ```text
@@ -243,7 +239,7 @@ upload_facial_expression/integrated/integrated.ino
 1. 用 USB 数据线把主板连接到电脑。
 2. 在顶部开发板选择器或 **工具 → 开发板** 中选择 **XIAO_ESP32S3 / XIAO ESP32S3**。不要选择普通 ESP32 Dev Module。
 3. 在 **工具 → 端口（Port）** 中选择接入主板后新增的端口。
-4. Windows 通常显示 `COM…`；macOS 通常显示 `/dev/cu.usbmodem…`；Linux 通常显示 `/dev/ttyACM…`。
+4. macOS 通常显示 `/dev/cu.usbmodem…`，Linux 通常显示 `/dev/ttyACM…`。
 5. 不确定哪个端口时，拔掉板子看哪个消失，再插回来确认。不要选择 Bluetooth 或 debug-console。
 
 ### 6.3 设置工具菜单
@@ -318,59 +314,56 @@ USB TEST READY
 
 ### 7.1 安装 Python
 
-打开 [Python 官方下载页](https://www.python.org/downloads/)，安装 Python 3。USB 测试台本机已在 **Python 3.14** 下运行验证，可先安装这个系列提供的正式安装包。原 Wi-Fi / AI 服务另建议 Python 3.12，见第 12 节。不要使用 Python 2。
+打开 [Python 官方下载页](https://www.python.org/downloads/)，推荐安装 **Python 3.12**。本机服务、SQLCipher、离线中文语音和手势检测已在 Apple Silicon macOS 和 Ubuntu 24.04 ARM64 上验证。原 Wi-Fi 服务的独立环境见第 12 节。
 
-- Windows：安装时选择将 Python 加入 PATH（安装器提供此选项时）。安装完成后重新打开 PowerShell。
 - macOS：使用官方 macOS 安装包，完成后打开“终端”。不要把系统自带的旧 Python 当作项目环境。
-- Linux：安装 Python 3、pip 和 venv；Debian/Ubuntu 可用 `sudo apt install python3 python3-venv python3-pip`。
+- Linux：使用提供 Python 3.12 的发行版，例如 Ubuntu 24.04。系统依赖见第 7.3 节。
 
 检查是否安装成功：
 
-Windows PowerShell：
-
-```powershell
-py -3 --version
-```
-
-macOS / Linux：
-
 ```sh
-python3 --version
+python3.12 --version
 ```
 
-看到 `Python 3.x.x` 再继续。如果 Windows 没有 `py` 命令，但 `python --version` 能正确显示 Python 3，可把下文创建环境的 `py -3` 换成 `python`。
+看到 `Python 3.12.x` 再继续。如果系统只提供 `python` 或 `python3` 命令，且版本为 3.12，可在创建环境时使用对应命令。
 
 ### 7.2 进入项目根目录
-
-Windows：在资源管理器打开项目文件夹，在地址栏输入 `powershell` 并回车。新终端应位于这个文件夹；输入 `dir`，确认能看到 `usb_test_server.py`。
 
 macOS：打开“终端”，输入 `cd `（末尾带空格），把解压后的项目文件夹拖进终端，再按回车。输入 `ls`，确认能看到 `usb_test_server.py`。
 
 Linux：打开终端，用 `cd /你的项目路径` 进入项目根目录。
 
-### 7.3 Windows：安装依赖并运行
+### 7.3 安装依赖并运行设备服务
 
-以下命令在项目根目录执行。直接使用虚拟环境里的 Python，无需修改 PowerShell 执行策略：
-
-```powershell
-py -3 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-.\.venv\Scripts\python.exe usb_test_server.py
-```
-
-`.venv` 是项目专用 Python 环境，不需要手动打开其中的文件。安装失败时先解决网络或 Python 问题，不要跳过安装步骤。
-
-### 7.4 macOS / Linux：安装依赖并运行
+Ubuntu 24.04 的精简系统先安装 Python 工具和 OpenCV 所需的动态库。
 
 ```sh
-python3 -m venv .venv
+sudo apt update
+sudo apt install python3 python3-venv python3-pip libgl1 libxcb1
+```
+
+在 Ubuntu ARM64 上使用 Vosk 离线中文语音时，还需运行 `sudo apt install libatomic1`。
+
+然后在项目目录创建虚拟环境，安装依赖并启动。
+
+```sh
+python3.12 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
 .venv/bin/python usb_test_server.py
 ```
 
-macOS 也可以在安装好 Python 后，双击项目根目录的 `start_usb_test.command`。它会创建环境并安装基础依赖。如果双击失败，使用上面的终端命令即可。
+macOS 也可以双击 `start_usb_test.command`。首次启动会选用可用的 Python 3.12 创建环境并安装基础依赖和 SQLCipher，后续沿用已有环境。旧环境若混装了多个 OpenCV 发行包，建议使用新的项目虚拟环境再安装依赖。[OpenCV 包选择说明](https://pypi.org/project/opencv-contrib-python/)
 
-### 7.5 打开正确的网址
+若要启用离线中文语音作答，在同一个虚拟环境里安装课堂依赖并准备模型，然后重启设备服务。约 44 MB 的模型只需下载一次。也可以用 `VOSK_MODEL_PATH` 指向已安装的模型目录。缺少模型或麦克风时可用选项作答或教师代录。
+
+```sh
+.venv/bin/python -m pip install -r requirements-classroom.txt
+.venv/bin/python scripts/prepare_speech.py
+```
+
+如需启用本机神经声纹与双人语音分离，运行 `.venv/bin/python scripts/prepare_speech.py --voiceprint`，重启测试台，然后用原称呼和相同角色重录声纹。历史声纹仍可使用。录音和分离在本机处理。
+
+### 7.4 打开网页
 
 终端出现类似下面的信息，表示电脑端服务已启动：
 
@@ -424,15 +417,6 @@ Running on http://127.0.0.1:8081
 
 先确保摄像头和转头、点头舵机分别正常。停止电脑端服务：回到运行服务的终端，按 **Ctrl+C**，然后安装可选依赖。
 
-Windows：
-
-```powershell
-.\.venv\Scripts\python.exe -m pip install -r requirements-usb-vision.txt
-.\.venv\Scripts\python.exe usb_test_server.py
-```
-
-macOS / Linux：
-
 ```sh
 .venv/bin/python -m pip install -r requirements-usb-vision.txt
 .venv/bin/python usb_test_server.py
@@ -458,16 +442,6 @@ macOS / Linux：
 1. 在网页点击“断开”，关闭串口监视器等占用串口的程序。
 2. 项目中的 `upload_facial_expression/表情/` 应有 `1.mp4` 到 `8.mp4`。
 3. 在项目根目录打开终端，安装 OpenCV，并依次运行转换工具。
-
-Windows：
-
-```powershell
-.\.venv\Scripts\python.exe -m pip install opencv-python
-.\.venv\Scripts\python.exe upload_facial_expression/flash_files/video_to_jpeg_frames.py
-.\.venv\Scripts\python.exe upload_facial_expression/flash_files/generate_all_headers.py
-```
-
-macOS / Linux：
 
 ```sh
 .venv/bin/python -m pip install opencv-python
@@ -538,7 +512,7 @@ upload_facial_expression/mouth_flash_files/video_to_jpeg_frames.py
 upload_facial_expression/mouth_flash_files/generate_mouth_headers.py
 ```
 
-调用方式与 9.1 相同：在脚本路径前加 Windows 的 `.\.venv\Scripts\python.exe` 或 macOS/Linux 的 `.venv/bin/python`。
+调用方式与 9.1 相同，在脚本路径前加 `.venv/bin/python`。
 
 输入视频来自该目录的 `anime/`，输出到 `data/mouth_small_open`、`mouth_big_open`、`mouth_wide`、`mouth_round`，生成 `mouth_batch_*.h`。打开 `mouth_flash_files.ino`，把当前批次号改为 1，按实际批次依次上传并发送 `W`；**不要发送 `F`**。完成后同样烧回主固件。自定义嘴部素材的详细说明见 [素材说明](upload_facial_expression/README.md)。
 
@@ -549,14 +523,6 @@ upload_facial_expression/mouth_flash_files/generate_mouth_headers.py
 1. 接好硬件供电，用 USB 把 ESP32 连到电脑。
 2. 关闭 Arduino 串口监视器。
 3. macOS 双击 `start_usb_test.command`；或在项目根目录执行：
-
-   Windows：
-
-   ```powershell
-   .\.venv\Scripts\python.exe usb_test_server.py
-   ```
-
-   macOS / Linux：
 
    ```sh
    .venv/bin/python usb_test_server.py
@@ -585,7 +551,7 @@ upload_facial_expression/mouth_flash_files/generate_mouth_headers.py
 | 麦克风无输入 | 确认是 Sense 扩展板，说话时观察电平；先停止视频预览后单独测试 |
 | 播放器有声，但小喇叭没声 | 播放器使用电脑扬声器；再点功放测试按钮，检查 D5/D4/D0 和功放供电、启用引脚 |
 | 屏幕白屏、偏移、裁切 | 核对 CS=D1、DC=D2、SCK=D8、MOSI=D10，以及屏幕分辨率、偏移、复位和背光接法 |
-| 屏幕中文提示缺字体 | macOS 使用系统黑体/苹方，Windows 使用微软雅黑；Linux 安装 Noto Sans CJK |
+| 屏幕中文提示缺字体 | 确认部署包包含 `desktopcat/assets/report-font/NotoSansSC-Regular.ttf` |
 | 没有表情 / 文件系统未就绪 | 完成第 9 节；不要为了消除报错随意开启整片擦除 |
 | 舵机不动、抖动或主板重启 | 核对通道、外部供电和共地，先卸下机械负载单测；不要从 3.3 V 引脚给舵机供电 |
 | 网页无法访问 | 确认 Python 服务还在运行，且网址为同机 `http://127.0.0.1:8081` |

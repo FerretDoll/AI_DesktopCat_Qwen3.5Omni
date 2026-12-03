@@ -1,0 +1,109 @@
+<view class="page">
+  <view class="masthead">
+    <text class="title">知途慧伴</text>
+    <text class="muted">家长与教师远程端</text>
+  </view>
+  <view wx:if="{{!connected}}" class="card">
+    <text class="heading">连接远程端</text>
+    <label>同步服务地址<input value="{{origin}}" bindinput="updateOrigin" placeholder="https://你的同步服务域名" /></label>
+    <label>连接密钥<input value="{{token}}" bindinput="updateToken" password maxlength="43" /></label>
+    <button loading="{{busy}}" disabled="{{busy}}" bindtap="signIn">连接</button>
+  </view>
+  <text wx:if="{{message}}" class="notice">{{message}}</text>
+  <block wx:if="{{connected}}">
+    <view class="card">
+      <text class="heading">{{label}} · {{family ? '家庭账号' : guardian ? '家长' : cohort ? '联合班级 · 教师' : '教师'}}</text>
+      <text class="muted">{{status}}</text>
+      <view class="actions">
+        <button class="quiet" size="mini" loading="{{busy}}" disabled="{{busy}}" bindtap="refresh">刷新状态</button>
+        <button class="quiet" size="mini" disabled="{{busy}}" bindtap="disconnect">退出</button>
+      </view>
+    </view>
+    <view wx:if="{{safetyReady}}" class="card">
+      <text class="heading">安全接管</text>
+      <text class="muted">{{safetySummary}}</text>
+      <view wx:for="{{safetyAlerts}}" wx:key="id" class="row">
+        <text>{{item.label}}</text>
+        <text class="muted">{{item.state}}</text>
+        <text wx:if="{{item.notice}}" class="muted">{{item.notice}}</text>
+        <button wx:if="{{item.canSee}}" class="quiet" size="mini" disabled="{{busy}}" data-device="{{item.id}}"
+          data-incident="{{item.incident}}" bindtap="markSafetySeen">确认已查看</button>
+      </view>
+    </view>
+    <view wx:if="{{family}}" class="card">
+      <text class="heading">家庭设备与儿童档案</text>
+      <label>设备家长密钥<input value="{{deviceKey}}" bindinput="updateDeviceKey" password maxlength="43" /></label>
+      <button class="quiet" size="mini" disabled="{{busy || deviceKey.length !== 43}}" bindtap="attachDevice">加入设备</button>
+      <label>新档案称呼<input value="{{childName}}" bindinput="updateChildName" placeholder="可使用代号" maxlength="24" /></label>
+      <button class="quiet" size="mini" disabled="{{busy || !childName}}" bindtap="addChild">创建儿童档案</button>
+      <view class="filters">
+        <picker disabled="{{busy}}" range="{{householdDevices}}" range-key="label" value="{{deviceIndex}}" bindchange="updateDevice">
+          <view>{{householdDevices[deviceIndex].label}}</view>
+        </picker>
+        <picker disabled="{{busy}}" range="{{householdChildren}}" range-key="label" value="{{childIndex}}" bindchange="updateChild">
+          <view>{{householdChildren[childIndex].label}}</view>
+        </picker>
+      </view>
+      <text wx:if="{{linkStatus}}" class="muted">{{linkStatus}}</text>
+      <block wx:if="{{profileChoices.length}}">
+        <picker disabled="{{busy}}" range="{{profileChoices}}" value="{{profileIndex}}" bindchange="updateProfileIndex"><view>{{profileChoices[profileIndex]}}</view></picker>
+        <button size="mini" disabled="{{busy || !profileIndex}}" bindtap="linkProfile">关联到当前儿童</button>
+      </block>
+      <button wx:if="{{linked}}" class="quiet" size="mini" disabled="{{busy}}" bindtap="unlinkProfile">解除档案关联</button>
+      <text class="muted">可在网页版修改称呼、移除档案或移出设备。</text>
+    </view>
+    <view wx:if="{{guardian}}" class="card">
+      <text class="heading">家长管控{{deviceLabel ? ' · ' + deviceLabel : ''}}</text>
+      <text class="muted">{{policyStatus}}</text>
+      <view wx:if="{{policyConflict}}" class="row">
+        <text>另一处已更新设置。请对照最新设置和你的草稿。</text>
+        <text class="muted">{{policyConflict}}</text>
+        <view class="actions">
+          <button class="quiet" size="mini" disabled="{{busy}}" bindtap="keepPolicyDraft">保留我的编辑</button>
+          <button class="quiet" size="mini" disabled="{{busy}}" bindtap="useLatestPolicy">采用最新设置</button>
+        </view>
+      </view>
+      <label>每日限额（分钟，0 为不限）<input type="number" value="{{minutes}}" maxlength="4" disabled="{{busy}}" bindinput="updateMinutes" /></label>
+      <label>自定义封禁词（每行一个）<textarea value="{{words}}" maxlength="1700" disabled="{{busy}}" bindinput="updateWords" /></label>
+      <button loading="{{busy}}" disabled="{{busy || !!policyConflict}}" bindtap="savePolicy">保存并下发</button>
+    </view>
+    <view class="card">
+      <text class="heading">学习报告</text>
+      <view class="filters">
+        <picker disabled="{{busy}}" range="{{['按周','按月']}}" value="{{period}}" bindchange="updatePeriod"><view>{{period ? '按月' : '按周'}}</view></picker>
+        <picker disabled="{{busy}}" mode="date" fields="{{period ? 'month' : 'day'}}" value="{{date}}" bindchange="updateDate"><view>{{date}}</view></picker>
+        <picker disabled="{{busy}}" wx:if="{{!cohort && !family}}" range="{{groups}}" value="{{groupIndex}}" bindchange="updateGroup"><view>{{groups[groupIndex]}}</view></picker>
+      </view>
+      <button class="quiet" size="mini" disabled="{{busy}}" bindtap="refresh">查看报告</button>
+      <block wx:if="{{report}}">
+        <button class="quiet" size="mini" disabled="{{busy || !reportPDFReady}}" bindtap="openReport">打开 PDF</button>
+        <text wx:if="{{family}}" class="muted">{{householdChildren[childIndex].label}}</text>
+        <text wx:if="{{report.coverage}}" class="muted">{{report.coverage.notice}}</text>
+        <block wx:if="{{!report.coverage || report.coverage.available}}">
+          <text class="count">{{report.materials ? '题卡与辨色 ' : ''}}{{report.participated}} / {{report.learners.length}} {{cohort ? '份档案' : '人'}}参与 · 完成 {{report.completed}} 次</text>
+          <text class="section-title">按档案</text>
+          <text wx:if="{{!report.learners.length}}" class="muted">暂无学习档案。</text>
+          <view wx:for="{{report.learners}}" wx:key="label" class="row">
+            <text selectable>{{item.label}}</text>
+            <text class="muted">完成 {{item.completed}} · 首次答对 {{item.correct}} · 提示 {{item.hints}} · 未听清 {{item.unclear}}</text>
+          </view>
+          <text class="section-title">按知识点</text>
+          <text wx:if="{{!report.skills.length}}" class="muted">这个周期暂无完成记录。</text>
+          <view wx:for="{{report.skills}}" wx:key="label" class="row">
+            <text>{{item.label}}</text>
+            <text class="muted">完成 {{item.completed}} · 首次答对 {{item.correct}} · 提示 {{item.hints}} · 未听清 {{item.unclear}}</text>
+          </view>
+          <block wx:if="{{report.materials}}">
+            <text class="section-title">绘本与笔画</text>
+            <text class="muted">{{report.materials.participated}} / {{report.materials.learners.length}} 份档案参与 · 跟读 {{report.materials.book}} 页 · 描写 {{report.materials.stroke}} 字{{family ? ' · 按关联设备累计' : ''}}</text>
+            <text wx:if="{{report.materials.partial}}" class="muted">部分设备尚未同步练习统计。</text>
+            <view wx:for="{{report.materials.learners}}" wx:key="label" class="row">
+              <text selectable>{{item.label}}</text>
+              <text class="muted">跟读 {{item.book}} 页 · 描写 {{item.stroke}} 字</text>
+            </view>
+          </block>
+        </block>
+      </block>
+    </view>
+  </block>
+</view>

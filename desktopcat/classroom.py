@@ -16,6 +16,7 @@ class ClassroomService:
     def __init__(self, device):
         self.device = device
         self.speech = LocalSpeech()
+        self.embodied = None
         self.active = None
         self.robot_owner = None
         self.debug_tab = None
@@ -33,10 +34,16 @@ class ClassroomService:
                                                   ensure_ascii=False), content_type='application/json')
 
     async def websocket(self, request):
+        def learner():
+            return self.embodied.accounts.learner(request) if self.embodied else None
+
+        user_id = request.query.get('user_id')
+        if user_id is not None and user_id != (learner() or {}).get('user_id', 'guest'):
+            raise web.HTTPConflict(text='学习档案已切换，请重新打开课堂。')
         ws = web.WebSocketResponse(max_msg_size=1024 * 1024, heartbeat=30)
         await ws.prepare(request)
         self.sockets.add(ws)
-        room = ClassroomConnection(self, ws)
+        room = ClassroomConnection(self, ws, learner=learner, scoped_user=user_id)
         try:
             async for msg in ws:
                 if msg.type != WSMsgType.TEXT:
@@ -60,7 +67,7 @@ SERVICE = web.AppKey('classroom_service', ClassroomService)
 
 
 class ClassroomConnection:
-    def __init__(self, service, ws):
+    def __init__(self, service, ws, *, learner=None, scoped_user=None):
         self.service = service
         self.device = service.device
         self.ws = ws
@@ -70,7 +77,16 @@ class ClassroomConnection:
         self.play_version = 0
         self.robot_port = ''
         self.robot_capabilities = {}
+        self.user_id = "guest"
+        self.learner = learner or (lambda: None)
+        self.learner_id = (self.learner() or {}).get('user_id')
+        self.scoped_user = scoped_user
         self.last_turn = None
+
+    def _check_learner(self):
+        expected = self.scoped_user or self.learner_id
+        if expected and expected != (self.learner() or {}).get('user_id', 'guest'):
+            raise ValueError('学习档案已切换或结束，请重新打开课堂。')
 
     async def error(self, message):
         if not self.ws.closed:
@@ -107,7 +123,8 @@ class ClassroomConnection:
                     block = wav.readframes(1600)
                     if not block:
                         break
-                    await self.exchange(f'PLAY {len(block)}', block)
+                    voice = ' VOICE' if self.device.emotion_display else ''
+                    await self.exchange(f'PLAY {len(block)}{voice}', block)
             if self.robot_port and self.device.buffered_media:
                 await self.exchange('DRAIN')
         except (OSError, ValueError, RuntimeError, TimeoutError, wave.Error):
@@ -170,12 +187,19 @@ class ClassroomConnection:
     async def dispatch(self, data):
         kind = data.get('type')
         lesson = self.lesson
+        if self.service.embodied and kind not in ('session.end', 'playback.stop', 'session.pause'):
+            self._check_learner()
+            guard = self.service.embodied.policy_block(active=True)
+            if guard:
+                raise ValueError(guard['reply'])
         if kind == 'session.start':
             activity = data.get('activity', lesson.activity)
             if activity not in ('chat', 'game'):
                 raise ValueError('未知课堂活动。')
             self.claim()
             if lesson.phase == 'idle':
+                if self.service.embodied:
+                    self.user_id = self.scoped_user or self.learner_id or self.service.embodied._chat_identity()[0]
                 lesson.activity = activity
                 lesson.mode = 'robot' if data.get('mode') == 'robot' else 'laptop'
                 lesson.new_task()
@@ -294,14 +318,23 @@ class ClassroomConnection:
                     color = await asyncio.to_thread(reference_color, jpeg)
                 if not current():
                     return
+                if self.service.embodied:
+                    self._check_learner()
+                    if guard := self.service.embodied.policy_block():
+                        raise ValueError(guard['reply'])
                 lesson.observe(color)
             elif kind == 'turn.submit':
                 if lesson.phase not in ('answer', 'chat'):
                     raise ValueError('请先选色卡或观察物品。')
-                sources = [k for k in ('teacher_text', 'robot_record', 'pcm16_b64') if k in data]
+                sources = [k for k in ('choice', 'teacher_text', 'robot_record', 'pcm16_b64') if k in data]
                 if len(sources) != 1:
                     raise ValueError('每次请选择一种作答方式。')
-                if sources[0] == 'teacher_text':
+                if sources[0] == 'choice':
+                    text = data['choice']
+                    if lesson.phase != 'answer' or text not in COLORS:
+                        raise ValueError('请从当前题目的颜色选项中作答。')
+                    source = '选项'
+                elif sources[0] == 'teacher_text':
                     text = data['teacher_text']
                     if not isinstance(text, str) or not text.strip() or len(text) > 240:
                         raise ValueError('请代录一句简短回答。')
@@ -330,8 +363,22 @@ class ClassroomConnection:
                     text = await asyncio.to_thread(self.service.speech.recognize, pcm)
                 if not current():
                     return
+                if self.service.embodied:
+                    self._check_learner()
+                    guard = self.service.embodied.policy_block(text, prioritize_takeover=True)
+                    if guard and guard['risk'] != 'adult':
+                        raise ValueError(guard['reply'])
                 self.last_turn = (generation, lesson.task_id, lesson.turn_id)
                 lesson.answer(text, source)
+                if self.service.embodied and lesson.phase == 'paused' and lesson.line == 'adult':
+                    self.service.embodied.parent.takeover()
+                if self.service.embodied and lesson.phase == 'complete':
+                    event = lesson.progress.events[lesson.task_id]
+                    event['probability'], event['reason'] = self.service.embodied.memory.education.classroom_result(
+                        self.user_id, event, lesson.unclear)
+                    kind = event['reason'].split(' · ')[0]
+                    event['next_kind'] = {'基础巩固': '巩固', '迁移复习': '迁移'}.get(kind, kind)
+                    lesson.recommendation = event['reason']
             await self.emit()
         except (OSError, ValueError, RuntimeError, TimeoutError) as exc:
             lost_current_device = (isinstance(exc, ConnectionError) and self.lesson is lesson

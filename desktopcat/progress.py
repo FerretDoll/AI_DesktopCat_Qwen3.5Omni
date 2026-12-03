@@ -3,6 +3,14 @@
 from datetime import datetime, timezone
 
 
+def update_mastery(prior, first_correct):
+    slip, guess, learn = 0.1, 0.25, 0.15
+    positive = prior * (1 - slip if first_correct else slip)
+    negative = (1 - prior) * (guess if first_correct else 1 - guess)
+    posterior = positive / (positive + negative)
+    return posterior + (1 - posterior) * learn
+
+
 class Progress:
     def __init__(self, session_id):
         self.session_id = session_id
@@ -14,11 +22,7 @@ class Progress:
             return self.events[task_id]
         # Demonstration BKT parameters. Each task contributes one independent result.
         prior = self.mastery.get(color, 0.4)
-        slip, guess, learn = 0.1, 0.25, 0.15
-        positive = prior * (1 - slip if first_correct else slip)
-        negative = (1 - prior) * (guess if first_correct else 1 - guess)
-        posterior = positive / (positive + negative)
-        mastery = posterior + (1 - posterior) * learn
+        mastery = update_mastery(prior, first_correct)
         self.mastery[color] = mastery
         skill = f'辨认{color}'
         observations = 1 + sum(event['skill'] == skill for event in self.events.values())

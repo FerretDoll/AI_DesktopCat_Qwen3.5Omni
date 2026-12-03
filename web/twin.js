@@ -11,6 +11,7 @@
     const PITCH_SIGN = -1;
     const EAR_SIGN = 1;
     const HOME_CAMERA = {yaw: 0.36, pitch: 0.18, dist: 249};
+    const BODY_YAW_DEG = 38;
 
     function id() {
         return new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
@@ -101,11 +102,12 @@
     // 机身固定。转头带动点头，点头带动头壳、屏幕和双耳，单耳只动自己。
     function layout(angles) {
         const a = [0, 1, 2, 3].map(i => Number(angles[i]));
-        const yaw = mul(T(0, 36, 0), Ry((a[2] - 90) * YAW_SIGN));
+        const body = Ry(BODY_YAW_DEG);
+        const yaw = mul(body, mul(T(0, 36, 0), Ry((a[2] - 90) * YAW_SIGN)));
         const pitch = mul(yaw, Rx((a[3] - 90) * PITCH_SIGN));
         const left = mul(mul(pitch, T(18, 46, -2)), Ry((a[0] - 90) * EAR_SIGN));
         const right = mul(mul(pitch, T(-18, 46, -2)), Ry((a[1] - 90) * EAR_SIGN));
-        return {body: id(), yaw, pitch, left, right};
+        return {body, yaw, pitch, left, right};
     }
 
     function sample(angles) {
@@ -816,6 +818,7 @@
         setCalmIdle(flag) { return ensurePlayer().then(p => p.setCalmIdle(flag)); },
         showColor(color) { return ensurePlayer().then(player => player.showColor(color)); },
         showText(text) { return ensurePlayer().then(player => player.showText(text)); },
+        setCallDisplay(level) { return ensurePlayer().then(player => player.setCallDisplay(level)); },
         stopDisplay() { return ensurePlayer().then(player => player.stop()); },
         resetDisplay() { return ensurePlayer().then(player => player.reset()); },
         resetView() { if (view) view.reset(); },

@@ -247,12 +247,12 @@ function createAmbientSoundscape() {
 function createFocusTimer({onTick, onComplete} = {}) {
     let totalSec = 25 * 60;
     let remainingSec = totalSec;
-    let label = '标准 25 分钟';
+    let demo = false;
     let running = false;
     let handle = null;
 
     function snapshot() {
-        return {running, remainingSec, totalSec, label};
+        return {running, remainingSec, totalSec, demo, label: demo ? '演示 1 分钟' : '标准 25 分钟'};
     }
 
     function clearHandle() {
@@ -276,9 +276,8 @@ function createFocusTimer({onTick, onComplete} = {}) {
     }
 
     function start(minutes) {
-        const demo = Number(minutes) === 1;
+        demo = Number(minutes) === 1;
         totalSec = demo ? 60 : 25 * 60;
-        label = demo ? '演示 1 分钟' : '标准 25 分钟';
         remainingSec = totalSec;
         running = true;
         clearHandle();

@@ -1,0 +1,7 @@
+{
+  "appid": "touristappid",
+  "projectname": "zhitu-huiban-guardian",
+  "compileType": "miniprogram",
+  "miniprogramRoot": "./",
+  "setting": {"urlCheck": true, "es6": true}
+}

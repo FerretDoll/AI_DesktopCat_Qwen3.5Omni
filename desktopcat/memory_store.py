@@ -2,12 +2,13 @@
 
 import json
 import math
-import sqlite3
 import threading
 import time
 from collections import deque
 
 from . import safety
+from .database import connect, database_api
+from .education import Education
 
 
 def audit_input(text: str) -> dict:
@@ -45,11 +46,11 @@ def _episode(row):
 class LocalMemoryStore:
     """Local memory with an eight-entry working window per user."""
 
-    def __init__(self, db_path=":memory:"):
+    def __init__(self, db_path=":memory:", *, db_key=None):
         self._lock = threading.RLock()
         self._working = {}
-        self._db = sqlite3.connect(db_path, check_same_thread=False)
-        self._db.row_factory = sqlite3.Row
+        self._database_api = database_api(db_key)
+        self._db = connect(db_path, key=db_key)
         try:
             self._db.execute("PRAGMA foreign_keys=ON")
             self._db.execute("PRAGMA secure_delete=ON")
@@ -66,10 +67,14 @@ class LocalMemoryStore:
                     id INTEGER PRIMARY KEY, user_id TEXT NOT NULL, role TEXT NOT NULL,
                     text TEXT NOT NULL, created_at REAL NOT NULL);
                 CREATE INDEX IF NOT EXISTS live_working_by_user ON live_working(user_id, id);
+                CREATE TABLE IF NOT EXISTS material_progress (
+                    user_id TEXT NOT NULL, kind TEXT NOT NULL, marker INTEGER NOT NULL, completed_at REAL NOT NULL,
+                    PRIMARY KEY(user_id, kind, marker));
             """)
             with self._db:
                 self._db.execute("BEGIN IMMEDIATE")
                 self._fts = self._setup_search()
+            self.education = Education(self)
         except Exception:
             self._db.close()
             raise
@@ -79,14 +84,14 @@ class LocalMemoryStore:
             self._db.execute("""CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
                 summary, tags, category, content='memory_episodes', content_rowid='id')""")
             self._db.execute("SELECT rowid FROM memory_fts LIMIT 0")
-        except sqlite3.OperationalError as exc:
+        except self._database_api.OperationalError as exc:
             if "no such module: fts5" not in str(exc).lower():
                 raise
             # A database may move between Python builds with different extensions.
             for trigger in ("memory_fts_insert", "memory_fts_delete"):
                 self._db.execute(f"DROP TRIGGER IF EXISTS {trigger}")
             return False
-        if sqlite3.sqlite_version_info >= (3, 42, 0):
+        if self._database_api.sqlite_version_info >= (3, 42, 0):
             self._db.execute("INSERT INTO memory_fts(memory_fts, rank) VALUES('secure-delete', 1)")
         if not self._db.execute("""SELECT 1 FROM sqlite_master WHERE type='trigger'
                 AND name='memory_fts_insert'""").fetchone():
@@ -253,6 +258,8 @@ class LocalMemoryStore:
             working = len(self._working_rows(user_id))
             with self._db:
                 self._db.execute("DELETE FROM live_working" + clause, params)
+                for table in ("education_tasks", "education_events", "education_mastery", "material_progress"):
+                    self._db.execute("DELETE FROM " + table + clause, params)
                 core = self._db.execute("DELETE FROM memory_core" + clause, params).rowcount
                 episodes = self._db.execute("DELETE FROM memory_episodes" + clause, params).rowcount
             if params:
@@ -260,6 +267,26 @@ class LocalMemoryStore:
             else:
                 self._working.clear()
         return {"cleared": True, "counts": {"core": core, "episodic": episodes, "working": working}}
+
+    def materials_progress(self, uid):
+        with self._lock:
+            rows = self._db.execute('SELECT kind, marker FROM material_progress WHERE user_id=? ORDER BY marker', (uid,))
+            progress = {'book': [], 'stroke': []}
+            for kind, marker in rows:
+                progress[kind].append(marker)
+            return progress
+
+    def material_completions(self, uid, since=0, until=float('inf')):
+        with self._lock:
+            return self._db.execute('''SELECT kind, marker, completed_at FROM material_progress
+                WHERE user_id=? AND completed_at>=? AND completed_at<?
+                ORDER BY completed_at DESC, kind, marker''', (uid, since, until)).fetchall()
+
+    def complete_material(self, uid, kind, marker):
+        with self._lock, self._db:
+            result = self._db.execute('INSERT OR IGNORE INTO material_progress VALUES(?,?,?,?)',
+                                      (uid, kind, marker, time.time()))
+            return result.rowcount == 1
 
     def close(self):
         with self._lock:

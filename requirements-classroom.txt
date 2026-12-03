@@ -1,2 +1,4 @@
 -r requirements.txt
 vosk>=0.3.42,<0.4
+sherpa-onnx>=1.12,<3
+onnxruntime>=1.20,<2

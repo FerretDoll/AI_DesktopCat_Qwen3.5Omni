@@ -18,6 +18,7 @@ const USB_MIC_HANG = Math.round(USB_AUDIO_RATE * 0.30);
 const USB_MIC_ENV = 1 - Math.exp(-1 / (USB_AUDIO_RATE * 0.015));
 const USB_MIC_ATTACK = 1 - Math.exp(-1 / (USB_AUDIO_RATE * 0.005));
 const USB_MIC_RELEASE = 1 - Math.exp(-1 / (USB_AUDIO_RATE * 0.02));
+const DUPLEX_SPEAKER_GAIN = .65;
 const USB_LINK_LOST = /请先连接\s*USB|未连接\s*USB|USB 通信中断|(?:USB|设备|串口|机器人).{0,12}(?:未连接|已断开|被占用)|(?:device|port) (?:is )?(?:disconnected|not (?:connected|open))|port that is not open/i;
 const pcmView = bytes => new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 const gain = volume => Math.max(0, Math.min(1, Number(volume) || 0));
@@ -53,14 +54,67 @@ function micGateTarget(rms, noise) {
   return USB_MIC_CLOSED + (1 - USB_MIC_CLOSED) * s;
 }
 
+// Match the speaker waveform to the unamplified PDM audio. USB delivery
+// timing and speaker DMA do not share a timestamp, so search over the recent
+// output. If the waveforms do not agree, leave the microphone alone.
+function subtractPlayback(samples, reference) {
+  const last = reference.length - samples.length;
+  if (samples.length < 320 || last < 0) return;
+  const speech = samples.map((value, i) => value - (samples[i - 3] ?? value));
+  const playback = reference.map((value, i) => value - (reference[i - 3] ?? value));
+  let micEnergy = 0;
+  for (let i = 12; i < speech.length; i += 12) micEnergy += speech[i] ** 2;
+  if (!micEnergy) return;
+  let delay = 0, score = 0;
+  function match(offset) {
+    let power = 0, cross = 0;
+    for (let i = 12; i < speech.length; i += 12) {
+      const sample = playback[offset + i];
+      power += sample * sample;
+      cross += sample * speech[i];
+    }
+    const coherence = cross * cross / Math.max(1, power * micEnergy);
+    if (power > 64 * 64 && coherence > score) {
+      score = coherence;
+      delay = offset;
+    }
+  }
+  for (let offset = 0; offset <= last; offset += 4) match(offset);
+  const coarse = delay;
+  for (let offset = Math.max(0, coarse - 3); offset <= Math.min(last, coarse + 3); offset++) match(offset);
+  if (score < .18) return;
+
+  // A few nearby taps cover the direct sound and its short reflections.
+  for (let tap = 0; tap < 5; tap++) {
+    let bestGain = 0, bestEnergy = 0, bestOffset = delay;
+    for (let offset = Math.max(0, delay - 32); offset <= Math.min(last, delay + 32); offset++) {
+      let power = 0, cross = 0;
+      for (let i = 0; i < samples.length; i += 2) {
+        const sample = reference[offset + i];
+        power += sample * sample;
+        cross += sample * samples[i];
+      }
+      const energy = cross * cross / Math.max(1, power);
+      if (energy > bestEnergy) {
+        bestEnergy = energy;
+        bestGain = cross / Math.max(1, power);
+        bestOffset = offset;
+      }
+    }
+    if (bestEnergy < samples.length * 9) break;
+    const gain = Math.max(-2, Math.min(2, bestGain)) * .92;
+    for (let i = 0; i < samples.length; i++) samples[i] -= gain * reference[bestOffset + i];
+  }
+}
+
 // Stateful conditioner for a live MIC stream. The one-shot function above stays
 // a per-block mean so existing single-block checks keep their 12x vectors.
-export function usbMicStream() {
+export function usbMicStream(onInputLevel) {
   const state = {
     primed: false, x1: 0, y1: 0, env: 0, noise: 16,
     gate: USB_MIC_CLOSED, hang: 0,
   };
-  return bytes => {
+  return (bytes, reference = null) => {
     assertMicPcm(bytes);
     const pcm = pcmView(bytes);
     const out = new Float64Array(bytes.length / 2);
@@ -74,7 +128,17 @@ export function usbMicStream() {
       }
       state.y1 = USB_MIC_POLE * (state.y1 + x - state.x1);
       state.x1 = x;
-      state.env += (state.y1 * state.y1 - state.env) * USB_MIC_ENV;
+      out[i] = state.y1;
+    }
+    if (reference) subtractPlayback(out, reference);
+    if (onInputLevel) {
+      const rms = Math.sqrt(out.reduce((sum, sample) => sum + sample * sample, 0) / out.length);
+      // Report acoustic input before the fixed gain and limiter used by ASR.
+      onInputLevel(Math.max(0, Math.min(1, (rms - 42) / 175)) ** 1.3);
+    }
+    for (let i = 0; i < out.length; i++) {
+      const sample = out[i];
+      state.env += (sample * sample - state.env) * USB_MIC_ENV;
       const rms = Math.sqrt(state.env);
       if (rms < 30) {
         const follow = rms < state.noise ? 0.0015 : 0.0002;
@@ -85,7 +149,7 @@ export function usbMicStream() {
       if (target > state.gate) state.gate += (target - state.gate) * USB_MIC_ATTACK;
       else if (state.hang > 0) state.hang -= 1;
       else state.gate += (target - state.gate) * USB_MIC_RELEASE;
-      out[i] = shapeMicSample(USB_MIC_GAIN * state.gate * state.y1);
+      out[i] = shapeMicSample(USB_MIC_GAIN * state.gate * sample);
     }
     return encodePcm16(out);
   };
@@ -171,7 +235,7 @@ function wait(ms, signal) {
   });
 }
 
-// Wait for a locally held audio gate, without ever occupying the camera lane.
+// Wait for a local media gate without occupying the serial link.
 function waitGate(gate, signal) {
   signal.throwIfAborted();
   return new Promise((resolve, reject) => {
@@ -187,6 +251,7 @@ function waitGate(gate, signal) {
 export function createUsbMedia(tabId, fetchMedia = (...args) => fetch(...args)) {
   let mode = 'laptop', route = new AbortController(), buffered = false, fullDuplex = false;
   let microphones = 0, speakers = 0, micWire, speakerGate, openSpeakerGate;
+  let cameraGate;
   let outputRoute = new AbortController(), playbackEpoch = 0, stopPending;
   let reference = [], outputUntil = 0;
   let discardBufferedMic = false;
@@ -197,9 +262,13 @@ export function createUsbMedia(tabId, fetchMedia = (...args) => fetch(...args)) 
   function outputSignal(signal) {
     return AbortSignal.any([mediaSignal(signal), outputRoute.signal]);
   }
-  async function request(url, body, type, {signal, epoch} = {}) {
+  function outputVolume(volume) {
+    return gain(volume()) * (fullDuplex && microphones ? DUPLEX_SPEAKER_GAIN : 1);
+  }
+  async function request(url, body, type, {signal, epoch, speech} = {}) {
     const headers = {'Content-Type': type, 'X-USB-Tab': tabId};
     if (epoch !== undefined) headers['X-USB-Playback-Epoch'] = String(epoch);
+    if (speech) headers['X-USB-Speech'] = '1';
     const response = await fetchMedia(url, {
       method: 'POST', headers, body, signal,
     });
@@ -215,10 +284,31 @@ export function createUsbMedia(tabId, fetchMedia = (...args) => fetch(...args)) 
   }
   function recordOutput(chunk, sentAt) {
     const now = performance.now();
-    reference = reference.filter(part => part.end >= now - 160);
+    reference = reference.filter(part => part.end >= now - 500);
     const start = outputUntil > sentAt ? outputUntil : sentAt + (buffered ? 80 : 0);
     outputUntil = start + chunk.length / PCM_BYTES_PER_MS;
-    reference.push({start, end: outputUntil, rms: pcmRms(chunk)});
+    reference.push({start, end: outputUntil, rms: pcmRms(chunk), pcm: chunk});
+  }
+  function playbackWaveform(sampleCount) {
+    const now = performance.now(), from = now - (sampleCount / USB_AUDIO_RATE * 1000 + 260);
+    const until = now + 60;
+    const parts = reference.filter(part => part.end > from && part.start < until && part.rms > .002);
+    if (!parts.length) return null;
+    const samples = new Float64Array(Math.round((until - from) * USB_AUDIO_RATE / 1000));
+    for (const part of parts) {
+      const offset = Math.round((part.start - from) * USB_AUDIO_RATE / 1000);
+      const pcm = pcmView(part.pcm);
+      for (let i = Math.max(0, -offset); i < Math.min(part.pcm.length / 2, samples.length - offset); i++)
+        samples[offset + i] = pcm.getInt16(i * 2, true);
+    }
+    // Match the high-pass applied to incoming PDM before estimating coupling.
+    let previous = 0, anchor = 0;
+    for (let i = 0; i < samples.length; i++) {
+      const value = samples[i];
+      samples[i] = previous = USB_MIC_POLE * (previous + value - anchor);
+      anchor = value;
+    }
+    return samples;
   }
   function playbackReference() {
     const now = performance.now();
@@ -266,6 +356,7 @@ export function createUsbMedia(tabId, fetchMedia = (...args) => fetch(...args)) 
     signal.throwIfAborted();
   }
   return {
+    get tabId() { return tabId; },
     get mode() { return mode; },
     get playing() { return speakers > 0; },
     holdOutput, drainOutput, stopOutput, playbackReference,
@@ -284,10 +375,20 @@ export function createUsbMedia(tabId, fetchMedia = (...args) => fetch(...args)) 
       discardBufferedMic = false;
       return true;
     },
+    pauseCamera() {
+      let resume;
+      const gate = cameraGate = new Promise(resolve => { resume = resolve; });
+      return () => {
+        if (cameraGate === gate) cameraGate = null;
+        resume();
+      };
+    },
     async camera(signal, onFrame) {
       signal = mediaSignal(signal);
       let failures = 0, hasGoodFrame = false;
       while (!signal.aborted) {
+        while (cameraGate) await waitGate(cameraGate, signal);
+        signal.throwIfAborted();
         const start = performance.now();
         let showing = false;
         try {
@@ -309,13 +410,15 @@ export function createUsbMedia(tabId, fetchMedia = (...args) => fetch(...args)) 
           await wait(failures * 100, signal);
           continue;
         }
-        await wait((buffered ? 125 : 220) - (performance.now() - start), signal);
+        const frameInterval = buffered && !microphones ? 125 : 220;
+        await wait(frameInterval - (performance.now() - start), signal);
       }
     },
-    async microphone(signal, onChunk) {
+    async microphone(signal, onChunk, {standby = false} = {}) {
       signal = mediaSignal(signal);
-      microphones++;
-      const condition = usbMicStream();
+      if (!standby) microphones++;
+      let inputLevel = 0;
+      const condition = usbMicStream(level => { inputLevel = level; });
       let failures = 0;
       try {
         while (!signal.aborted) {
@@ -336,7 +439,7 @@ export function createUsbMedia(tabId, fetchMedia = (...args) => fetch(...args)) 
               if (!buffered && discardBufferedMic) discardBufferedMic = false;
               else {
                 delivered = true;
-                onChunk(condition(bytes));
+                onChunk(condition(bytes, fullDuplex ? playbackWaveform(bytes.length / 2) : null), inputLevel);
               }
             }
             failures = 0;
@@ -352,7 +455,7 @@ export function createUsbMedia(tabId, fetchMedia = (...args) => fetch(...args)) 
           signal.throwIfAborted();
           if (!buffered) await wait(bytes.length / PCM_BYTES_PER_MS - (performance.now() - start), signal);
         }
-      } finally { microphones--; }
+      } finally { if (!standby) microphones--; }
     },
     async play(pcm, volume, signal, {ambient = false, streaming = false} = {}) {
       signal = outputSignal(signal);
@@ -367,12 +470,12 @@ export function createUsbMedia(tabId, fetchMedia = (...args) => fetch(...args)) 
           signal.throwIfAborted();
           const chunk = pcm.subarray(i, i + PLAY_BYTES);
           const start = performance.now();
-          const level = gain(volume());
+          const level = outputVolume(volume);
           if (level) {
             discardBufferedMic = true;
             const scaled = scaleUsbPcm(chunk, level);
             if (!ambient) recordOutput(scaled, start);
-            await request('/api/play', scaled, 'application/octet-stream', {signal, epoch});
+            await request('/api/play', scaled, 'application/octet-stream', {signal, epoch, speech: !ambient});
             sent = true;
           }
           if (!buffered || ambient || !level) {
@@ -388,7 +491,7 @@ export function createUsbMedia(tabId, fetchMedia = (...args) => fetch(...args)) 
       const signal = outputSignal();
       return speaker(signal, async () => {
         if (stopPending) await waitGate(stopPending, signal);
-        const level = usbToneVolume(volume());
+        const level = usbToneVolume(outputVolume(volume));
         if (!level) return false;
         const start = performance.now();
         discardBufferedMic = true;

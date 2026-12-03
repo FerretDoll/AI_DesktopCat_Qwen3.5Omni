@@ -1,0 +1,11 @@
+{
+  "pages": ["pages/index/index"],
+  "window": {
+    "navigationBarTitleText": "知途慧伴",
+    "navigationBarBackgroundColor": "#f4f3eb",
+    "navigationBarTextStyle": "black",
+    "backgroundColor": "#f4f3eb"
+  },
+  "networkTimeout": {"request": 10000},
+  "sitemapLocation": "sitemap.json"
+}

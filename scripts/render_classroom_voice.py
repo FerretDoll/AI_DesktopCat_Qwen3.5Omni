@@ -34,27 +34,13 @@ def direction(key):
     return STYLE + '跟着句意自然停顿，在发现和鼓励的词上带出一点惊喜。'
 
 
-def classroom_wav(data):
-    with wave.open(io.BytesIO(data)) as clip:
-        if (clip.getnchannels(), clip.getsampwidth(), clip.getframerate()) != (1, 2, SAMPLE_RATE):
-            raise ValueError('语音格式应为 16 kHz、16 位、单声道 WAV')
-        frames = clip.getnframes()
-        # The service may use a streaming WAV header with a placeholder length.
-        pcm = clip.readframes(min(frames, len(data) // 2))
-        if frames < 0x3fff0000 and len(pcm) != frames * 2:
-            raise ValueError('音频下载不完整')
-        if len(pcm) < SAMPLE_RATE * 2 // 5 or len(pcm) % 2 or not any(pcm):
-            raise ValueError('音频为空或太短')
-    result = io.BytesIO()
-    with wave.open(result, 'wb') as wav:
-        wav.setparams((1, 2, SAMPLE_RATE, 0, 'NONE', 'not compressed'))
-        wav.writeframes(pcm)
-    return result.getvalue()
-
-
 async def render(http, endpoint, key, model, voice, name):
-    audio = await synthesize(http, endpoint, key, model, voice, LINES[name], direction(name))
-    return classroom_wav(audio)
+    audio = await synthesize(http, endpoint, key, model, voice, LINES[name], direction(name), rate=SAMPLE_RATE)
+    with wave.open(io.BytesIO(audio), 'rb') as clip:
+        frames = clip.getnframes()
+        if frames < SAMPLE_RATE // 5 or not any(clip.readframes(frames)):
+            raise ValueError('音频为空或太短')
+    return audio
 
 
 async def generate(output, names):

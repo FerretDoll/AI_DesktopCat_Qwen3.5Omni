@@ -70,7 +70,7 @@ class LocalSpeech:
     def available(self):
         return not self.failed and (self.path / 'am/final.mdl').is_file() and find_spec('vosk') is not None
 
-    def recognize(self, pcm):
+    def recognize(self, pcm, *, grammar=None):
         if not self.available:
             raise ValueError('本机离线语音未就绪，可使用教师代录。')
         if len(pcm) % 2 or not 1600 <= len(pcm) <= 256000:
@@ -84,7 +84,8 @@ class LocalSpeech:
             except Exception as exc:
                 self.failed = True
                 raise ValueError('中文语音模型载入失败，请使用教师代录。') from exc
-            recognizer = KaldiRecognizer(self.model, 16000)
+            recognizer = (KaldiRecognizer(self.model, 16000, json.dumps(grammar, ensure_ascii=False))
+                          if grammar else KaldiRecognizer(self.model, 16000))
             words = []
             for offset in range(0, len(pcm), 8000):
                 if recognizer.AcceptWaveform(pcm[offset:offset + 8000]):

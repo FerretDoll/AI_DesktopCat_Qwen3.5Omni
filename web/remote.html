@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>知途慧伴 · 家长与教师远程端</title>
+  <link rel="stylesheet" href="/remote.css">
+  <script type="module" src="/remote.js"></script>
+</head>
+<body>
+  <main>
+    <header><h1>知途慧伴</h1><p>家长与教师远程端</p></header>
+    <section id="connection">
+      <form id="signIn">
+        <label>连接密钥 <input id="token" type="password" required minlength="43" maxlength="43" autocomplete="off"></label>
+        <button>连接</button>
+      </form>
+    </section>
+    <p id="message" role="status" aria-live="polite"></p>
+    <div id="workspace" hidden>
+      <section>
+        <div class="bar"><h2 id="device"></h2><button type="button" id="disconnect" class="secondary">退出</button></div>
+        <p id="deviceStatus"></p>
+        <button type="button" id="refresh" class="secondary">刷新状态</button>
+      </section>
+      <section id="safetySection" hidden aria-labelledby="safetyHeading">
+        <h2 id="safetyHeading">安全接管</h2>
+        <p id="safetyStatus" role="status"></p>
+        <ul id="safetyList"></ul>
+      </section>
+      <section id="familySection" hidden>
+        <h2>家庭设备与儿童档案</h2>
+        <form id="attachDevice" class="bar">
+          <label>设备家长密钥 <input id="familyDeviceKey" type="password" minlength="43" maxlength="43" required autocomplete="off"></label>
+          <button>加入设备</button>
+        </form>
+        <form id="addChild" class="bar">
+          <label>新档案称呼 <input id="newChildName" maxlength="24" required autocomplete="off" placeholder="可使用代号"></label>
+          <button>创建儿童档案</button>
+        </form>
+        <div class="bar family-fields">
+          <label>当前设备 <select id="familyDevice"></select></label>
+          <button type="button" class="secondary" id="detachDevice" hidden>移出当前设备</button>
+          <label>管理儿童 <select id="familyChild"></select></label>
+        </div>
+        <form id="renameChild" class="bar" hidden>
+          <label>修改称呼 <input id="renameChildName" maxlength="24" required autocomplete="off"></label>
+          <button class="secondary">保存称呼</button>
+          <button type="button" class="secondary" id="removeChild">移除家庭档案</button>
+        </form>
+        <p id="familyLinkStatus" role="status"></p>
+        <form id="linkProfile" class="bar" hidden>
+          <label>设备档案代号 <select id="deviceProfile" required></select></label>
+          <button>关联到当前儿童</button>
+        </form>
+        <button type="button" class="secondary" id="unlinkProfile" hidden>解除档案关联</button>
+      </section>
+      <section id="policySection" hidden>
+        <h2 id="policyHeading">家长管控</h2>
+        <p id="policyStatus" role="status"></p>
+        <div id="policyConflict" hidden>
+          <p>另一处已更新设置。请对照最新设置和你的草稿。</p>
+          <p id="policyConflictDetail" role="status"></p>
+          <div class="bar">
+            <button type="button" id="keepPolicyDraft" class="secondary">保留我的编辑</button>
+            <button type="button" id="useLatestPolicy" class="secondary">采用最新设置</button>
+          </div>
+        </div>
+        <form id="policy">
+          <label>每日限额（分钟，0 为不限） <input id="minutes" type="number" required min="0" max="1440"></label>
+          <label>自定义封禁词（每行一个） <textarea id="words" rows="4"></textarea></label>
+          <button id="policySave">保存并下发</button>
+        </form>
+      </section>
+      <section>
+        <h2>学习报告</h2>
+        <form id="reportForm" class="bar">
+          <label>周期 <select id="period"><option value="week">按周</option><option value="month">按月</option></select></label>
+          <label><span id="dateLabel">周内任一天</span> <input id="reportDate" type="date" required></label>
+          <label id="groupFilter">班级 <select id="group"><option value="">全部班级</option></select></label>
+          <label id="childFilter" hidden>儿童 <select id="reportChild"></select></label>
+          <button>查看报告</button>
+          <button type="button" id="reportPDF" class="secondary" disabled>导出 PDF</button>
+        </form>
+        <p id="reportStatus"></p>
+        <div id="report"></div>
+      </section>
+    </div>
+  </main>
+</body>
+</html>

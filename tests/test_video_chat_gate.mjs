@@ -38,6 +38,7 @@ class Element extends EventTarget {
   getContext() { return {
     resetTransform() {}, setTransform() {}, translate() {}, clearRect() {}, fillRect() {}, drawImage() {},
     beginPath() {}, fill() {}, arc: (x, y) => { this.point = [x, y]; },
+    strokeRect: (...box) => { this.box = box; }, moveTo() {}, lineTo() {}, stroke() {},
   }; }
   toDataURL() { return 'data:image/jpeg;base64,AAAA'; }
   async play() {}
@@ -62,15 +63,18 @@ test('unified dialogue keeps one voice, live study microphone, timeline and embo
   study.dataset.scene = 'study';
   const companion = new Element();
   companion.dataset.scene = 'companion';
+  const screenColor = Object.assign(new Element(), {dataset: {screenColor: '2'}, textContent: '蓝色'});
   const document = Object.assign(new EventTarget(), {
     documentElement: new Element(), createElement: () => new Element(), querySelector: element,
     getElementById: id => element('#' + id),
     querySelectorAll: selector => {
       if (selector === '[data-scene]') return [study, companion];
+      if (selector === '[data-screen-color]') return [screenColor];
       if (selector === '.nav-tab') {
-        return ['chat', 'vision', 'growth', 'cognition', 'hardware'].map(view => {
+        return ['chat', 'education', 'vision', 'growth', 'cognition', 'hardware'].map(view => {
           const tab = element('#nav-' + view);
           tab.dataset.view = view;
+          tab.hidden = view === 'education';
           return tab;
         });
       }
@@ -79,17 +83,24 @@ test('unified dialogue keeps one voice, live study microphone, timeline and embo
   });
   element('#dialogue').querySelector = selector => element(selector === '[role=status]' ? '#callStatus' : selector);
   element('#callMic').querySelector = element;
-  const faces = [], poses = [];
+  element('#weatherMode').value = 'live';
+  const faces = [], poses = [], screenPreviews = [], twinCallLevels = [];
   let frame;
   const cat = {setTransparent() {}, async setCalmIdle() {}, enterPreview() {}, async mount() { return true; },
     setTheme() {}, previewAll(angles) { poses.push(angles); }, angles() { return poses.at(-1); },
-    async playExpression(face) { faces.push(face); }};
+    async playExpression(face) { faces.push(face); },
+    async showColor(color) { screenPreviews.push(color); },
+    async showText(text) { screenPreviews.push(text); },
+    async setCallDisplay(level) { twinCallLevels.push(level); }};
   const window = Object.assign(new EventTarget(), {CatTwin: cat, ExpressionGovernor: globalThis.ExpressionGovernor,
     FocusCompanion: globalThis.FocusCompanion, TwinBackdrop: {createBackdrop: () => ({})}});
   let socket, selectedVoice = 'b', played = 0, usb = false, jpegNumber = 0, allowTts = false;
+  let parentLocked = false;
+  let pad = {p: .15, a: .05, d: .1, expression: 'listening'};
   const rawPcm = encodePcm16(Int16Array.from({length: 1600}, (_, i) => i % 2 ? 1395 : 1275));
   const media = [], messages = [], requests = [], intervals = new Map();
   const snapshot = {persona: {id: 0, name: '萌猫', greeting: '你好'},
+    profile: {owner_only_voice: true, updated_at: 1},
     face_users: [{user_id: 'u1', name: '小林', samples: 5}],
     speakers: [{speaker_id: 's1', name: '小林', is_owner: true, samples: 1}],
     bio: {battery: 95, weather: {city: '武汉', temp_c: 20, source: 'simulated'}}};
@@ -102,14 +113,19 @@ test('unified dialogue keeps one voice, live study microphone, timeline and embo
     close() { this.readyState = 3; }
     receive(type, data = {}) { this.onmessage({data: JSON.stringify({type, ...data})}); }
   }
-  let holdCamera, holdVision, holdServo, followAngles;
+  let holdCamera, holdVision, holdServo, holdMic, followAngles;
+  let worklet;
   const readBlob = globalThis.fetch;
   let enrollTimers, usbTimers, timerId = 0;
-  const globals = {window, document, location: new URL('http://localhost'), history: {replaceState() {}},
+  const location = new URL('http://localhost/embodied?tab=education');
+  const globals = {window, document, location, history: {replaceState(_state, _title, url) { location.href = url.href; }},
     requestAnimationFrame(fn) { frame = fn; return 1; },
     cancelAnimationFrame() {},
     getComputedStyle() { return {color: '#314632'}; },
-    setInterval(fn, ms) { intervals.set(ms, fn); },
+    setInterval(fn, ms) {
+      const scheduled = intervals.get(ms);
+      intervals.set(ms, scheduled ? async () => { await scheduled(); await fn(); } : fn);
+    },
     setTimeout(fn, ms) {
       const id = ++timerId;
       if (ms === 1000 || ms === 180) enrollTimers?.set(id, fn);
@@ -117,8 +133,11 @@ test('unified dialogue keeps one voice, live study microphone, timeline and embo
       return id;
     },
     clearTimeout(id) { enrollTimers?.delete(id); usbTimers?.delete(id); },
-    Option: class {}, WebSocket: MockSocket, AudioWorkletNode: AudioNode,
-    navigator: {mediaDevices: {async getUserMedia({audio}) {
+    Option: class {}, WebSocket: MockSocket, AudioWorkletNode: class extends AudioNode {
+      constructor() { super(); worklet = this; }
+    },
+    navigator: {geolocation: {getCurrentPosition: success => success({coords: {latitude: 30, longitude: 114}})},
+      mediaDevices: {async getUserMedia({audio}) {
       const track = {kind: audio ? 'audio' : 'video', stopped: false, stop() { this.stopped = true; }};
       media.push(track);
       if (!audio && holdCamera) await holdCamera;
@@ -142,29 +161,47 @@ test('unified dialogue keeps one voice, live study microphone, timeline and embo
     async fetch(url, options = {}) {
       const body = typeof options.body === 'string' ? JSON.parse(options.body) : options.body;
       requests.push({url, body});
-      if (url.startsWith('/api/hardware/status')) return Response.json({connected: usb, owned_by_tab: usb});
+      if (url.startsWith('/api/hardware/status')) {
+        return Response.json({connected: usb, owned_by_tab: usb, emotion_display: usb, call_display: usb});
+      }
       if (url === '/api/command') {
         if (body.action === 'CAMERA') return new Response(Uint8Array.of(255, 216, ++jpegNumber, 255, 217),
           {headers: {'Content-Type': 'image/jpeg'}});
-        if (body.action === 'MIC') return new Response(rawPcm);
+        if (body.action === 'MIC') {
+          if (holdMic) await holdMic;
+          return new Response(rawPcm);
+        }
         if (body.action === 'SERVO' && body.channel === 2 && holdServo) await holdServo;
         return Response.json({confirmed: true});
       }
       if (url === '/api/play') return Response.json({confirmed: true});
       if (url.startsWith('/api/embodied/vision?')) {
         if (holdVision) await holdVision;
+        if (url.includes('track=face')) {
+          return Response.json({face: {detected: true, box: [.125, .25, .25, .5]}});
+        }
         return Response.json({hand_points: [[.25, .4]], hand_angles: followAngles});
       }
       if (url.startsWith('/api/classroom/voice-preview?')) return new Response(Uint8Array.of(1));
       if (url === '/api/embodied/voice') selectedVoice = body.voice;
+      if (url === '/api/embodied/parent' && body?.action === 'unlock' && body.pin === '012345') parentLocked = false;
+      const policy = {locked: parentLocked, words: [], daily_minutes: 0, seconds: 0, pin_ready: true};
+      if (url === '/api/embodied/profile' && body) {
+        snapshot.profile = {...snapshot.profile, ...body, updated_at: snapshot.profile.updated_at + 1};
+      }
       const responses = {
         '/api/classroom/realtime/status': {ready: true, voice: 'a', video_voices: {a: 'A', b: 'B', c: 'C'}},
         '/api/embodied/state': {...snapshot, active_voice: selectedVoice},
         '/api/embodied/voice': {active_voice: selectedVoice},
         '/api/embodied/bio': snapshot.bio,
-        '/api/embodied/profile': {profile: body},
+        '/api/embodied/emotion': pad,
+        '/api/embodied/bio/weather': {bio: snapshot.bio},
+        '/api/embodied/parent': policy,
+        '/api/embodied/parent/heartbeat': policy,
+        '/api/embodied/learning/session': {manage: false, learner: null, pin_ready: true},
+        '/api/embodied/profile': {profile: snapshot.profile},
         '/api/embodied/voiceprint/enroll': {updated: true},
-        '/api/embodied/voice/chat': {allowed: true, reply: '收到录音'},
+        '/api/embodied/voice/chat': {allowed: true, reply: '收到录音', profile: snapshot.profile},
         '/api/embodied/face/enroll': {backend: 'yunet+sface', name: body?.name,
           accepted_samples: body?.images?.length, updated: true, users: snapshot.face_users},
       };
@@ -181,8 +218,31 @@ test('unified dialogue keeps one voice, live study microphone, timeline and embo
   await import('../web/embodied.js');
   window.dispatchEvent(new Event('DOMContentLoaded'));
   await nextTurn();
+  assert.equal(location.searchParams.get('tab'), 'chat');
+  assert.equal(element('#nav-chat')['aria-selected'], 'true');
+  assert.equal(element('#nav-education').onclick, undefined);
+  assert.equal(element('#parentBanner').hidden, true);
+  parentLocked = true;
+  await intervals.get(10000)();
+  await nextTurn();
+  assert.equal(element('#parentBanner').hidden, false);
+  assert.equal(element('#parentUnlockForm').hidden, false);
+  assert.equal(element('#dialogue').inert, true);
+  element('#parentUnlockPin').value = '012345';
+  await element('#parentUnlockForm').onsubmit({preventDefault() {}});
+  assert.equal(element('#parentBanner').hidden, true);
+  assert.equal(element('#dialogue').inert, false);
   const picker = element('#callVoice');
   assert.equal(picker.value, 'b');
+  const weatherRequests = () => requests.filter(r => r.url === '/api/embodied/bio/weather');
+  assert.deepEqual(weatherRequests()[0].body, {lat: 30, lon: 114, city: '当地', force: false, background: true});
+  const refreshWeather = intervals.get(10 * 60 * 1000);
+  await refreshWeather();
+  assert.equal(weatherRequests().length, 2);
+  element('#weatherMode').value = 'rain';
+  await refreshWeather();
+  assert.equal(weatherRequests().length, 2);
+  element('#weatherMode').value = 'live';
   async function connect() {
     element('#callButton').onclick();
     await nextTurn();
@@ -194,17 +254,31 @@ test('unified dialogue keeps one voice, live study microphone, timeline and embo
   }
   const start = await connect();
   assert.deepEqual(start, {type: 'session.start', confirm_self: true, share_camera: false, scene: 'companion',
-    voice: 'b', owner_only: true, privacy_preflight: true});
+    voice: 'b', owner_only: true, privacy_preflight: true, report_mic_activity: true});
   assert.deepEqual(media.map(t => t.kind), ['audio']);
   assert.deepEqual(messages.at(-1), {type: 'microphone.set', enabled: true});
+  assert.equal(twinCallLevels.at(-1), 0);
+  worklet.port.onmessage({data: encodePcm16(Int16Array.from({length: 320}, (_, i) => i % 2 ? 6000 : -6000)).buffer});
+  assert.equal(twinCallLevels.at(-1), 0, 'unverified audio cannot drive the owner meter');
+  socket.receive('microphone.owner', {matched: true});
+  assert.ok(twinCallLevels.at(-1) > 0);
+  socket.receive('microphone.owner', {matched: false});
+  assert.equal(twinCallLevels.at(-1), 0, 'a non-owner sample closes the meter');
+  assert.ok(!requests.some(request => request.body?.action === 'CALLHUD'));
   assert.equal(element('#liveVoiceprintCard').dataset.state, 'listening');
   assert.equal(element('#btnVoiceChat').disabled, true);
-  assert.equal(element('#btnOwnerOnly').textContent, '只听主人');
-  element('#btnOwnerOnly').onclick();
-  assert.equal(element('#btnOwnerOnly').textContent, '听所有人');
+  const ownerToggle = element('#btnOwnerOnly');
+  const previousProfile = snapshot.profile;
+  await ownerToggle.onclick({target: {dataset: {ownerOnly: 'false'}}});
+  assert.equal(snapshot.profile.owner_only_voice, false);
+  assert.equal(ownerToggle['aria-checked'], 'false');
   assert.deepEqual(messages.at(-1), {type: 'session.owner_only', enabled: false});
-  element('#btnOwnerOnly').onclick();
-  assert.equal(element('#btnOwnerOnly').textContent, '只听主人');
+  socket.receive('embodied.update', {profile: previousProfile});
+  socket.receive('embodied.update', {profile: snapshot.profile});
+  assert.equal(ownerToggle['aria-checked'], 'false');
+  assert.deepEqual(messages.at(-1), {type: 'session.owner_only', enabled: false});
+  await ownerToggle.onkeydown({key: 'ArrowLeft', preventDefault() {}});
+  assert.equal(ownerToggle['aria-checked'], 'true');
   assert.deepEqual(messages.at(-1), {type: 'session.owner_only', enabled: true});
   study.dispatchEvent(new Event('click'));
   assert.deepEqual(messages.at(-1), {type: 'session.scene', scene: 'study'});
@@ -292,6 +366,7 @@ test('unified dialogue keeps one voice, live study microphone, timeline and embo
   socket.receive('voice.changed', {voice: 'a'});
   element('#callButton').onclick();
   assert.equal(media[0].stopped, true);
+  assert.equal(twinCallLevels.at(-1), -1);
   assert.equal(element('#liveVoiceprintCard').dataset.state, 'idle');
   assert.equal(element('#btnVoiceChat').disabled, false);
 
@@ -313,7 +388,7 @@ test('unified dialogue keeps one voice, live study microphone, timeline and embo
   assert.equal(requests.at(-1).body.voice, 'a');
   const beforeIdle = requests.length;
   await intervals.get(10000)();
-  assert.deepEqual(requests.slice(beforeIdle).map(r => r.url), ['/api/embodied/bio']);
+  assert.deepEqual(requests.slice(beforeIdle).map(r => r.url), ['/api/embodied/bio', '/api/embodied/parent/heartbeat']);
 
   enrollTimers = new Map();
   Object.assign(element('#enrollCamVideo'), {videoWidth: 640, videoHeight: 480, readyState: 2});
@@ -354,7 +429,30 @@ test('unified dialogue keeps one voice, live study microphone, timeline and embo
   element('#settingsDialog').dispatchEvent(new Event('close'));
   assert.equal(media.at(-1).stopped, true);
 
-  await t.test('USB routes vision, face enrollment, voice capture and all call audio without laptop devices', async () => {
+  await t.test('laptop voiceprint progress and completion follow recorded samples', async () => {
+    const uploads = () => requests.filter(r => r.url === '/api/embodied/voiceprint/enroll');
+    const before = uploads().length;
+    element('#speakerName').value = '小林';
+    await element('#enrollVoice').onclick();
+    assert.equal(element('#voiceprintTime').value, '5.0s');
+    assert.match(element('#speakerHint').textContent, /打开麦克风/);
+    const audio = media.at(-1);
+    const block = new Int16Array(1600).fill(1000).buffer;
+    worklet.port.onmessage({data: block});
+    assert.equal(element('#voiceprintTime').value, '4.9s');
+    for (let i = 1; i < 49; i++) worklet.port.onmessage({data: block});
+    assert.equal(uploads().length, before);
+    assert.equal(element('#voiceprintTime').value, '0.1s');
+    worklet.port.onmessage({data: new Int16Array(2000).fill(1000).buffer});
+    assert.equal(audio.stopped, true);
+    assert.equal(element('#voiceprintVizStatus').textContent, '正在提取声纹…');
+    await nextTurn();
+    assert.equal(uploads().length, before + 1);
+    const wave = Buffer.from(uploads().at(-1).body.audio_b64, 'base64');
+    assert.equal(wave.readUInt32LE(40), 5 * 16000 * 2);
+  });
+
+  await t.test('USB mirrors both previews and routes vision, enrollment and call media', async t => {
     usbTimers = new Map();
     const pump = async () => {
       const pending = [...usbTimers.values()];
@@ -372,6 +470,27 @@ test('unified dialogue keeps one voice, live study microphone, timeline and embo
     await nextTurn();
     assert.match(element('#poseSourceBadge').textContent, /USB/, element('#usbState').textContent);
     assert.equal(openLaptopCamera.stopped, true);
+    screenColor.dispatchEvent(new Event('click'));
+    await nextTurn();
+    element('#screenText').value = '知学侠测试';
+    await element('#screenTestForm').onsubmit({preventDefault() {}});
+    assert.equal(calls('COLOR').at(-1).body.color, 2);
+    assert.equal(calls('SCREEN').at(-1).body.text, '知学侠测试');
+    assert.equal(calls('SCREEN').at(-1).body.landscape, true);
+    assert.deepEqual(screenPreviews, ['#0000ff', '知学侠测试']);
+    const facesSent = () => calls('FACE').map(call => call.body.animation);
+    assert.deepEqual(facesSent(), [1]);
+    pad = {p: .57, a: .11, d: .28, expression: 'happy'};
+    await intervals.get(2500)();
+    await nextTurn();
+    assert.deepEqual(facesSent(), [1, 5]);
+    await intervals.get(2500)();
+    await nextTurn();
+    assert.deepEqual(facesSent(), [1, 5]);
+    pad = {p: .15, a: .05, d: .1, expression: 'listening'};
+    await intervals.get(2500)();
+    await nextTurn();
+    assert.deepEqual(facesSent(), [1, 5, 1]);
 
     Object.assign(element('#camRobotPreview'), {naturalWidth: 640, naturalHeight: 480});
     let finishVision, finishServo;
@@ -395,7 +514,7 @@ test('unified dialogue keeps one voice, live study microphone, timeline and embo
     finishVision();
     await nextTurn();
     frame();
-    assert.deepEqual(element('#visionCanvas').point, [160, 192]); // Original x, not mirrored.
+    assert.deepEqual(element('#visionCanvas').point, [480, 192]);
     assert.deepEqual(calls('SERVO').map(r => r.body.channel), [2]);
     const beforeServoAck = picture.src;
     await pump();
@@ -419,16 +538,46 @@ test('unified dialogue keeps one voice, live study microphone, timeline and embo
     await quickRobot;
     assert.match(imageRequests().at(-1).body.images[0], /^data:image\/jpeg;base64,\/9g/);
 
+    const voiceprintRequests = () => requests.filter(r => r.url === '/api/embodied/voiceprint/enroll');
+    const before = voiceprintRequests().length;
     element('#speakerName').value = '小林';
+    let deliverMic;
+    holdMic = new Promise(resolve => { deliverMic = resolve; });
     await element('#enrollVoice').onclick();
     await nextTurn();
-    for (let i = 0; i < 55 && !requests.some(r => r.url === '/api/embodied/voiceprint/enroll'); i++) await pump();
-    const voiceprint = requests.find(r => r.url === '/api/embodied/voiceprint/enroll');
+    assert.equal(element('#voiceprintTime').value, '5.0s');
+    assert.match(element('#speakerHint').textContent, /打开机器人麦克风/);
+    const camerasDuringEnrollment = calls('CAMERA').length;
+    await pump();
+    assert.equal(calls('CAMERA').length, camerasDuringEnrollment);
+    holdMic = null;
+    deliverMic();
+    await nextTurn();
+    assert.equal(element('#voiceprintTime').value, '4.9s');
+    assert.match(element('#speakerHint').textContent, /朗读/);
+    for (let i = 0; i < 55 && voiceprintRequests().length === before; i++) await pump();
+    assert.equal(voiceprintRequests().length, before + 1);
+    const voiceprint = voiceprintRequests().at(-1);
     const wave = Buffer.from(voiceprint.body.audio_b64, 'base64');
     assert.equal(wave.toString('ascii', 0, 4), 'RIFF');
     assert.equal(wave.readUInt32LE(24), 16000);
     assert.equal(wave.readUInt32LE(40), 5 * 16000 * 2);
     assert.ok(pcm16Db(wave, 44) > -18 && pcm16Db(wave, 44) < -8, pcm16Db(wave, 44));
+    await nextTurn();
+    assert.ok(calls('CAMERA').length > camerasDuringEnrollment, 'USB preview resumes after saving');
+
+    element('#speakerName').value = '小林';
+    holdMic = new Promise(resolve => { deliverMic = resolve; });
+    await element('#enrollVoice').onclick();
+    await pump();
+    const camerasBeforeCancel = calls('CAMERA').length;
+    element('#cancelVoiceprint').onclick();
+    holdMic = null;
+    deliverMic();
+    await nextTurn();
+    assert.match(element('#speakerHint').textContent, /已取消/);
+    assert.ok(calls('CAMERA').length > camerasBeforeCancel, 'USB preview resumes after cancellation');
+    assert.equal(voiceprintRequests().length, before + 1);
     element('#settingsDialog').dispatchEvent(new Event('close'));
 
     const meter = element('#micStart').onclick();
@@ -459,13 +608,15 @@ test('unified dialogue keeps one voice, live study microphone, timeline and embo
     element('#profileVolume').oninput();
     assert.equal(element('#usbVolume').value, 50);
     assert.equal(element('#profileEditorVolume').value, 50);
+    await ownerToggle.onkeydown({key: 'ArrowRight', preventDefault() {}});
     element('#btnVoiceChat').lastElementChild = new Element();
     allowTts = true;
     await element('#btnVoiceChat').onclick();
     await nextTurn();
     await element('#btnVoiceChat').onclick();
     await nextTurn();
-    assert.ok(requests.some(r => r.url === '/api/embodied/voice/chat'));
+    assert.equal(requests.find(r => r.url === '/api/embodied/voice/chat').body.owner_only, false);
+    assert.equal(ownerToggle['aria-checked'], 'false');
     assert.match(element('#voiceState').textContent, /机器人扬声器 · 千问正在说话/);
     assert.equal(firstSample(play().at(-1).body), 8192);
     await pump();
@@ -479,18 +630,27 @@ test('unified dialogue keeps one voice, live study microphone, timeline and embo
     const parkedCall = element('#micStart').onclick();
     await nextTurn();
     assert.equal(element('#micStart').textContent, '停止测音量');
-    await connect();
+    assert.equal((await connect()).owner_only, false);
     await pump();
     assert.equal(element('#micStart').textContent, '开始测音量');
     assert.doesNotMatch(element('#micMeta').textContent, /dBFS/);
     await parkedCall;
+    const clock = performance.now.bind(performance);
+    t.mock.method(performance, 'now', () => clock() + 1000);
+    const beforeCallVision = visionCalls().length;
     await element('#callCamera').onclick();
     await pump();
     assert.equal(element('#callRobotPreview').hidden, false);
     assert.equal(element('#callPreview').srcObject, null);
-    assert.ok(messages.some(m => m.type === 'image.append'));
+    assert.deepEqual(element('#callFaceCanvas').box, [400, 120, 160, 240]);
+    const sharedFrame = messages.find(m => m.type === 'image.append');
+    const recognitionFrame = visionCalls()[beforeCallVision].body;
+    assert.deepEqual(Buffer.from(sharedFrame.jpeg_b64, 'base64'), Buffer.from(await recognitionFrame.arrayBuffer()));
     const uplink = Buffer.from(messages.find(m => m.type === 'audio.append').pcm16_b64, 'base64');
     assert.ok(pcm16Db(uplink) > -18 && pcm16Db(uplink) < -8, pcm16Db(uplink));
+    assert.equal(calls('CALLHUD')[0].body.level, 0);
+    assert.ok(calls('CALLHUD').some(r => r.body.level > 0 && r.body.level <= 100));
+    assert.equal(twinCallLevels.at(-1), calls('CALLHUD').at(-1).body.level);
     const beforeReply = play().length;
     const micBeforeReply = calls('MIC').length;
     const cameraBeforeReply = calls('CAMERA').length;
@@ -661,8 +821,11 @@ test('USB reply audio keeps the speaker held until the response is done', async 
   const requests = [];
   const messages = [];
   const timers = new Map();
+  const idleTimers = new Map();
   let timerId = 0, socket, phase = 'idle';
   let holdDrain, bufferedMic = false;
+  let wakeAvailable = false, wakeBlocks = [];
+  const wakePending = [];
   const rawPcm = encodePcm16(Int16Array.from({length: 1600}, (_, i) => i % 2 ? 1395 : 1275));
   const delta = n => toBase64(encodePcm16(new Int16Array(480).fill(n)));
   class MockSocket {
@@ -676,19 +839,35 @@ test('USB reply audio keeps the speaker held until the response is done', async 
   }
   const globals = {
     window: new EventTarget(), location: new URL('http://localhost'), Option: class {}, WebSocket: MockSocket,
-    setTimeout(fn) {
+    setTimeout(fn, delay) {
       const id = ++timerId;
-      timers.set(id, fn);
+      (delay === 20000 ? idleTimers : timers).set(id, fn);
       return id;
     },
-    clearTimeout(id) { timers.delete(id); },
+    clearTimeout(id) { timers.delete(id); idleTimers.delete(id); },
+    OfflineAudioContext: class {
+      async decodeAudioData() {
+        return {numberOfChannels: 1, sampleRate: 16000, getChannelData: () => new Float32Array(480).fill(.3)};
+      }
+    },
     async fetch(url, options = {}) {
       const body = typeof options.body === 'string' ? JSON.parse(options.body) : options.body;
       requests.push({url, body});
-      if (url === '/api/classroom/realtime/status') return Response.json({ready: true, voice: 'a', video_voices: {a: 'A'}});
+      if (url === '/api/classroom/realtime/status') {
+        return Response.json({ready: true, voice: 'a', video_voices: {a: 'A'}, wake_available: wakeAvailable});
+      }
+      if (url === '/api/voice/wake') {
+        assert.equal(options.headers['X-USB-Tab'], 'usb-call');
+        assert.ok(body.pcm16_b64);
+        return Response.json(body.confirm ? {matched: true} : {matched: false, needs_owner: true});
+      }
+      if (url === '/api/embodied/tts') {
+        assert.deepEqual(body, {text: '我在。', voice: 'a'});
+        return new Response(Uint8Array.of(1));
+      }
       if (url === '/api/command' && body.action === 'MIC') {
         if (bufferedMic) await nextTurn(); // Real buffered MIC waits for the next DMA block.
-        return new Response(rawPcm);
+        return new Response(wakeBlocks.shift() ?? rawPcm);
       }
       if (url === '/api/command' && body.action === 'DRAIN' && holdDrain) await holdDrain;
       if (url === '/api/play' || url === '/api/command') return Response.json({confirmed: true});
@@ -709,15 +888,17 @@ test('USB reply audio keeps the speaker held until the response is done', async 
     await nextTurn();
     await nextTurn();
   }
-  async function boot(buffered = false, fullDuplex = false) {
+  async function boot(buffered = false, fullDuplex = false, handsFree = false) {
     const usb = createUsbMedia('usb-call');
     bufferedMic = buffered;
     usb.setMode('robot', buffered, fullDuplex);
     const chat = createVideoChat(container, {
       video: new Element(), autoMic: true, startWithCamera: false, usbMedia: usb,
       onChange(call) { phase = call.phase; },
+      ...(handsFree ? {canWake: () => true, idleTimeoutMs: 20000, onWakePending: heard => wakePending.push(heard)} : {}),
     });
     await chat.open();
+    if (handsFree) return {usb, chat};
     element('#callButton').onclick();
     socket.onopen();
     socket.receive('session.ready', {voice: 'a'});
@@ -854,6 +1035,106 @@ test('USB reply audio keeps the speaker held until the response is done', async 
       await nextTurn();
       assert.equal(playCalls(), played);
       assert.equal(stops(), before + 1);
+      assert.equal(usb.playing, false);
+    } finally {
+      await shutdown(chat);
+    }
+  });
+
+  await t.test('full duplex keeps the mic active through a local announcement and can interrupt it', async () => {
+    const {usb, chat} = await boot(true, true);
+    let finishDrain;
+    holdDrain = new Promise(resolve => { finishDrain = resolve; });
+    chat.setAnnouncementPlaying(true);
+    const playback = usb.play(encodePcm16(new Int16Array(640).fill(8000)), () => .8);
+    const interrupted = assert.rejects(playback, {name: 'AbortError'});
+    try {
+      const before = messages.length;
+      await nextTurn();
+      await nextTurn();
+      assert.ok(messages.slice(before).some(message => message.type === 'audio.append' && message.playback_active));
+      const stops = () => requests.filter(r => r.body?.action === 'STOPAUDIO').length;
+      const earlierStops = stops();
+      socket.receive('playback.interrupt');
+      assert.equal(stops(), earlierStops + 1);
+    } finally {
+      finishDrain();
+      holdDrain = undefined;
+      await shutdown(chat);
+    }
+    await interrupted;
+  });
+
+  await t.test('owner wake verifies a follow-up locally and forwards it after the selected-voice cue', async () => {
+    socket = null;
+    wakeAvailable = true;
+    const utterance = [...Array(9).fill(rawPcm), ...Array(14).fill(new Uint8Array(3200))];
+    wakeBlocks = [...utterance, ...utterance];
+    const sentBeforeStandby = messages.length;
+    const {chat} = await boot(true, true, true);
+    let finishCue;
+    holdDrain = new Promise(resolve => { finishCue = resolve; });
+    try {
+      assert.match(element('[role=status]').textContent, /你好知学侠/);
+      for (let i = 0; i < 80 && !socket; i++) await nextTurn();
+      assert.ok(socket, 'local phrase opened a socket');
+      assert.deepEqual(wakePending, [true, false]);
+      assert.deepEqual(requests.filter(request => request.url === '/api/voice/wake').map(request => request.body.confirm),
+        [false, true]);
+      assert.equal(messages.length, sentBeforeStandby, 'standby PCM never went to the call socket');
+      const call = socket;
+      call.onopen();
+      assert.equal(messages.at(-1).report_mic_activity, true);
+      call.receive('session.ready', {voice: 'a'});
+      await nextTurn();
+      assert.equal(phase, 'speaking');
+      assert.equal(idleTimers.size, 0, 'no idle timeout during the wake reply');
+      finishCue();
+      await nextTurn();
+      assert.equal(phase, 'listening');
+      assert.ok(messages.slice(sentBeforeStandby).some(message => message.type === 'audio.append' &&
+        Buffer.from(message.pcm16_b64, 'base64').length > 3200), 'verified first question was retained');
+      const initial = [...idleTimers.keys()][0];
+      assert.ok(initial);
+      call.receive('microphone.activity');
+      assert.equal(idleTimers.has(initial), false);
+      assert.equal(idleTimers.size, 1);
+      const micBefore = micCalls();
+      idleTimers.values().next().value();
+      await nextTurn();
+      assert.equal(call.readyState, 3);
+      assert.equal(phase, 'idle');
+      assert.match(element('[role=status]').textContent, /退出实时对话/);
+      assert.ok(micCalls() > micBefore, 'wake listener resumed');
+    } finally {
+      finishCue();
+      holdDrain = undefined;
+      wakeAvailable = false;
+      wakeBlocks = [];
+      await shutdown(chat);
+    }
+  });
+
+  await t.test('policy notices interrupt only the matching response and clear queued USB playback', async () => {
+    const {usb, chat} = await boot(true, true);
+    try {
+      openReply('current');
+      socket.receive('response.audio.delta', {response_id: 'current', delta: delta(1500)});
+      await nextTurn();
+      await nextTurn();
+      const stopped = () => requests.filter(req => req.body?.action === 'STOPAUDIO').length;
+      const before = stopped(), played = playCalls();
+      const message = '请家长在设备上解除暂停。';
+      socket.receive('playback.interrupt', {response_id: 'previous', message});
+      assert.equal(stopped(), before);
+      assert.equal(phase, 'speaking');
+      socket.receive('playback.interrupt', {response_id: 'current', message});
+      assert.equal(stopped(), before + 1);
+      assert.equal(phase, 'listening');
+      assert.equal(element('[role=status]').textContent, message);
+      socket.receive('response.audio.delta', {response_id: 'current', delta: delta(1600)});
+      await nextTurn();
+      assert.equal(playCalls(), played);
       assert.equal(usb.playing, false);
     } finally {
       await shutdown(chat);

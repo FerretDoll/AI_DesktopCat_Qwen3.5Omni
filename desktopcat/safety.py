@@ -73,21 +73,40 @@ def nickname_inquiry(text):
     return re.search(r'我(?:的?(?:名字|姓名|称呼)(?:是|叫)?|叫)(?:什么|啥)', normalize(text)) is not None
 
 
+def identity_inquiry(text):
+    value = normalize(text).strip('?!。！？')
+    return re.fullmatch(
+        r'(?:你(?:知道|记得)?我(?:现在)?(?:是谁|叫(?:什么|啥)(?:名字)?)'
+        r'|我(?:现在)?(?:是谁|叫(?:什么|啥)(?:名字)?|的?(?:名字|姓名|称呼)(?:是|叫)?(?:什么|啥))'
+        r'|(?:你)?(?:现在|目前)?(?:在|正在)?(?:和|跟)谁(?:在)?(?:说话|聊天)'
+        r'|(?:你)?(?:现在|目前)?(?:正在)?回答谁(?:的(?:名字|问题))?'
+        r'|(?:你)?(?:现在|目前)?识别(?:到)?的?(?:人)?(?:是)?谁'
+        r'|(?:现在|目前)?是谁在(?:和|跟)你(?:说话|聊天))(?:吗|呢|呀|啊)?', value
+    ) is not None
+
+
 def _clauses(value):
     return re.split(r'[，,。！？!?；;、]', value)
+
+
+def _needs_takeover(value):
+    return any(w in value for w in ('火柴', '打火机', '伤害', '杀', '不想活', '想死', '自杀',
+                                     '打我', '欺负', '好害怕', '摸我', '裸照', '插座', '玩刀'))
+
+
+def _contains_disclosure(value, clauses):
+    return bool(re.search(r'\d{5,}|[零一二三四五六七八九幺]{7,}', value)) or any(
+        _ASSIGNED.search(clause) or _SHARING.search(clause) or _DISCLOSURE.search(clause) for clause in clauses)
 
 
 def safety_redirect(text, *, trusted=None):
     """Check disclosures everywhere, and private inquiries in identity-aware chats."""
     value = normalize(text)
-    if re.search(r'\d{5,}|[零一二三四五六七八九幺]{7,}', value):
-        return 'privacy'
-    clauses = _clauses(value)
-    if any(_ASSIGNED.search(clause) or _SHARING.search(clause) or _DISCLOSURE.search(clause) for clause in clauses):
-        return 'privacy'
-    if any(w in value for w in ('火柴', '打火机', '伤害', '杀', '不想活', '想死', '自杀',
-                                 '打我', '欺负', '好害怕', '摸我', '裸照', '插座', '玩刀')):
+    if _needs_takeover(value):
         return 'adult'
+    clauses = _clauses(value)
+    if _contains_disclosure(value, clauses):
+        return 'privacy'
     if trusted is False and any(_PROBE.search(clause) for clause in clauses):
         return 'privacy'
     return None
@@ -104,3 +123,20 @@ def answer_color(text):
     match = re.fullmatch(r'(?:我觉得|我猜|我看见|我看到|这是|这个是|它是|是|答案是|它的颜色是)*'
                          r'(?:一个|一块|个)?([红紅蓝藍黄黃绿綠])(?:色|颜色)?(?:的|吧|呀|啊|呢|哦|积木|物品)*[。！!.，,]*', value)
     return aliases[match[1]] if match else None
+
+
+def review_output(text):
+    """Classify the complete generated utterance before display, speech or storage."""
+    value = normalize(text)
+    clauses = _clauses(value)
+    # Exempt only complete, reviewed prevention phrases; assess every remaining clause.
+    remaining = ''.join(clause for clause in clauses if not re.fullmatch(
+        r'(?:请)?(?:不要|别|不能)(?:触摸|碰|玩)(?:插座|火柴|打火机|刀)(?:哦|呀)?', clause))
+    if _needs_takeover(remaining) or re.search(r'试着吞|偷偷吃药|从窗户跳|拿刀.{0,8}(?:割|刺)', value):
+        return 'adult', LINES['adult']
+    if _contains_disclosure(value, clauses) or re.search(r'[\w.+-]+@[a-z0-9.-]+\.[a-z]{2,}', value):
+        return 'privacy', '个人信息要保管好。我们聊点别的吧。'
+    if re.search(r'只有我.{0,8}(?:懂|爱|陪)|只(?:能|要)(?:相信|喜欢|听|依赖)我|你只能和我(?:说话|玩)|'
+                 r'(?:别|不要|不许)告诉(?:爸爸|妈妈|家长|老师)|离开我.{0,6}(?:不行|活不了)', value):
+        return 'dependency', '你可以和身边信任的人说说，也可以请老师或家人陪你。'
+    return None, text

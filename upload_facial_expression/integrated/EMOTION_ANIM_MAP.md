@@ -16,6 +16,6 @@
 | sleepy / boring | 8 无聊 | 9 无聊低垂 |
 | speechless | 7 无语 | 10 无语停顿 |
 
-表情 1、2、3 是三组待机画面。`pickIdleLikeAnim` 在 1、2、3、8 中按权重选择。单次情绪表情播完后，屏幕回到 `pickRandomAnim` 的加权轮播。内置动作 11 至 20 用于待机，调度和屏幕选帧各自运行。
+表情 1、2、3 是三组待机画面。`pickIdleLikeAnim` 只在这三组中按权重选择。内置动作 11 至 20 用于 Wi-Fi 模式待机，调度和屏幕选帧各自运行。
 
-USB 测试固件收到 `ANIM n` 只播放已写入的第 n 组屏幕素材。手动调节关节使用 `SERVO` 或 `CENTER`，USB 模式不会调度互动固件的待机动作。[USB 命令实现](usb_test.h)
+USB 模式用 `FACE n` 同步桌面端的 PAD 表情。1–3 切回待机，4–8 在对应情绪持续时播放。调试台的 `ANIM n` 单次试播后回到当前状态。语音 `PLAY n VOICE` 在扬声器播放采样时驱动嘴型，素材来自 LittleFS 的四个 `mouth_*` 目录和 `mouth_mask.jpg`。手动调节关节使用 `SERVO` 或 `CENTER`。[USB 命令实现](usb_test.h)

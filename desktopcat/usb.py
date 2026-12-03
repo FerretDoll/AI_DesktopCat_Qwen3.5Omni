@@ -44,6 +44,8 @@ class Device:
         self.detect_lock = threading.Lock()
         self.buffered_media = False
         self.full_duplex = False
+        self.emotion_display = False
+        self.call_display = False
         self.play_block_bytes = PLAY_BLOCK_BYTES
         self._link_generation = 0
         self._play_generation = 0
@@ -64,6 +66,8 @@ class Device:
             self.port = None
             self.buffered_media = False
             self.full_duplex = False
+            self.emotion_display = False
+            self.call_display = False
             self.play_block_bytes = PLAY_BLOCK_BYTES
             self._link_generation += 1
             self._playback_epoch = 0
@@ -105,7 +109,8 @@ class Device:
         block = self.play_block_bytes
         commands = [(command, binary)]
         if action == 'PLAY' and binary and self.buffered_media and len(binary) > block:
-            commands = [(f'PLAY {len(chunk)}', chunk) for offset in range(0, len(binary), block)
+            suffix = ' VOICE' if command.endswith(' VOICE') else ''
+            commands = [(f'PLAY {len(chunk)}{suffix}', chunk) for offset in range(0, len(binary), block)
                         if (chunk := binary[offset:offset + block])]
         try:
             for command, binary in commands:
@@ -138,7 +143,11 @@ class Device:
     async def _dispatch(self):
         while True:
             lane = 'stop'
-            if not self._queues[lane]:
+            if not self._queues['stop'] and self.full_duplex and self._queues['mic']:
+                # A buffered MIC poll is short, even when there is no PCM yet.
+                # WAIT retries sleep outside the dispatcher so video and TX can run.
+                lane = 'mic'
+            elif not self._queues['stop']:
                 for _ in SERIAL_SLOTS:
                     lane = SERIAL_SLOTS[self._slot]
                     self._slot = (self._slot + 1) % len(SERIAL_SLOTS)
@@ -369,6 +378,8 @@ class Device:
                     raise RuntimeError('固件协议版本不匹配')
                 self.buffered_media = status.get('buffered_media') is True
                 self.full_duplex = status.get('full_duplex') is True
+                self.emotion_display = status.get('emotion_display') is True
+                self.call_display = status.get('call_display') is True
                 if self.buffered_media and status.get('play_block_bytes') == 3200:
                     self.play_block_bytes = 3200
                 return status
@@ -394,18 +405,23 @@ class Device:
         return [[p.x, p.y] for p in result.hand_landmarks[0]] if result.hand_landmarks else []
 
 
-def screen_pixels(text):
+def screen_pixels(text, *, landscape=False):
+    from .reports import FONT_PATH
+
     candidates = ['/System/Library/Fonts/PingFang.ttc', '/System/Library/Fonts/STHeiti Medium.ttc', 'C:/Windows/Fonts/msyh.ttc',
-                  '/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc']
+                  '/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc', str(FONT_PATH)]
     font_path = next((p for p in candidates if Path(p).exists()), None)
     if not font_path:
         raise RuntimeError('缺少中文字体，请安装 Noto Sans CJK')
-    image = Image.new('RGB', (240, 284), '#102c2b')
+    image = Image.new('RGB', (284, 240) if landscape else (240, 284), '#102c2b')
     draw = ImageDraw.Draw(image)
     font = ImageFont.truetype(font_path, 24)
     draw.text((16, 20), 'USB · 屏幕测试', font=font, fill='#b6f18b')
-    lines = [text[i:i + 8] for i in range(0, min(len(text), 48), 8)]
+    line_width = 10 if landscape else 8
+    lines = [text[i:i + line_width] for i in range(0, min(len(text), 48), line_width)]
     for index, line in enumerate(lines):
         draw.text((16, 68 + index * 30), line, font=font, fill='white')
+    if landscape:
+        image = image.transpose(Image.Transpose.ROTATE_90)
     return b''.join(struct.pack('<H', ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3))
                     for r, g, b in zip(*[iter(image.tobytes())] * 3))

@@ -6,8 +6,22 @@
 // unless the wiring requires the USB audio task to alternate between them.
 #include <freertos/stream_buffer.h>
 #include <driver/i2s_std.h>
+#if ARDUINO_USB_CDC_ON_BOOT && ARDUINO_USB_MODE
+#include <driver/usb_serial_jtag.h>
+#endif
 
 bool usbAnimate = false;
+SemaphoreHandle_t usbDisplayMutex;
+portMUX_TYPE usbDisplayStatusLock = portMUX_INITIALIZER_UNLOCKED;
+struct UsbDisplayStatus {
+  int animation;
+  int mood;
+  bool mouthActive;
+};
+UsbDisplayStatus usbDisplayStatus;
+int usbCallLevel = -1;
+uint32_t usbCallAt;
+constexpr uint32_t USB_CALL_LEASE_MS = 1800;
 String usbLine;
 bool usbDiscardLine = false, usbLargeRx = false;
 
@@ -24,10 +38,14 @@ uint8_t usbMicRing[USB_MIC_CAPACITY];
 size_t usbMicHead, usbMicBytes;
 uint32_t usbMicAt;
 bool usbMicRequested, usbAudioBusy, usbAudioFailed, usbStopRequested;
+bool usbAudioSpeech;
 constexpr uint32_t USB_TX_BLOCK_MS = 4;
 constexpr size_t USB_TX_SAMPLES = TTS_RATE * USB_TX_BLOCK_MS / 1000;
 constexpr size_t USB_TX_FADE = TTS_RATE * 3 / 1000;
 constexpr uint32_t USB_TX_TAIL_MS = 3 * USB_TX_BLOCK_MS; // DMA descriptors.
+int16_t usbMouthPcm[USB_TX_SAMPLES];
+size_t usbMouthSamples;
+uint32_t usbMouthAt;
 i2s_chan_handle_t usbSpeakerTx;
 
 void usbCaptureTask(void*) {
@@ -135,6 +153,7 @@ void usbAudioTask(void*) {
     bool stop = usbStopRequested;
     usbStopRequested = false;
     size_t queued = xStreamBufferBytesAvailable(usbPlayQueue);
+    bool speech = usbAudioSpeech;
     size_t n = playing && !stop ? xStreamBufferReceive(usbPlayQueue, pcm, sizeof(pcm), 0) / 2 : 0;
     xSemaphoreGive(usbAudioMutex);
 
@@ -171,6 +190,15 @@ void usbAudioTask(void*) {
       size_t sent = 0;
       failed = i2s_channel_write(usbSpeakerTx, stereo, sizeof(stereo), &sent, 15) != ESP_OK ||
           sent != sizeof(stereo);
+      if (speech && n && !failed) {
+        xSemaphoreTake(usbAudioMutex, portMAX_DELAY);
+        if (!usbStopRequested) {
+          memcpy(usbMouthPcm, pcm, n * sizeof(int16_t));
+          usbMouthSamples = n;
+          usbMouthAt = millis();
+        }
+        xSemaphoreGive(usbAudioMutex);
+      }
       if (stop || failed || (!n && millis() - lastPcm >= USB_TX_TAIL_MS + 10)) {
         // A write returns when the ramp is queued, not when it reaches the amp.
         if (stop && !failed) delay(USB_TX_TAIL_MS);
@@ -189,6 +217,140 @@ void usbAudioTask(void*) {
     if (USB_AUDIO_SHARED_PINS) usbReadMic(mic, micReadyAt);
     else delay(2);
   }
+}
+
+void usbUpdateMouth() {
+  static uint32_t lastSampleAt;
+  const uint32_t now = millis();
+  if (!mouthAssetsReady || !usbAudioMutex || now - lastSampleAt < FRAME_DELAY_MS) return;
+  lastSampleAt = now;
+  int16_t pcm[USB_TX_SAMPLES];
+  xSemaphoreTake(usbAudioMutex, portMAX_DELAY);
+  const size_t n = millis() - usbMouthAt < 100 ? usbMouthSamples : 0;
+  if (n) memcpy(pcm, usbMouthPcm, n * sizeof(int16_t));
+  xSemaphoreGive(usbAudioMutex);
+  if (n && !mouthTalkingMode) {
+    resetMouthState();
+    crossfadeActive = false;
+  }
+  if (!n && mouthTalkingMode) resetMouthState();
+  mouthTalkingMode = n > 0;
+  updateMouthFromAudioChunk(pcm, n);
+}
+
+void usbPublishDisplayStatus() {
+  portENTER_CRITICAL(&usbDisplayStatusLock);
+  usbDisplayStatus = {currentAnim, usbMoodAnim, usbAnimate && mouthVisible};
+  portEXIT_CRITICAL(&usbDisplayStatusLock);
+}
+
+int usbCallMeterLevel(uint32_t now) {
+  portENTER_CRITICAL(&usbDisplayStatusLock);
+  const int level = now - usbCallAt < USB_CALL_LEASE_MS ? usbCallLevel : -1;
+  portEXIT_CRITICAL(&usbDisplayStatusLock);
+  return level;
+}
+
+void applyUsbCallOverlay(uint16_t* frame) {
+  const uint32_t now = millis();
+  const int level = usbCallMeterLevel(now);
+  if (level < 0) return;
+
+  constexpr int screenW = LOCAL_ANIM_ROTATE_CCW_90 ? TFT_H : TFT_W;
+  constexpr int screenH = LOCAL_ANIM_ROTATE_CCW_90 ? TFT_W : TFT_H;
+  constexpr int glow = 17, core = 6, perimeter = 2 * (screenW + screenH);
+  static const uint16_t palette[] = {
+    tft.color565(255, 92, 126), tft.color565(255, 165, 100), tft.color565(250, 223, 140),
+    tft.color565(93, 224, 187), tft.color565(83, 182, 250), tft.color565(167, 117, 255),
+  };
+  const unsigned drift = (now / 9) % perimeter;
+  const auto colorAt = [&](unsigned position) {
+    unsigned step = ((position + drift) % perimeter) * 1536 / perimeter;
+    unsigned segment = step >> 8;
+    return blendRGB565(palette[segment], palette[(segment + 1) % 6], step & 255);
+  };
+  // Lay out the overlay in the same landscape coordinates as the cat artwork.
+  const auto screenPixel = [&](int x, int y) -> uint16_t& {
+    if (LOCAL_ANIM_ROTATE_CCW_90) return frame[(TFT_H - 1 - x) * TFT_W + y];
+    return frame[y * TFT_W + x];
+  };
+  const auto edge = [&](int x, int y, uint16_t color, int depth) {
+    auto& pixel = screenPixel(x, y);
+    const int alpha = depth < core ? 235 - 8 * depth : 175 * (glow - depth) / (glow - core);
+    pixel = blendRGB565(pixel, color, alpha);
+  };
+  for (int x = 0; x < screenW; x++) {
+    const auto top = colorAt(x);
+    const auto bottom = colorAt(2 * screenW + screenH - 1 - x);
+    for (int d = 0; d < glow; d++) {
+      edge(x, d, top, d);
+      edge(x, screenH - 1 - d, bottom, d);
+    }
+  }
+  for (int y = glow; y < screenH - glow; y++) {
+    const auto left = colorAt(perimeter - 1 - y);
+    const auto right = colorAt(screenW + y);
+    for (int d = 0; d < glow; d++) {
+      edge(d, y, left, d);
+      edge(screenW - 1 - d, y, right, d);
+    }
+  }
+
+  constexpr int bars = 15, pitch = 8, width = bars * pitch + 12, height = 27;
+  constexpr int left = (screenW - width) / 2, top = screenH - height - glow - 5;
+  const uint16_t backing = tft.color565(13, 17, 31);
+  for (int row = 0; row < height; row++) {
+    const int inset = max(0, 5 - min(row, height - 1 - row));
+    for (int x = inset; x < width - inset; x++) {
+      auto& pixel = screenPixel(left + x, top + row);
+      pixel = blendRGB565(pixel, backing, 212);
+    }
+  }
+  for (int i = 0; i < bars; i++) {
+    const int x = left + 7 + i * pitch;
+    const float taper = 1.f - .62f * abs(i - bars / 2) / (bars / 2);
+    const float motion = .69f + .31f * sinf((now % 1800) * .017f + i * 1.2f);
+    const int size = 3 + level * .18f * taper * motion;
+    const uint16_t tint = blendRGB565(colorAt(i * perimeter / bars), ST77XX_WHITE, 100);
+    for (int row = 0; row < size; row++) {
+      const int cap = row == 0 || row == size - 1;
+      const int y = top + (height - size) / 2 + row;
+      for (int col = cap; col < 5 - cap; col++) screenPixel(x + col, y) = tint;
+    }
+  }
+}
+
+void usbDisplayTask(void*) {
+  for (;;) {
+    xSemaphoreTake(usbDisplayMutex, portMAX_DELAY);
+    if (usbAnimate) {
+      usbUpdateMouth();
+      refreshExpressionScreenIfNeeded();
+      usbPublishDisplayStatus();
+    }
+    xSemaphoreGive(usbDisplayMutex);
+    delay(3);
+  }
+}
+
+void startUsbDisplay() {
+  usbDisplayMutex = xSemaphoreCreateMutex();
+  if (usbDisplayMutex &&
+      xTaskCreatePinnedToCore(usbDisplayTask, "usb_face", 6144, nullptr, 1, nullptr, 0) != pdPASS) {
+    vSemaphoreDelete(usbDisplayMutex);
+    usbDisplayMutex = nullptr;
+  }
+}
+
+void usbStopScreenAnimation() {
+  if (usbDisplayMutex) xSemaphoreTake(usbDisplayMutex, portMAX_DELAY);
+  usbAnimate = false;
+  crossfadeActive = false;
+  currentAnim = 0;
+  mouthTalkingMode = false;
+  resetMouthState();
+  usbPublishDisplayStatus();
+  if (usbDisplayMutex) xSemaphoreGive(usbDisplayMutex);
 }
 
 void startUsbMedia() {
@@ -219,18 +381,43 @@ void startUsbMedia() {
   }
 }
 
-bool usbWriteAll(const uint8_t* data, size_t size) {
-  uint32_t progress = millis();
-  while (size) {
-    size_t block = min(size, size_t(1024));
+void beginUsbTestTransport() {
 #if ARDUINO_USB_CDC_ON_BOOT && ARDUINO_USB_MODE
-    int writable = Serial.availableForWrite();
-    block = writable > 0 ? min(block, static_cast<size_t>(writable)) : 0;
+  // The Arduino HWCDC wrapper can discard queued bytes when its connection
+  // state changes. A framed binary reply needs the driver's ordered writes.
+  usb_serial_jtag_driver_config_t config = {.tx_buffer_size = 4096, .rx_buffer_size = 8192};
+  usbLargeRx = usb_serial_jtag_driver_install(&config) == ESP_OK;
+#else
+  Serial.begin(115200);
+  Serial.setTimeout(1500);
 #endif
-    size_t sent = block ? Serial.write(data, block) : 0;
-    if (sent) { data += sent; size -= sent; progress = millis(); }
-    else if (millis() - progress >= 250) return false;
-    else delay(1);
+}
+
+size_t usbReadPayload(uint8_t* data, size_t size) {
+#if ARDUINO_USB_CDC_ON_BOOT && ARDUINO_USB_MODE
+  size_t received = 0;
+  const uint32_t started = millis();
+  while (received < size && millis() - started < 1500) {
+    int n = usb_serial_jtag_read_bytes(data + received, size - received, pdMS_TO_TICKS(10));
+    if (n > 0) received += n;
+  }
+  return received;
+#else
+  return Serial.readBytes(data, size);
+#endif
+}
+
+bool usbWriteAll(const uint8_t* data, size_t size) {
+  while (size) {
+    const size_t block = min(size, size_t(1024));
+#if ARDUINO_USB_CDC_ON_BOOT && ARDUINO_USB_MODE
+    int sent = usb_serial_jtag_write_bytes(data, block, pdMS_TO_TICKS(250));
+#else
+    size_t sent = Serial.write(data, block);
+#endif
+    if (sent <= 0) return false;
+    data += sent;
+    size -= sent;
   }
   return true;
 }
@@ -245,6 +432,9 @@ void usbText(unsigned long id, const char* kind, const String& text) {
   usbReply(id, kind, reinterpret_cast<const uint8_t*>(text.c_str()), text.length());
 }
 void usbStatus(unsigned long id) {
+  portENTER_CRITICAL(&usbDisplayStatusLock);
+  const UsbDisplayStatus display = usbDisplayStatus;
+  portEXIT_CRITICAL(&usbDisplayStatusLock);
   String s = "{\"firmware\":\"usb-test-1\",\"psram\":";
   s += psramFound() ? "true" : "false";
   s += ",\"camera\":"; s += usbCameraReady ? "true" : "false";
@@ -254,6 +444,13 @@ void usbStatus(unsigned long id) {
   s += ",\"full_duplex\":"; s += !USB_AUDIO_SHARED_PINS && usbMicReady && usbSpeakerReady ? "true" : "false";
   if (usbLargeRx) s += ",\"play_block_bytes\":3200";
   s += ",\"filesystem\":"; s += usbFsReady ? "true" : "false";
+  s += ",\"emotion_display\":"; s += usbDisplayMutex ? "true" : "false";
+  s += ",\"call_display\":"; s += (usbDisplayMutex && frameBuffer && maxAnimIndex) ? "true" : "false";
+  s += ",\"call_mic_level\":"; s += usbCallMeterLevel(millis());
+  s += ",\"current_animation\":"; s += display.animation;
+  s += ",\"emotion_animation\":"; s += display.mood;
+  s += ",\"mouth_assets\":"; s += mouthAssetsReady ? "true" : "false";
+  s += ",\"mouth_active\":"; s += display.mouthActive ? "true" : "false";
   s += ",\"animations\":[";
   bool first = true;
   for (int i = 1; i <= maxAnimIndex; i++) if (isAnimAvailable(i)) {
@@ -266,12 +463,15 @@ void usbStatus(unsigned long id) {
   usbText(id, "OK", s);
 }
 
-void usbQueuePcm(unsigned long id, const uint8_t* pcm, size_t bytes) {
+void usbQueuePcm(unsigned long id, const uint8_t* pcm, size_t bytes, bool speech) {
   xSemaphoreTake(usbAudioMutex, portMAX_DELAY);
-  bool accepted = xStreamBufferSpacesAvailable(usbPlayQueue) >= bytes;
+  bool accepted = (!usbAudioBusy || usbAudioSpeech == speech) &&
+      xStreamBufferSpacesAvailable(usbPlayQueue) >= bytes;
   if (accepted) {
     if (USB_AUDIO_SHARED_PINS) usbMicBytes = 0;
     usbAudioBusy = true;
+    usbAudioSpeech = speech;
+    if (!speech) usbMouthSamples = 0;
     usbAudioFailed = false;
     xStreamBufferSend(usbPlayQueue, pcm, bytes, 0);
   }
@@ -280,17 +480,29 @@ void usbQueuePcm(unsigned long id, const uint8_t* pcm, size_t bytes) {
 }
 void usbCommand(unsigned long id, const String& cmd) {
   if (cmd == "STATUS") { usbStatus(id); return; }
+  int callLevel;
+  if (sscanf(cmd.c_str(), "CALLHUD %d", &callLevel) == 1) {
+    if (callLevel < -1 || callLevel > 100) { usbText(id, "ERR", "invalid call meter level"); return; }
+    const uint32_t now = millis();
+    portENTER_CRITICAL(&usbDisplayStatusLock);
+    usbCallLevel = callLevel;
+    usbCallAt = now;
+    portEXIT_CRITICAL(&usbDisplayStatusLock);
+    usbText(id, "OK", "call display updated");
+    return;
+  }
   if (cmd == "STOPAUDIO") {
     if (!usbSpeakerReady) { usbText(id, "ERR", "speaker unavailable"); return; }
     xSemaphoreTake(usbAudioMutex, portMAX_DELAY);
     xStreamBufferReset(usbPlayQueue);
+    usbMouthSamples = 0;
     usbStopRequested = true;
     usbAudioFailed = false;
     xSemaphoreGive(usbAudioMutex);
     usbText(id, "OK", "stopped"); return;
   }
   if (cmd == "STOP") {
-    usbAnimate = false; currentAnim = 0; crossfadeActive = false;
+    usbStopScreenAnimation();
     // Hold current servo targets: no unexpected recenter movement.
     usbText(id, "OK", "stopped"); return;
   }
@@ -359,49 +571,78 @@ void usbCommand(unsigned long id, const String& cmd) {
       float envelope = min(1.0f, min(float(i), float(sizeof(pcm) / sizeof(*pcm) - i - 1)) / 64.0f);
       pcm[i] = 32767.0f * 0.014f * volume * envelope * sinf(2.0f * PI * freq * i / TTS_RATE);
     }
-    usbQueuePcm(id, reinterpret_cast<const uint8_t*>(pcm), sizeof(pcm)); return;
+    usbQueuePcm(id, reinterpret_cast<const uint8_t*>(pcm), sizeof(pcm), false); return;
   }
   if (sscanf(cmd.c_str(), "PLAY %d", &value) == 1) {
     // Fixed-size short chunks keep stop/connection handling responsive.
     if (value <= 0 || value > 3200 || value % 2) { usbText(id, "ERR", "invalid PCM size"); return; }
     static uint8_t pcm[3200];
-    size_t n = Serial.readBytes(pcm, value);
+    size_t n = usbReadPayload(pcm, value);
     if (n != static_cast<size_t>(value) || !usbSpeakerReady) { usbText(id, "ERR", "PCM incomplete or speaker unavailable"); return; }
-    usbQueuePcm(id, pcm, n); return;
+    usbQueuePcm(id, pcm, n, cmd.endsWith(" VOICE")); return;
   }
   if (sscanf(cmd.c_str(), "COLOR %d", &value) == 1 && value >= 0 && value <= 4) {
-    usbAnimate = false; crossfadeActive = false; currentAnim = 0;
+    usbStopScreenAnimation();
     const uint16_t colors[] = {ST77XX_RED, ST77XX_GREEN, ST77XX_BLUE, ST77XX_WHITE, ST77XX_BLACK};
     setTftRotationIfNeeded(0); tft.fillScreen(colors[value]);
     usbText(id, "OK", "screen color set; inspect display"); return;
   }
   if (cmd == "SCREEN" || cmd == "SCREEN STREAM") {
     if (!frameBuffer) { usbText(id, "ERR", "screen buffer unavailable; enable PSRAM"); return; }
+    usbStopScreenAnimation();
     // READY handshake prevents binary bytes being interpreted as commands on failure.
     usbText(id, "OK", "READY");
     size_t size = TFT_W * TFT_H * 2;
     for (size_t offset = 0; offset < size;) {
       size_t block = cmd == "SCREEN STREAM" ? min(size - offset, size_t(3200)) : size;
-      if (Serial.readBytes(reinterpret_cast<uint8_t*>(frameBuffer) + offset, block) != block) {
+      if (usbReadPayload(reinterpret_cast<uint8_t*>(frameBuffer) + offset, block) != block) {
         usbText(id, "ERR", "screen transfer incomplete"); return;
       }
       offset += block;
       if (offset < size) usbText(id, "OK", "NEXT");
     }
-    usbAnimate = false; setTftRotationIfNeeded(0);
+    setTftRotationIfNeeded(0);
     tft.drawRGBBitmap(0, 0, frameBuffer, TFT_W, TFT_H);
     usbText(id, "OK", "screen image displayed"); return;
   }
   if (sscanf(cmd.c_str(), "ANIM %d", &value) == 1) {
     if (!isAnimAvailable(value)) { usbText(id, "ERR", "animation asset missing"); return; }
+    if (!usbDisplayMutex) { usbText(id, "ERR", "display task unavailable"); return; }
+    xSemaphoreTake(usbDisplayMutex, portMAX_DELAY);
     screenPageMode = SCREEN_PAGE_EXPRESSION; usbAnimate = true;
-    startExpressionAnimation(value); usbText(id, "OK", "animation started"); return;
+    startExpressionAnimation(value);
+    usbPublishDisplayStatus();
+    xSemaphoreGive(usbDisplayMutex);
+    usbText(id, "OK", "animation started"); return;
+  }
+  if (sscanf(cmd.c_str(), "FACE %d", &value) == 1) {
+    if (value < 1 || value > MAX_ANIMS) { usbText(id, "ERR", "invalid expression"); return; }
+    if (!usbDisplayMutex) { usbText(id, "ERR", "display task unavailable"); return; }
+    xSemaphoreTake(usbDisplayMutex, portMAX_DELAY);
+    int mood = value <= 3 ? 0 : value;
+    if (!isAnimAvailable(mood)) mood = 0;
+    if (!usbAnimate || usbMoodAnim != mood || (mood && currentAnim != mood)) {
+      usbMoodAnim = mood;
+      screenPageMode = SCREEN_PAGE_EXPRESSION;
+      usbAnimate = mood || pickIdleLikeAnim();
+      if (mood) startExpressionAnimation(mood);
+      else if (usbAnimate) startIdleAnimationLoop();
+    }
+    usbPublishDisplayStatus();
+    xSemaphoreGive(usbDisplayMutex);
+    usbText(id, "OK", "expression updated"); return;
   }
   usbText(id, "ERR", "unsupported USB command");
 }
 void serviceUsbTest() {
-  while (Serial.available()) {
-    char c = Serial.read();
+  for (;;) {
+#if ARDUINO_USB_CDC_ON_BOOT && ARDUINO_USB_MODE
+    char c;
+    if (usb_serial_jtag_read_bytes(&c, 1, 0) != 1) break;
+#else
+    int c = Serial.read();
+    if (c < 0) break;
+#endif
     if (c == '\n') {
       if (!usbDiscardLine) {
         int split = usbLine.indexOf(' ');

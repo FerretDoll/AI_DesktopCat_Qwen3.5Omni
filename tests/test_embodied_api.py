@@ -49,6 +49,26 @@ class EmbodiedApiTests(AioHTTPTestCase):
         self.assertEqual(response.status, status, data)
         return data
 
+    async def test_custom_words_do_not_mask_takeover_in_text_or_single_utterance(self):
+        parent = self.service.parent
+        audio = {"audio_b64": base64.b64encode(wav_bytes(synth_voice(125))).decode()}
+        async def check(path, body):
+            response = await self.api('POST', path, json=body)
+            self.assertEqual((response['blocked'], response['risk']), (True, 'adult'))
+            self.assertNotIn(body['text'], repr(response))
+            self.assertFalse(response.get('transcript'))
+            self.assertTrue(parent.status()['locked'])
+            self.assertEqual(self.service.memory.snapshot('guest')['working'], [])
+        with patch.object(parent, 'legacy_pin', '012345'):
+            parent.change({'action': 'save', 'pin': '012345', 'daily_minutes': 0, 'words': ['积木']})
+            custom = await self.api('POST', 'chat', json={'text': '我看到了积木'})
+            self.assertEqual(custom['risk'], 'custom')
+            self.assertFalse(parent.status()['locked'])
+            text = '有人因为积木欺负我。'
+            await check('chat', {'text': text})
+            parent.change({'action': 'unlock', 'pin': '012345'})
+            await check('voice/chat', {'text': text, **audio})
+
     async def test_profile_routes_validate_and_persist_persona_and_preferences(self):
         initial = await self.api("GET", "profile")
         self.assertEqual(set(initial), {"profile", "persona", "active_user", "face_users", "speakers", "memory"})
@@ -59,9 +79,10 @@ class EmbodiedApiTests(AioHTTPTestCase):
         self.assertEqual(posted["persona"]["id"], 1)
         for key, value in changes.items():
             self.assertEqual(posted["profile"][key], value)
-        patched = await self.api("PATCH", "profile", json={"persona_id": 2, "age_group": "18+"})
+        patched = await self.api("PATCH", "profile", json={"persona_id": 2, "age_group": "18+", "owner_only_voice": False})
         self.assertEqual((patched["persona"]["id"], patched["profile"]["age_group"], patched["profile"]["volume"]),
                          (2, "18+", 35))
+        self.assertIs(patched["profile"]["owner_only_voice"], False)
         for invalid in ({"volume": True}, {"max_reply_chars": 801}, {"persona_id": 4}, {"age_group": []},
                         {"owner_only_voice": 1}, {"configured": "yes"}, {"unexpected": 1},
                         {"custom_persona_note": "手机号是13812345678"}):
@@ -240,7 +261,7 @@ class EmbodiedApiTests(AioHTTPTestCase):
         self.assertTrue({"blocked", "face_id", "model", "tool_calls", "persona", "emotion", "memory",
                          "traces", "angles", "active_user", "bio", "face_users"} <= turn.keys())
         prompt = json.loads(self.service.agent.runner.call_args.args[1])
-        self.assertIn(turn["bio"]["context_summary"], prompt["人设"])
+        self.assertEqual(turn["bio"]["context_summary"], prompt["机体状态"])
         self.assertEqual(prompt["场景"], "study")
 
         self.service.agent.runner = None
@@ -337,11 +358,24 @@ class EmbodiedApiTests(AioHTTPTestCase):
         self.assertFalse((await self.api("GET", "state"))["awaiting_intro"])
 
     async def test_focus_complete_records_clamped_learning_minutes(self):
+        clean = await self.api("GET", "insights")
+        self.assertFalse(clean["is_demo_baseline"])
+        self.assertEqual(clean["total_interactions"], 0)
+        for query in ("demo=typo", "demo=0&include_demo_history=true"):
+            self.assertFalse((await self.api("GET", "insights?" + query))["is_demo_baseline"])
+        for query in ("demo=1", "include_demo_history=true"):
+            preview = await self.api("GET", "insights?" + query)
+            self.assertTrue(preview["is_demo_baseline"])
+            self.assertEqual(preview["demo_days"], 13)
+            self.assertEqual(preview["total_interactions"], 0)
+        self.assertEqual((await self.api("GET", "insights"))["heatmap"], clean["heatmap"])
         done = await self.api("POST", "focus/complete", json={"minutes": 25, "user_id": "kid"})
         self.assertTrue(done["ok"])
         self.assertEqual(done["activity"]["kind"], "learning")
         self.assertEqual(done["activity"]["category"], "专注自律")
         self.assertEqual(done["activity"]["minutes"], 25)
+        self.assertFalse(done["insights"]["is_demo_baseline"])
+        self.assertEqual(done["insights"]["total_interactions"], 1)
         self.assertEqual(done["insights"]["heatmap"][-1]["focus_minutes"], 25)
         low = await self.api("POST", "focus/complete", json={"minutes": 0, "user_id": "kid"})
         high = await self.api("POST", "focus/complete", json={"minutes": 500, "user_id": "kid"})
@@ -408,10 +442,9 @@ class EmbodiedApiTests(AioHTTPTestCase):
                 self.assertNotIn("甲主人", repr(response))
             else:
                 self.assertFalse(response["blocked"])
-                self.assertEqual(response["engine"], "agno")
-                self.service.agent.runner.assert_called_once()
-                self.assertEqual(json.loads(self.service.agent.runner.call_args.args[1])["称呼"], profile["name"])
-                self.assertIn("身份已核验", self.service.agent.runner.call_args.args[0].instructions)
+                self.assertEqual(response["engine"], "verified_identity")
+                self.service.agent.runner.assert_not_called()
+                self.assertEqual(response["reply"], f"我现在正在和{profile['name']}说话。")
 
         spoof = await self.api("POST", "chat", json={**query, "user_id": a, "trusted": True})
         self.assertTrue(spoof["blocked"])
@@ -446,6 +479,30 @@ class EmbodiedApiTests(AioHTTPTestCase):
                          (enrolled["user_id"], "family", 7, True))
         await self.api("POST", "face/enroll", json={"images": [42], "name": "小禾"}, status=400)
 
+    async def test_rename_keeps_face_samples_and_linked_voice_and_matches_the_actual_speaker(self):
+        face = self.service.face.enroll_arrays("小雨", [texture("top")], role="family")
+        other = self.service.face.enroll_arrays("小川", [texture("left")], role="family")
+        voice = synth_voice(250, seconds=3, kind="female")
+        speaker = self.service.voiceprint.enroll("小雨", [voice], role="family")
+        uid = face["user_id"]
+        await self.api("PATCH", "face/users", status=400, json={"user_id": uid, "name": "小川"})
+        renamed = await self.api("PATCH", "face/users", json={"user_id": uid, "name": "小满"})
+        saved = next(item for item in renamed["users"] if item["user_id"] == uid)
+        self.assertEqual((saved["name"], saved["samples"]), ("小满", 1))
+        self.assertEqual(self.service.voiceprint.list_speakers()[0]["speaker_id"], speaker["speaker_id"])
+        self.assertEqual(self.service.voiceprint.list_speakers()[0]["name"], "小满")
+        self.service.active_user_id = other["user_id"]
+        self.service.active_user_name = other["name"]
+        payload = {"text": "你现在在和谁说话？", "audio_b64": base64.b64encode(wav_bytes(voice)).decode()}
+        self.service._recent_faces = (time.monotonic(), (other["user_id"], uid))
+        reply = await self.api("POST", "voice/chat", json=payload)
+        self.assertEqual((reply["active_user"]["user_id"], reply["reply"]), (uid, "我现在正在和小满说话。"))
+        self.service._recent_faces = (time.monotonic(), (other["user_id"],))
+        reply = await self.api("POST", "voice/chat", json=payload)
+        self.assertTrue(reply["blocked"])
+        self.assertNotIn("小满", reply["reply"])
+        self.assertNotIn("小川", reply["reply"])
+
     async def test_five_second_voice_role_can_answer_own_question_but_not_open_study_gate(self):
         owner = synth_voice(125, seconds=5)
         family = synth_voice(250, seconds=5, kind="female")
@@ -470,6 +527,49 @@ class EmbodiedApiTests(AioHTTPTestCase):
         denied = await self.api("POST", "voice/chat", json={"scene": "study", "text": "我叫什么名字", **payload(family)})
         self.assertFalse(denied["allowed"])
         self.assertTrue(denied["speaker"]["is_family"])
+
+    async def test_weather_grounding_for_chat_and_live_instructions(self):
+        runner = self.service.agent.runner = Mock(return_value="你好呀，想听个小故事吗？")
+
+        async def instructions():
+            turn = await self.api("POST", "chat", json={"text": "你好"})
+            self.assertEqual(turn["engine"], "agno")
+            agent, prompt = runner.call_args.args
+            return json.loads(prompt)["机体状态"], (agent.instructions, self.service.build_live_instructions())
+
+        state, prompts = await instructions()
+        self.assertIn("暂无可用实况", state)
+        self.assertNotIn("多云", state)
+        for prompt in prompts:
+            self.assertIn("天气未知时用不涉及天气的问候", prompt)
+
+        payload = {"current": {"temperature_2m": 20, "apparent_temperature": 19,
+                               "relative_humidity_2m": 60, "weather_code": 3},
+                   "daily": {"time": ["2026-12-03", "2026-12-04"], "weather_code": [3, 0],
+                             "temperature_2m_min": [13, 15], "temperature_2m_max": [20, 22]}}
+        with patch.object(self.service.bio, "_fetcher", return_value=payload), \
+                patch.object(self.service, "_bio_event", side_effect=AssertionError("后台刷新不应触发照料提醒")):
+            refreshed = await self.api("POST", "bio/weather", json={
+                "lat": 30, "lon": 114, "city": "当地", "background": True,
+            })
+        self.assertIsNone(refreshed["event"])
+        state, prompts = await instructions()
+        self.assertIn("当地天气（实况）阴，20°C", state)
+        self.assertIn("明天晴", state)
+        for prompt in prompts:
+            self.assertIn(state, prompt)
+            self.assertIn("阴天不要说阳光明媚或阳光暖和", prompt)
+
+        self.service.bio.weather["updated_at"] = "2000-01-01T00:00:00+08:00"
+        state, _ = await instructions()
+        self.assertIn("暂无可用实况", state)
+        self.assertNotIn("明天晴", state)
+
+        await self.api("POST", "bio/weather", json={"simulate": {"temp_c": 19, "condition": "小雨"}})
+        state, prompts = await instructions()
+        self.assertIn("天气（演示）小雨", state)
+        for prompt in prompts:
+            self.assertIn("演示天气仅用于模拟场景", prompt)
 
     async def test_battery_weather_proactive_and_posture(self):
         state = await self.api("GET", "state")

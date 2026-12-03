@@ -28,6 +28,7 @@ snapshots/
 output/*.db
 output/*.db-shm
 output/*.db-wal
+output/child-hints/
 
 # Mouth frames and flashing headers are build outputs. The ordinary expression
 # JPEGs also ship as the offline digital twin's screen assets.

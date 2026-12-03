@@ -177,11 +177,11 @@ test('低电、冷热天气、专注和文创人格各自挑对应想法，连�
 test('番茄钟可以开始、暂停、复位，并在走完后只完成一次', (t) => {
     t.mock.timers.enable({apis: ['setInterval']});
     const ticks = [];
-    let completed = 0;
+    const completed = [];
     const timer = createFocusTimer({
         onTick: frame => ticks.push(frame.remainingSec),
         onComplete: frame => {
-            completed += 1;
+            completed.push(frame.demo);
             assert.equal(frame.running, false);
             assert.equal(frame.remainingSec, 0);
         }
@@ -189,7 +189,7 @@ test('番茄钟可以开始、暂停、复位，并在走完后只完成一次',
 
     const standard = timer.start(25);
     assert.deepEqual(standard, {
-        running: true, remainingSec: 1500, totalSec: 1500, label: '标准 25 分钟'
+        running: true, remainingSec: 1500, totalSec: 1500, demo: false, label: '标准 25 分钟'
     });
     t.mock.timers.tick(5000);
     assert.deepEqual(ticks, [1499, 1498, 1497, 1496, 1495]);
@@ -207,19 +207,22 @@ test('番茄钟可以开始、暂停、复位，并在走完后只完成一次',
 
     const demo = timer.start(1);
     assert.deepEqual(demo, {
-        running: true, remainingSec: 60, totalSec: 60, label: '演示 1 分钟'
+        running: true, remainingSec: 60, totalSec: 60, demo: true, label: '演示 1 分钟'
     });
     t.mock.timers.tick(59000);
     assert.equal(timer.snapshot().remainingSec, 1);
-    assert.equal(completed, 0);
+    assert.deepEqual(completed, []);
     t.mock.timers.tick(1000);
-    assert.equal(completed, 1);
+    assert.deepEqual(completed, [true]);
     assert.deepEqual(timer.snapshot(), {
-        running: false, remainingSec: 0, totalSec: 60, label: '演示 1 分钟'
+        running: false, remainingSec: 0, totalSec: 60, demo: true, label: '演示 1 分钟'
     });
     t.mock.timers.tick(5000);
-    assert.equal(completed, 1);
+    assert.deepEqual(completed, [true]);
     assert.equal(ticks.at(-1), 0);
+    timer.start(25);
+    t.mock.timers.tick(1500000);
+    assert.deepEqual(completed, [true, false]);
 });
 
 test('没有 AudioContext 时声景预设和压低都不抛错', () => {

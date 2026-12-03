@@ -89,7 +89,7 @@ def get_persona(key):
 class ArucoPersonaEngine:
     """Detect DICT_4X4_50 markers and debounce a switch onto a known persona."""
 
-    def __init__(self, confirm_frames=2, cooldown_s=1.2):
+    def __init__(self, confirm_frames=2, cooldown_s=1.2, *, refine_corners=False):
         if confirm_frames < 1:
             raise ValueError("confirm_frames must be >= 1")
         if cooldown_s < 0:
@@ -97,7 +97,10 @@ class ArucoPersonaEngine:
         self.confirm_frames = int(confirm_frames)
         self.cooldown_s = float(cooldown_s)
         dictionary = cv2.aruco.getPredefinedDictionary(DICTIONARY_ID)
-        self._detector = cv2.aruco.ArucoDetector(dictionary, cv2.aruco.DetectorParameters())
+        parameters = cv2.aruco.DetectorParameters()
+        if refine_corners:
+            parameters.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
+        self._detector = cv2.aruco.ArucoDetector(dictionary, parameters)
         self.active_id = 0
         self._streak_id = None
         self._streak = 0
@@ -125,8 +128,12 @@ class ArucoPersonaEngine:
 
     def detect_bgr(self, bgr_img, now=None):
         now = self._clock(now)
+        return self._observe(self.find_markers(bgr_img), now)
+
+    def find_markers(self, bgr_img):
+        """Locate marker geometry without changing the currently selected persona."""
         if bgr_img is None or np.size(bgr_img) == 0:
-            return self._observe([], now)
+            return []
         image = bgr_img
         if image.ndim == 2:
             image = cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
@@ -152,7 +159,7 @@ class ArucoPersonaEngine:
                     "_area": (max(xs) - min(xs)) * (max(ys) - min(ys)),
                 })
         markers.sort(key=lambda item: item["id"])
-        return self._observe(markers, now)
+        return markers
 
     def _observe(self, markers, now):
         switched = False

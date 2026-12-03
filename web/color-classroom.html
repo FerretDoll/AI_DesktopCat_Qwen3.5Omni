@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>观察物品 · 知途慧伴</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/static/color-classroom.css">
+  <script type="module" src="/static/color-classroom.js"></script>
+</head>
+<body>
+  <main>
+    <header>
+      <a href="/embodied?tab=vision">返回视觉感知</a>
+      <a href="/embodied?tab=growth">成长与家长</a>
+    </header>
+    <div class="introduction">
+      <h1>观察物品</h1>
+      <p id="classLearner" class="muted"></p>
+    </div>
+    <section aria-label="实物辨色课堂">
+      <div class="controls">
+        <label>课堂设备 <select id="classMode"><option value="laptop">本机摄像头与麦克风</option><option value="robot">USB 机器人</option></select></label>
+        <button class="primary" id="classStart">开始观察</button>
+        <button id="classEnd" hidden>结束课堂</button>
+      </div>
+      <div id="classRobot" class="controls" hidden>
+        <label>机器人串口 <select id="classPort"></select></label>
+        <button id="classPorts">刷新串口</button>
+        <button class="primary" id="classConnect">连接机器人</button>
+      </div>
+      <p id="classError" role="status"></p>
+      <div id="classPractice" hidden>
+        <div class="instruction">
+          <p id="classPrompt" aria-live="polite"></p>
+          <button id="classReplay" hidden>听提示</button>
+        </div>
+        <div id="classObserve" hidden>
+          <p id="classCameraGuide" class="muted">把物品的有色部分放进取景框。</p>
+          <div class="camera-frame" id="classPreview" hidden>
+            <video id="classVideo" autoplay playsinline muted aria-label="本机取景"></video><span aria-hidden="true"></span>
+          </div>
+          <div class="controls">
+            <button id="classCamera">开启摄像头</button>
+            <button class="primary" id="classCapture" hidden>识别颜色</button>
+          </div>
+          <details id="classCard">
+            <summary>由陪练者选择色卡</summary>
+            <div class="colors" id="classCardButtons"></div>
+          </details>
+        </div>
+        <div id="classAnswer" hidden>
+          <div class="colors" id="classChoices" aria-label="颜色选项"></div>
+          <button id="classVoice" hidden>用麦克风作答</button>
+          <p id="classVoiceHint" class="muted" hidden>离线语音未就绪，可以使用选项作答。</p>
+        </div>
+        <div id="classComplete" hidden>
+          <p id="classResult"></p>
+          <p id="classRecommendation" class="muted"></p>
+          <button class="primary" id="classNext">观察下一件物品</button>
+        </div>
+        <p id="classNotice" class="muted" aria-live="polite"></p>
+        <div class="controls">
+          <button id="classPause">暂停练习</button>
+          <button class="primary" id="classResume" hidden>恢复练习</button>
+        </div>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

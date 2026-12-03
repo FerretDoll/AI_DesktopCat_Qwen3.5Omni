@@ -1,0 +1,4 @@
+page { background: #f4f3eb; color: #233831; font-size: 30rpx; }
+button { margin: 0; background: #205c4c; color: #fff; font-size: 30rpx; }
+button[disabled] { opacity: .55; }
+button.quiet { color: #205c4c; background: #edf4ee; }

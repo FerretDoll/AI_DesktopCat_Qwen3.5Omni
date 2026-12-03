@@ -1,4 +1,10 @@
 aiohttp>=3.9,<4
+agno[openai]>=3.2,<4
+httpx>=0.28.1,<1
+numpy>=1.26,<3
+opencv-contrib-python>=4.13,<6
 pyserial>=3.5,<4
 Pillow>=10,<13
 python-dotenv>=1,<2
+reportlab>=4.4.10,<5
+-r requirements-storage.txt

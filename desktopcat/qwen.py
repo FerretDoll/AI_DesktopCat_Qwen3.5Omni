@@ -17,7 +17,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import aiohttp
 import numpy as np
 from aiohttp import web
-from . import ai_settings, safety
+from . import ai_settings, facts, safety
 from .synthesis import CHILD_MODEL, CHILD_STYLE, CHILD_VOICES, PREVIEW_TEXT, synthesis_settings, synthesize
 from upload_facial_expression.integrated.server.spoken_text import VOICE_STYLE, ReplyCaptions, spoken_text
 
@@ -31,9 +31,16 @@ OLD_HOSTS = ai_settings.PUBLIC_HOSTS
 BEIJING_SUFFIX = ai_settings.BEIJING_SUFFIX
 REALTIME_PATH = ai_settings.REALTIME_PATH
 INPUT_RATE = 16000
+VOICE_FRAME_SAMPLES = INPUT_RATE // 50
+VOICE_FRAME_BYTES = VOICE_FRAME_SAMPLES * 2
+VOICE_WINDOW = np.sqrt(np.hanning(VOICE_FRAME_SAMPLES + 1)[:-1])
+MIN_LOCAL_VOICE_BYTES = round(INPUT_RATE * 2 * 0.14)
+MIN_NOISE_FRAMES = 8
 OUTPUT_RATE = 24000
 MAX_PCM_MESSAGE = 64 * 1024
 MAX_JPEG_ENCODED = 256 * 1024
+
+
 CONFIG_KEYS = (
     'DASHSCOPE_API_KEY',
     'DASHSCOPE_WORKSPACE_ID',
@@ -48,6 +55,26 @@ CONFIG_KEYS = (
 )
 WORKSPACE_ID = ai_settings.SPACE_ID
 SAMPLE_VOICES = {'Tina', 'Momo', 'Raymond', 'Cici', 'longanlingxin', *CHILD_VOICES}
+
+
+def _denoise_live_pcm(pcm, noise_power):
+    if noise_power is None or not pcm:
+        return pcm
+    samples = np.frombuffer(pcm, dtype='<i2').astype(np.float32)
+    hop = VOICE_FRAME_SAMPLES // 2
+    padded = np.pad(samples, (hop, hop + (-samples.size % hop)))
+    frames = np.lib.stride_tricks.sliding_window_view(padded, VOICE_FRAME_SAMPLES)[::hop]
+    spectrum = np.fft.rfft(frames * VOICE_WINDOW, axis=1)
+    power = np.abs(spectrum) ** 2
+    gain = np.maximum(0.08, 1.0 - 2.5 * noise_power / np.maximum(power, 1.0))
+    filtered_frames = np.fft.irfft(spectrum * gain, n=VOICE_FRAME_SAMPLES, axis=1) * VOICE_WINDOW
+    # Overlap two 10 ms phases so both sides of each frame retain a smooth edge.
+    output = np.zeros_like(padded)
+    for phase in range(2):
+        tiles = filtered_frames[phase::2].ravel()
+        start = phase * hop
+        output[start:start + tiles.size] += tiles
+    return np.rint(output[hop:hop + samples.size]).clip(-32768, 32767).astype('<i2').tobytes()
 
 
 def video_voices(settings):
@@ -619,13 +646,22 @@ class VideoDuplexBridge(DuplexBridge):
         self.owner_only = None
         self.share_camera = False
         self.identifications = set()
+        self.policy_checked_at = float('-inf')
         self.privacy_preflight = False
+        self.report_mic_activity = False
         self.reviewed_turns = deque(maxlen=32)
         self.local_audio = bytearray()
         self.local_quiet = 0
+        self.local_voice_bytes = 0
+        self.local_preroll = deque(maxlen=8)
+        self.local_noise_frames = deque(maxlen=40)
+        self.local_noise_power = None
+        self._last_unclear_notice = float('-inf')
         self.local_discard = False
         self.local_peak_rms = 0.0
-        self._local_prechecked = False
+        self._local_preview_at = 0
+        self._local_turn_epoch = 0
+        self._local_activity_at = float('-inf')
         self._last_voice_block_announce = float('-inf')
         self.noise_floor = 0.0
         self.noise_frames = deque(maxlen=50)
@@ -639,6 +675,7 @@ class VideoDuplexBridge(DuplexBridge):
         self.mic_enabled = False
         self.received_audio = False
         self.speech_item = ''
+        self.cloud_speech_started = asyncio.Event()
         self.pending_image = None
         self.frame_time = self.sent_at = float('-inf')
         self.child_response = ''
@@ -687,7 +724,17 @@ class VideoDuplexBridge(DuplexBridge):
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
 
+    async def _interrupt_blocked_playback(self, response, text):
+        if self.embodied_service and (block := self.embodied_service.playback_block(text)):
+            await self.emit({'type': 'playback.interrupt', 'response_id': response, 'message': block['reply']})
+            return True
+        return False
+
     async def narrate(self, response, voice, text):
+        done = {'type': 'response.done', 'response_id': response}
+        if await self._interrupt_blocked_playback(response, text):
+            await self.emit(done)
+            return
         try:
             async with asyncio.timeout(30):
                 if voice in CHILD_VOICES:
@@ -695,11 +742,13 @@ class VideoDuplexBridge(DuplexBridge):
                 else:
                     pcm = await _omni_pcm(self.http, replace(self.settings, voice=voice), text)
             for offset in range(0, len(pcm), 32_000):
+                if await self._interrupt_blocked_playback(response, text):
+                    break
                 await self.emit({'type': 'response.audio.delta', 'response_id': response,
                                  'delta': base64.b64encode(pcm[offset:offset + 32_000]).decode('ascii')})
         except (aiohttp.ClientError, ValueError, RuntimeError, TimeoutError, UserError):
             await self.emit({'type': 'voice.notice', 'message': '配音暂时未能播放，回复已显示在字幕中。'})
-        await self.emit({'type': 'response.done', 'response_id': response})
+        await self.emit(done)
 
     async def close(self):
         self.pending_image = None
@@ -720,6 +769,10 @@ class VideoDuplexBridge(DuplexBridge):
 
     def check_start(self, data):
         super().check_start(data)
+        if self.embodied_service:
+            guard = self.embodied_service.policy_block(active=True)
+            if guard:
+                raise UserError(guard['reply'])
         if not isinstance(data.get('share_camera'), bool):
             raise UserError('请选择是否共享摄像头画面。')
         if self.phase == 'closed':
@@ -728,6 +781,7 @@ class VideoDuplexBridge(DuplexBridge):
             if not isinstance(data.get('privacy_preflight', False), bool):
                 raise UserError('本地隐私预审状态无效')
             self.privacy_preflight = bool(self.embodied_service and data.get('privacy_preflight'))
+            self.report_mic_activity = data.get('report_mic_activity') is True
             if 'owner_only' in data:
                 if not isinstance(data['owner_only'], bool):
                     raise UserError('只听主人状态无效')
@@ -786,6 +840,10 @@ class VideoDuplexBridge(DuplexBridge):
         if not isinstance(enabled, bool):
             raise UserError('麦克风状态无效')
         self.mic_enabled = enabled
+        if enabled:
+            self.noise_floor = 0.0
+            self.noise_frames.clear()
+            self.local_noise_frames.clear()
         if not enabled:
             self._reset_barge_in()
             if self.privacy_preflight:
@@ -846,6 +904,14 @@ class VideoDuplexBridge(DuplexBridge):
                 await self.refresh_context()
                 await self.emit({'type': 'camera.changed', 'enabled': self.share_camera})
             elif self.mic_enabled:
+                now = asyncio.get_running_loop().time()
+                if self.embodied_service and now - self.policy_checked_at >= 1:
+                    self.policy_checked_at = now
+                    guard = self.embodied_service.policy_block(active=True)
+                    if guard:
+                        await self.set_microphone(False)
+                        await self.emit({'type': 'voice.notice', 'message': guard['reply']})
+                        return
                 if kind == 'audio.append':
                     await self._append_audio(data)
                 elif self.share_camera:
@@ -864,8 +930,10 @@ class VideoDuplexBridge(DuplexBridge):
             await self.stop_narration()
             self.child_response = self.reply_text = ''
             self.speech_item = event.get('item_id') or ''
+            self.cloud_speech_started.set()
         elif kind == 'input_audio_buffer.speech_stopped':
             self.speech_item = ''
+            self.cloud_speech_started.clear()
         elif kind == 'response.created':
             await self.stop_narration()
             self.child_voice = self.settings.voice
@@ -917,10 +985,18 @@ class VideoDuplexBridge(DuplexBridge):
             update = self.embodied_service.record_live_turn(turn.transcript, reply, scene=turn.scene,
                                                             user_id=turn.user_id, speaker=turn.speaker)
             await self.emit({'type': 'embodied.update', 'item_id': turn.item, 'response_id': turn.response, **update})
+            if update.get('blocked'):
+                turn.audio.clear()
+                await self.emit({'type': 'response.done', 'response_id': turn.response})
+                await self._refusal(update['reply'])
+                return
+            reviewed = update.get('reply', reply)
+            turn.needs_redub |= reviewed != reply
+            reply = reviewed
             await self.refresh_context()
-            if not turn.interrupted:
-                if turn.caption_pending:
-                    await self.emit({'type': turn.caption_pending, 'response_id': turn.response,
+            if not turn.interrupted and not await self._interrupt_blocked_playback(turn.response, reply):
+                if reply:
+                    await self.emit({'type': turn.caption_pending or 'response.text.done', 'response_id': turn.response,
                                      'text': reply, 'transcript': reply})
                 if turn.voice in CHILD_VOICES or turn.needs_redub:
                     await self.stop_narration()
@@ -930,7 +1006,7 @@ class VideoDuplexBridge(DuplexBridge):
                         return
                     turn.audio.clear()
                 for start in range(0, len(turn.audio), 32_000):
-                    if turn.interrupted:
+                    if turn.interrupted or await self._interrupt_blocked_playback(turn.response, reply):
                         break
                     chunk = turn.audio[start:start + 32_000]
                     await self.emit({'type': 'response.audio.delta', 'response_id': turn.response,
@@ -973,8 +1049,9 @@ class VideoDuplexBridge(DuplexBridge):
                       'conversation.item.input_audio_transcription.failed'):
             await self._live_transcript(event, item)
             return True
-        elif kind.startswith('response.') and response:
-            await self._live_response(event, kind, response)
+        elif kind.startswith('response.'):
+            if response:
+                await self._live_response(event, kind, response)
             return True
         return False
 
@@ -1045,6 +1122,8 @@ class VideoDuplexBridge(DuplexBridge):
                 return
             final = ''.join(part.get('transcript') or part.get('text') or ''
                             for message in result.get('output', []) for part in message.get('content', []))
+            if final and turn.reply and final != turn.reply:
+                turn.needs_redub = True
             turn.reply = final or turn.reply
             turn.needs_redub |= '喵' in turn.reply
             turn.done = True
@@ -1064,15 +1143,16 @@ class VideoDuplexBridge(DuplexBridge):
         if kind in ('response.text.delta', 'response.audio_transcript.delta'):
             turn.reply += event.get('delta', '')
         elif kind in ('response.text.done', 'response.audio_transcript.done'):
-            turn.reply = event.get('transcript') or event.get('text') or turn.reply
+            complete = event.get('transcript') or event.get('text') or turn.reply
+            if turn.reply and complete != turn.reply:
+                turn.needs_redub = True
+            turn.reply = complete
         turn.needs_redub |= '喵' in turn.reply
-        if not turn.transcript:
-            if kind.startswith('response.text'):
-                turn.caption_pending = 'response.text.done'
-            elif kind.startswith('response.audio_transcript'):
-                turn.caption_pending = 'response.audio_transcript.done'
-            return
-        await super()._on_stream(event)
+        # Hold captions with audio until the complete utterance passes review.
+        if kind.startswith('response.text'):
+            turn.caption_pending = 'response.text.done'
+        elif kind.startswith('response.audio_transcript'):
+            turn.caption_pending = 'response.audio_transcript.done'
 
     def owner_gate_enabled(self):
         enforce = (self.scene == 'study') if self.owner_only is None else self.owner_only
@@ -1106,10 +1186,14 @@ class VideoDuplexBridge(DuplexBridge):
 
     def _reset_local_audio(self):
         self.local_audio.clear()
+        self.local_preroll.clear()
+        self.local_noise_power = None
         self.local_quiet = 0
+        self.local_voice_bytes = 0
         self.local_discard = False
         self.local_peak_rms = 0.0
-        self._local_prechecked = False
+        self._local_preview_at = 0
+        self._local_turn_epoch += 1
 
     def _clear_barge_candidate(self):
         self.barge_audio.clear()
@@ -1126,6 +1210,32 @@ class VideoDuplexBridge(DuplexBridge):
             return 0.0
         centered = samples - float(np.mean(samples))
         return float(np.sqrt(np.mean(centered * centered)))
+
+    @staticmethod
+    def _frame_power(samples):
+        return np.abs(np.fft.rfft((samples - samples.mean()) * VOICE_WINDOW)) ** 2
+
+    @classmethod
+    def _speech_spectrum(cls, samples):
+        # A broad, flat spectrum is typical of air noise and sharp impacts.
+        # Use it alongside the adaptive floor and keep short gaps within speech.
+        if samples.size != VOICE_FRAME_SAMPLES:
+            return False
+        return cls._speech_band(cls._frame_power(samples))
+
+    @staticmethod
+    def _speech_band(power):
+        power = np.maximum(power[2:80], 1e-9)
+        return float(np.exp(np.log(power).mean()) / power.mean()) < 0.40
+
+    def _begin_local_turn(self, *, preroll=True):
+        if len(self.local_noise_frames) >= MIN_NOISE_FRAMES:
+            noise_power = np.median(self.local_noise_frames, axis=0) / np.log(2.0)
+            if np.any(noise_power):
+                self.local_noise_power = noise_power
+        if preroll:
+            self.local_audio.extend(b''.join(self.local_preroll))
+        self.local_preroll.clear()
 
     async def _interrupt_playback(self):
         response, self.active_response = self.active_response, ''
@@ -1151,7 +1261,7 @@ class VideoDuplexBridge(DuplexBridge):
             self._reset_barge_in()
             return onset + pcm
 
-        window = INPUT_RATE * 2 // 50
+        window = VOICE_FRAME_BYTES
         reference = data.get('ref_rms')
         reference = reference * 32768 if type(reference) in (int, float) and 0 <= reference <= 1 else 0
         if robot and browser_playing:
@@ -1175,7 +1285,8 @@ class VideoDuplexBridge(DuplexBridge):
             if self.barge_latched and not robot_echo:
                 outgoing.extend(pcm[start:])
                 break
-            rms = self._centered_rms(np.frombuffer(frame, dtype='<i2').astype(np.float32))
+            samples = np.frombuffer(frame, dtype='<i2').astype(np.float32)
+            rms = self._centered_rms(samples)
             if robot_echo:
                 # Conditioned PDM and speaker PCM use different gains. Follow
                 # the measured room envelope and learn their coupling only
@@ -1196,7 +1307,7 @@ class VideoDuplexBridge(DuplexBridge):
                                              * (.21 if ratio > self.echo_gain else .016))
             else:
                 threshold = max(260 if require_owner else 170, self.noise_floor * (3.0 if require_owner else 2.5))
-            if rms < threshold:
+            if rms < threshold or (self.privacy_preflight and not self._speech_spectrum(samples)):
                 # A short syllable boundary is not the end of double talk.
                 # Keep its timing but never add an echo-only frame.
                 self.barge_gap += len(frame)
@@ -1217,7 +1328,7 @@ class VideoDuplexBridge(DuplexBridge):
                 result = await asyncio.to_thread(
                     self.embodied_service.verify_live_audio,
                     bytes(self.barge_audio[-window * 28:]),
-                    scene=self.scene, owner_only=True, sample_rate=INPUT_RATE, threshold=0.60,
+                    scene=self.scene, owner_only=True, sample_rate=INPUT_RATE,
                 )
                 if not result.get('recognized') or not result.get('is_owner') or not result.get('allowed'):
                     self.barge_retry_at = self.barge_run + window * 8
@@ -1225,19 +1336,27 @@ class VideoDuplexBridge(DuplexBridge):
             self.barge_latched = True
             if self.privacy_preflight:
                 if not self.local_discard:
+                    if not self.local_audio:
+                        self._begin_local_turn(preroll=False)
                     self.local_audio.extend(self.barge_audio)
                     self.local_quiet = 0
+                    self.local_voice_bytes += self.barge_run
             else:
                 outgoing.extend(self.barge_audio)
             self._clear_barge_candidate()
             await self._interrupt_playback()
         return bytes(outgoing)
 
-    async def _precheck_local_speaker(self, pcm, scene, owner_only):
+    async def _precheck_local_speaker(self, pcm, scene, owner_only, noise_power, epoch):
+        pcm = await asyncio.to_thread(_denoise_live_pcm, pcm, noise_power)
         result = await asyncio.to_thread(self.embodied_service.verify_live_audio, pcm,
                                          scene=scene, owner_only=owner_only, sample_rate=INPUT_RATE)
-        if self.scene == scene and self.owner_only == owner_only and not self._closing and result.get('recognized'):
-            await self.emit({'type': 'voiceprint.identified', 'speaker': result, 'preview': True})
+        if self.scene == scene and self.owner_only == owner_only and not self._closing and epoch == self._local_turn_epoch:
+            if self.report_mic_activity and self.owner_gate_enabled():
+                matched = bool(result.get('recognized') and result.get('is_owner') and result.get('allowed'))
+                await self.emit({'type': 'microphone.owner', 'matched': matched})
+            if result.get('recognized'):
+                await self.emit({'type': 'voiceprint.identified', 'speaker': result, 'preview': True})
 
     def _consume_block_announcement(self):
         now = asyncio.get_running_loop().time()
@@ -1251,7 +1370,16 @@ class VideoDuplexBridge(DuplexBridge):
         # ESP32 PDM bias never traps VAD in "voiced" mode, and adapt across all
         # span ranges (no dead-zone between 1.25 and 1.8 on laptop room noise).
         rms = self._centered_rms(samples)
-        self.noise_frames.append(rms)
+        power = self._frame_power(samples) if samples.size == VOICE_FRAME_SAMPLES and rms >= 105 else None
+        speech_shaped = power is not None and self._speech_band(power)
+        if not self.local_audio or not speech_shaped:
+            self.noise_frames.append(rms)
+        if not self.local_audio and not speech_shaped and samples.size == VOICE_FRAME_SAMPLES:
+            if power is not None:
+                self.local_noise_frames.append(power)
+            elif self.local_noise_frames:
+                # Quiet frames age out a previous room-noise estimate.
+                self.local_noise_frames.append(np.zeros_like(self.local_noise_frames[-1]))
         floor = self.noise_floor
         if rms < floor:
             floor += (rms - floor) * 0.55
@@ -1264,10 +1392,11 @@ class VideoDuplexBridge(DuplexBridge):
             else:
                 floor += (low - floor) * (0.4 if low < floor else 0.16)
         self.noise_floor = max(0.0, floor)
-        threshold = max(105.0, self.noise_floor * 2.5)
+        noise_ready = len(self.local_noise_frames) >= MIN_NOISE_FRAMES
+        threshold = max(105.0, self.noise_floor * (1.30 if noise_ready else 2.5))
         if self.local_audio and self.local_peak_rms > 400.0:
             threshold = max(threshold, min(260.0, self.local_peak_rms * 0.14))
-        voiced = rms >= threshold
+        voiced = rms >= threshold and speech_shaped
         if voiced:
             self.local_peak_rms = max(self.local_peak_rms, rms)
         return voiced
@@ -1275,19 +1404,34 @@ class VideoDuplexBridge(DuplexBridge):
     async def _append_local_audio(self, pcm):
         # Hold each complete clip here. Cloud VAD receives reviewed public
         # turns only, so these can still include video/camera input.
-        window = INPUT_RATE * 2 // 50
+        window = VOICE_FRAME_BYTES
+        owner_meter = self.report_mic_activity and self.owner_gate_enabled()
         for start in range(0, len(pcm), window):
             frame = pcm[start:start + window]
             samples = np.frombuffer(frame, dtype='<i2').astype(np.float32)
             voiced = self._local_voiced(samples)
+            if not self.local_audio and not self.local_discard:
+                if not voiced:
+                    self.local_preroll.append(frame)
+                    continue
+                self._begin_local_turn()
             self.local_quiet = 0 if voiced else self.local_quiet + len(frame)
             if not self.local_discard and (voiced or self.local_audio):
                 self.local_audio.extend(frame)
-            if (not self._local_prechecked and not self.local_discard
-                    and len(self.local_audio) >= int(INPUT_RATE * 2 * .55)):
-                self._local_prechecked = True
+                if voiced:
+                    self.local_voice_bytes += len(frame)
+                    if self.report_mic_activity and self.local_voice_bytes >= MIN_LOCAL_VOICE_BYTES:
+                        now = asyncio.get_running_loop().time()
+                        if now - self._local_activity_at >= .75:
+                            self._local_activity_at = now
+                            await self.emit({'type': 'microphone.activity'})
+            repeat_meter = owner_meter and len(self.local_audio) - self._local_preview_at >= INPUT_RATE * 2 * .72
+            if (not self.local_discard and self.local_voice_bytes >= int(INPUT_RATE * 2 * .55)
+                    and (not self._local_preview_at or (voiced and repeat_meter))):
+                self._local_preview_at = len(self.local_audio)
                 task = asyncio.create_task(
-                    self._precheck_local_speaker(bytes(self.local_audio), self.scene, self.owner_only)
+                    self._precheck_local_speaker(bytes(self.local_audio[-INPUT_RATE * 2:]), self.scene,
+                                                 self.owner_only, self.local_noise_power, self._local_turn_epoch)
                 )
                 self.identifications.add(task)
                 task.add_done_callback(self.identifications.discard)
@@ -1295,18 +1439,34 @@ class VideoDuplexBridge(DuplexBridge):
                 self.local_audio.clear()
                 self.local_discard = True
                 await self.emit({'type': 'voice.notice', 'message': '这一句有点长，请分成几句再说。'})
-            if self.local_quiet >= INPUT_RATE * 2 * .42:
+            endpoint = .60 if self.local_noise_power is not None and self.noise_floor >= 400 else .42
+            if self.local_quiet >= INPUT_RATE * 2 * endpoint:
                 await self._finish_local_audio()
                 self._reset_local_audio()
 
     async def _finish_local_audio(self):
         if not self.local_audio:
             return
-        pcm = bytes(self.local_audio)
+        tail = max(0, self.local_quiet - INPUT_RATE * 2 // 10)
+        raw = bytes(self.local_audio[:len(self.local_audio) - tail])
         self.local_audio.clear()
+        if self.local_voice_bytes < MIN_LOCAL_VOICE_BYTES:
+            self.pending_image = None
+            return
         service, scene = self.embodied_service, self.scene
-        speaker = await asyncio.to_thread(service.verify_live_audio, pcm, scene=scene,
-                                          owner_only=self.owner_only, sample_rate=INPUT_RATE)
+        pcm = await asyncio.to_thread(_denoise_live_pcm, raw, self.local_noise_power)
+        isolated = await asyncio.to_thread(service.separate_owner_audio, raw) if self.owner_gate_enabled() else None
+        if isolated is not None:
+            pcm, speaker = isolated
+        else:
+            speaker = await asyncio.to_thread(service.verify_live_audio, pcm, scene=scene,
+                                              owner_only=self.owner_only, sample_rate=INPUT_RATE, check_segments=True)
+        if (isolated is None and pcm is not raw and speaker.get('allowed') is False and not speaker.get('recognized')
+                and speaker.get('reason') in {'non_owner_in_study_mode', 'insufficient_speech'}):
+            original = await asyncio.to_thread(service.verify_live_audio, raw, scene=scene,
+                                               owner_only=self.owner_only, sample_rate=INPUT_RATE, check_segments=True)
+            if original.get('allowed'):
+                speaker = original
         if speaker.get('allowed') is False and self.owner_gate_enabled():
             self.pending_image = None
             service.mcp.record_voice_block()
@@ -1316,26 +1476,36 @@ class VideoDuplexBridge(DuplexBridge):
             return
         try:
             text = await asyncio.to_thread(service.recognize_live_audio, pcm)
+            if not text and isolated is None and pcm is not raw:
+                text = await asyncio.to_thread(service.recognize_live_audio, raw)
+                if text:
+                    pcm = raw
         except ValueError:
             self.pending_image = None
             await self.emit({'type': 'voice.notice', 'message': '本地语音暂时无法转录，请试试文字对话。'})
             return
-        if not text or self._closing:
+        if self._closing:
+            return
+        if not text:
+            now = asyncio.get_running_loop().time()
+            if now - self._last_unclear_notice >= 2.0:
+                self._last_unclear_notice = now
+                await self.emit({'type': 'voice.notice', 'message': '刚才没听清，请再说一遍。'})
             return
         await self.emit({'type': 'voiceprint.identified', 'speaker': speaker})
         uid, _, role = service._chat_identity(speaker=speaker)
-        if safety.safety_redirect(text, trusted=role != 'guest'):
+        identity_question = safety.identity_inquiry(text)
+        if not identity_question and (service.policy_block(text) or safety.safety_redirect(text, trusted=role != 'guest')):
             self.pending_image = None
             update = await asyncio.to_thread(service.dispatch_live_user_intent, text, scene=scene, speaker=speaker)
             if update['blocked']:
                 await self.emit({'type': 'embodied.update', **update})
                 await self._refusal(update['reply'])
             return
-        if safety.private_inquiry(text):
+        if identity_question or safety.private_inquiry(text) or facts.answer(text):
             self.pending_image = None
-            # The persistent Omni session stays anonymous even when family
-            # members use the scoped text agent for personal questions.
-            task = asyncio.create_task(self._answer_private_turn(text, scene, speaker))
+            # Personal and deterministically verified questions use the scoped agent without forwarding microphone audio.
+            task = asyncio.create_task(self._answer_local_turn(text, scene, speaker))
             self.identifications.add(task)
             task.add_done_callback(self.identifications.discard)
             return
@@ -1354,24 +1524,32 @@ class VideoDuplexBridge(DuplexBridge):
                 await self.refresh_context()
                 return
         self.reviewed_turns.append((speaker, text, scene, uid))
-        for start in range(0, len(pcm), MAX_PCM_MESSAGE):
-            await self._forward_audio(pcm[start:start + MAX_PCM_MESSAGE])
         now = asyncio.get_running_loop().time()
+        onset = 0
         if self.share_camera and self.pending_image and now - self.frame_time < 5.0:
-            # Give server VAD a brief window to open the speech item after receiving
-            # the speech PCM, then attach the latest camera frame before the trailing silence.
-            deadline = now + 0.22
-            while not self.speech_item and not self._closing and asyncio.get_running_loop().time() < deadline:
-                await asyncio.sleep(0.02)
+            # Cloud VAD must open the turn before it will associate the frame with this speech.
             frame, self.pending_image = self.pending_image, None
+            onset = min(INPUT_RATE, len(pcm) // 4 * 2)
+            await self._forward_audio(pcm[:onset])
+            try:
+                await asyncio.wait_for(self.cloud_speech_started.wait(), timeout=1.5)
+            except TimeoutError:
+                pass  # Resume the audio promptly if the short onset did not trigger VAD.
             self.sent_at = asyncio.get_running_loop().time()
             await self._send({'type': 'input_image_buffer.append', 'image': frame})
+        for start in range(onset, len(pcm), MAX_PCM_MESSAGE):
+            await self._forward_audio(pcm[start:start + MAX_PCM_MESSAGE])
         await self._forward_audio(bytes(INPUT_RATE * 2))
 
-    async def _answer_private_turn(self, text, scene, speaker):
+    async def _answer_local_turn(self, text, scene, speaker):
         result = await self.embodied_service._chat(text, scene, speaker=speaker)
-        await self.emit({'type': 'embodied.update', **result})
-        await self._local_reply(result['reply'], '' if result['blocked'] else text)
+        response_id = 'local_' + uuid.uuid4().hex
+        if result['blocked']:
+            await self.emit({'type': 'embodied.update', 'item_id': response_id, **result})
+            await self._local_reply(result['reply'], response_id=response_id)
+            return
+        await self._local_reply(result['reply'], text, response_id=response_id)
+        await self.emit({'type': 'embodied.update', 'item_id': response_id, **result})
 
     async def _finish_probe(self):
         if not self.probe:
@@ -1563,6 +1741,7 @@ async def voice_preview(request):
 
 
 async def realtime_status(request):
+    from .classroom import SERVICE
     from .embodied import EMBODIED_SERVICE
 
     settings = request_settings(request)
@@ -1573,7 +1752,9 @@ async def realtime_status(request):
     # The bundled Omni samples were recorded with this exact realtime model.
     samples = {voice: f'/static/voice-samples/{voice}.wav' for voice in voices
                if voice in CHILD_VOICES or (settings.model == DEFAULT_MODEL and voice in SAMPLE_VOICES)}
+    classroom = request.app.get(SERVICE)
     return web.json_response({**settings.public(), 'video_voices': voices, 'preview_text': PREVIEW_TEXT,
+                              'wake_available': bool(classroom and classroom.speech.available),
                               'voice_samples': samples},
                              headers={'Cache-Control': 'no-store'})
 

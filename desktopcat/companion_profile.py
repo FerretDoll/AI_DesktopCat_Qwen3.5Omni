@@ -2,12 +2,12 @@
 
 import json
 import re
-import sqlite3
 import threading
 import time
 import unicodedata
 from copy import deepcopy
 
+from .database import connect
 from .safety import normalize, private_memory_key, safety_redirect
 
 
@@ -93,10 +93,9 @@ def _number_in_range(field, value):
 class CompanionProfileStore:
     """Keep one profile row in a standalone or shared SQLite file."""
 
-    def __init__(self, db_path=":memory:"):
+    def __init__(self, db_path=":memory:", *, db_key=None):
         self._lock = threading.RLock()
-        self._db = sqlite3.connect(db_path, check_same_thread=False)
-        self._db.row_factory = sqlite3.Row
+        self._db = connect(db_path, key=db_key)
         try:
             self._db.execute("PRAGMA secure_delete=ON")
             with self._db:

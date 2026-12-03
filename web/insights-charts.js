@@ -23,6 +23,7 @@
     ".ix-heat-grid{grid-template-rows:repeat(7,12px);}",
     ".ix-cell,.ix-col{appearance:none;-webkit-appearance:none;box-sizing:border-box;}",
     ".ix-cell{width:12px;height:12px;padding:0;border:0;border-radius:3px;background:#ebedf0;cursor:pointer;line-height:0;font-size:0;}",
+    ".ix-cell.is-demo{border:1px dashed #39483e;}",
     ".ix-cell:hover,.ix-cell:focus-visible{outline:1px solid rgba(29,50,44,.45);outline-offset:1px;}",
     ".ix-cell.is-picked{outline:2px solid #1d322c;outline-offset:1px;}",
     ".ix-cell.is-today{animation:ix-today-pulse 1.7s ease-in-out infinite;}",
@@ -114,7 +115,7 @@
     var date = parseDate(day.date);
     var index = weekdayIndex(day);
     if (!date) return String(day.date || "这一天");
-    return (date.getMonth() + 1) + "月" + date.getDate() + "日 " + WEEK_FULL[index];
+    return (date.getMonth() + 1) + "月" + date.getDate() + "日 " + WEEK_FULL[index] + (day.is_demo ? "（演示）" : "");
   }
 
   function dayStory(day) {
@@ -167,7 +168,7 @@
     var grid = el("div", "ix-heat-grid");
     var foot = el("div", "ix-heat-foot");
     var caption = el("span", "ix-heat-caption");
-    caption.textContent = days.length ? "点选查看当天互动" : "暂无互动足迹";
+    caption.textContent = days.some(function (day) { return day.count > 0; }) ? "点选查看当天互动" : "暂无互动足迹";
     var note = el("p", "ix-heat-note");
     note.setAttribute("aria-live", "polite");
     var legend = el("div", "ix-legend");
@@ -205,6 +206,7 @@
       cell.style.background = LEVELS[level];
       var stats = dayStats(day);
       cell.setAttribute("aria-label", dayTitle(day) + "，" + stats.join("，"));
+      if (day.is_demo) cell.classList.add("is-demo");
       if (day.is_today || isToday(day)) cell.classList.add("is-today");
       if (day.date && day.date === picked) cell.classList.add("is-picked");
       cell.addEventListener("mouseenter", function (event) {

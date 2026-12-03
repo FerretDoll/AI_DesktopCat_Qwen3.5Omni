@@ -1,4 +1,8 @@
 import './embodied-expression.js';
+import {EducationPanel} from './education.js';
+import {MaterialsPanel} from './learning-materials.js';
+import {DesktopMapPanel} from './desktop-map.js';
+import {SpectralWorkbench} from './spectral-workbench.js';
 import './focus-companion.js';
 import {Booth, pcm16Wav, toBase64} from './media.js';
 import {openSettings} from './ai-settings.js?v=2';
@@ -73,6 +77,7 @@ import {createUsbMedia, decodeUsbAudio, pcmRms, usbAmbientPcm, usbCameraPreview,
     settingsTab: 'identity',
     lastOverlay: null,
     usbConnected: false,
+    usbEmotionDisplay: false,
     usbTabId: crypto.randomUUID(),
   };
 
@@ -86,7 +91,8 @@ import {createUsbMedia, decodeUsbAudio, pcmRms, usbAmbientPcm, usbCameraPreview,
     : state.usbConnected ? '机器人扬声器 · 千问语音就绪' : '千问在线语音就绪';
   let ambientPreset = 'off', ambientRun;
   const cloud = focus.createThoughtCloudEngine({cooldownMs: 32000, displayMs: 4200});
-  const VOICEPRINT_MS = 5000;
+  const VOICEPRINT_SECONDS = 5;
+  const VOICEPRINT_SAMPLES = VOICEPRINT_SECONDS * USB_AUDIO_RATE;
   const voiceLevels = Array(36).fill(0);
   const liveVoiceLevels = Array(14).fill(0);
   let liveVoiceHoldUntil = 0;
@@ -137,8 +143,7 @@ import {createUsbMedia, decodeUsbAudio, pcmRms, usbAmbientPcm, usbCameraPreview,
   }
   const booth = new Booth(level => {
     if (capture?.enroll && capture.phase === 'recording') {
-      voiceLevels.shift();
-      voiceLevels.push(level);
+      if (booth.samples) updateVoiceprintCapture(capture, level);
     } else if (capture && !capture.enroll && capture.phase === 'recording') {
       pushLiveVoiceLevel(level, {active: true, paused: false, source: usbMedia.mode === 'robot' ? 'robot' : 'browser'});
     }
@@ -159,7 +164,10 @@ import {createUsbMedia, decodeUsbAudio, pcmRms, usbAmbientPcm, usbCameraPreview,
   let chatBusy = false;
   let speaking = false;
   let auditioning = false;
-  let videoChat;
+  let videoChat, learning, materials;
+  let wakePolicyBlocked = false;
+  let selectedLearner = null;
+  const learningIdentity = () => selectedLearner || state.activeUser;
   let deferredCue = null;
   let activityVersion = 0;
   let speechRequest;
@@ -202,6 +210,52 @@ import {createUsbMedia, decodeUsbAudio, pcmRms, usbAmbientPcm, usbCameraPreview,
     const key = String(exprOrId || '').trim().toLowerCase();
     if (/^[1-8]$/.test(key)) return Number(key);
     return EXPR_TO_ID[key] || 1;
+  }
+
+  let usbFaceSent, usbFaceWrite;
+  let callHudLevel = -1, callHudSent = -1, callHudWrite;
+  const usbFaceForPad = () => state.pad?.expression === 'thinking' ? 7 : resolveFaceId(state.pad?.expression);
+
+  async function syncUsbFace() {
+    const face = usbFaceForPad();
+    if (!state.usbEmotionDisplay || state.view === 'hardware' || face === usbFaceSent || usbFaceWrite) return;
+    const write = usbFaceWrite = {};
+    try {
+      const response = await post('/api/command', {action: 'FACE', animation: face, tab_id: state.usbTabId});
+      if (usbFaceWrite === write && response.confirmed) usbFaceSent = face;
+    } catch {
+      // The next status poll retries after a transient USB failure.
+    } finally {
+      if (usbFaceWrite === write) {
+        usbFaceWrite = null;
+        if (face !== usbFaceForPad()) syncUsbFace();
+      }
+    }
+  }
+
+  async function syncCallHud(heartbeat = false) {
+    const level = callHudLevel;
+    if (!state.usbCallDisplay || callHudWrite ||
+        (level === callHudSent && (!heartbeat || level < 0))) return;
+    const write = callHudWrite = {};
+    try {
+      await post('/api/command', {action: 'CALLHUD', level, tab_id: state.usbTabId});
+      if (callHudWrite === write) callHudSent = level;
+    } catch {
+      // The heartbeat retries. Firmware clears the overlay if the link goes away.
+    } finally {
+      if (callHudWrite === write) {
+        callHudWrite = null;
+        if (callHudLevel !== level) syncCallHud();
+      }
+    }
+  }
+
+  function setCallHudLevel(level) {
+    if (level === callHudLevel) return;
+    callHudLevel = level;
+    cat?.setCallDisplay?.(level)?.catch(() => {});
+    syncCallHud();
   }
 
   function displayFace(decision) {
@@ -329,7 +383,7 @@ import {createUsbMedia, decodeUsbAudio, pcmRms, usbAmbientPcm, usbCameraPreview,
   }
 
   async function speakOnline(text, opts = {}) {
-    if (!text || !state.soundOn || usbMedia.mode === 'unavailable') return;
+    if (!text || (!state.soundOn && !opts.explicit) || usbMedia.mode === 'unavailable') return;
     if (capture || ['connecting', 'thinking', 'speaking'].includes(state.callPhase)) {
       videoChat?.stopSample();
       deferredCue = {text, opts};
@@ -351,18 +405,27 @@ import {createUsbMedia, decodeUsbAudio, pcmRms, usbAmbientPcm, usbCameraPreview,
       stopVoice();
       label.textContent = message;
     };
-    let blob;
+    let blob = opts.blob;
+    const local = Boolean(blob || opts.localAudio);
     try {
-      const response = await fetch('/api/embodied/tts', {
-        method: 'POST', headers: {'Content-Type': 'application/json'},
-        signal: request.signal,
-        body: JSON.stringify({text, voice: state.activeVoice, persona_id: opts.personaId ?? state.persona.id}),
-      });
-      if (!response.ok) throw new Error();
-      blob = await response.blob();
+      if (opts.localAudio) {
+        const response = await fetch(opts.localAudio, {signal: request.signal});
+        if (response.status === 204) return finish('本机朗读暂不可用');
+        if (!response.ok) throw new Error();
+        blob = await response.blob();
+      } else if (!blob) {
+        const response = await fetch('/api/embodied/tts', {
+          method: 'POST', headers: {'Content-Type': 'application/json'},
+          signal: request.signal,
+          body: JSON.stringify({text, voice: state.activeVoice, persona_id: opts.personaId ?? state.persona.id}),
+        });
+        if (response.status === 423) return finish((await response.json()).error || '家长管控已暂停互动');
+        if (!response.ok) throw new Error();
+        blob = await response.blob();
+      }
     } catch {
       if (seq !== speakSeq) return;
-      finish('所选音色暂不可用');
+      finish(local ? '本机朗读暂不可用' : '所选音色暂不可用');
       return;
     }
     if (seq !== speakSeq) return;
@@ -370,7 +433,7 @@ import {createUsbMedia, decodeUsbAudio, pcmRms, usbAmbientPcm, usbCameraPreview,
       try {
         const pcm = await decodeUsbAudio(await blob.arrayBuffer());
         if (request.signal.aborted) return;
-        started('机器人扬声器 · 千问正在说话');
+        started(local ? '机器人扬声器 · 本机朗读' : '机器人扬声器 · 千问正在说话');
         await usbMedia.play(pcm, robotVolume, request.signal);
         finish();
       } catch { finish('机器人扬声器播放失败'); }
@@ -379,7 +442,7 @@ import {createUsbMedia, decodeUsbAudio, pcmRms, usbAmbientPcm, usbCameraPreview,
     currentAudioUrl = URL.createObjectURL(blob);
     const audio = currentAudio = new Audio(currentAudioUrl);
     audio.volume = state.volume / 100;
-    audio.onplaying = () => started('千问正在说话');
+    audio.onplaying = () => started(local ? '本机正在朗读' : '千问正在说话');
     audio.onended = () => finish();
     audio.onerror = () => finish('语音播放失败');
     try { await audio.play(); }
@@ -412,7 +475,7 @@ import {createUsbMedia, decodeUsbAudio, pcmRms, usbAmbientPcm, usbCameraPreview,
   function animateMotion(now) {
     const dt = lastTick ? Math.min(now - lastTick, 120) : 0;
     lastTick = now;
-    const isTracking = state.cameraOn && state.track !== 'off';
+    const isTracking = state.cameraOn && ['hand', 'face'].includes(state.track);
     const isManual = state.view === 'hardware' || Date.now() < manualServoHoldUntil;
     if (liveAngleTransition && liveAngleTransition.target === state.angles && !isTracking) {
       const {from, target, start} = liveAngleTransition;
@@ -547,7 +610,6 @@ import {createUsbMedia, decodeUsbAudio, pcmRms, usbAmbientPcm, usbCameraPreview,
     const buttons = [
       ['btnSound', state.soundOn, '语音播报', '播报已静音'],
       ['btnMuteVolume', state.volume === 0, '🔇 恢复音量', '🔊 静音'],
-      ['btnOwnerOnly', state.ownerOnlyVoice, '只听主人', '听所有人'],
     ];
     for (const [id, active, on, off] of buttons) {
       const button = $('#' + id);
@@ -555,7 +617,7 @@ import {createUsbMedia, decodeUsbAudio, pcmRms, usbAmbientPcm, usbCameraPreview,
       button.setAttribute('aria-pressed', String(active));
       button.textContent = active ? on : off;
     }
-    $('#btnOwnerOnly').title = state.ownerOnlyVoice ? '当前只听主人，点击可听所有人' : '当前可听所有人，点击可切回只听主人';
+    $('#btnOwnerOnly').setAttribute('aria-checked', String(state.ownerOnlyVoice));
     const optionLabel = (key, id) => profileOption(key).find(item => item.id === id)?.label || id;
     $('#profileSummaryName').textContent = p.owner_name || identityName(state.faceUsers.find(isOwner) || state.speakersList.find(isOwner) || {name: '未设置'});
     $('#profileSummaryAge').textContent = optionLabel('age_groups', p.age_group);
@@ -579,7 +641,7 @@ import {createUsbMedia, decodeUsbAudio, pcmRms, usbAmbientPcm, usbCameraPreview,
   }
 
   function applyProfile(profile, animate) {
-    if (!profile) return;
+    if (!profile || profile.updated_at < state.profile.updated_at) return;
     const previous = state.profile;
     const wasSoundOn = state.soundOn;
     const wasOwnerOnly = state.ownerOnlyVoice;
@@ -679,6 +741,7 @@ import {createUsbMedia, decodeUsbAudio, pcmRms, usbAmbientPcm, usbCameraPreview,
   function renderRadar(emo) {
     if (!emo) return;
     state.pad = emo;
+    syncUsbFace();
     displayFace(governor.fromEmotion(emo));
     const svg = $('#padRadar');
     const cx = 105, cy = 96, R = 60;
@@ -831,7 +894,7 @@ import {createUsbMedia, decodeUsbAudio, pcmRms, usbAmbientPcm, usbCameraPreview,
     const chatInput = $('#chatInput');
     if (chatInput) {
       chatInput.disabled = !ready;
-      chatInput.placeholder = ready ? '输入消息…' : '请先点击上方「先去录入」完成人脸与声纹录入…';
+      chatInput.placeholder = ready ? '输入消息，或试试「核验：月亮会发光吗？」' : '请先点击上方「先去录入」完成人脸与声纹录入…';
     }
     const chatBtn = $('#chatForm button');
     if (chatBtn) chatBtn.disabled = !ready || chatBusy || Boolean(capture);
@@ -899,6 +962,11 @@ import {createUsbMedia, decodeUsbAudio, pcmRms, usbAmbientPcm, usbCameraPreview,
       const switched = activeIdentityKey != null;
       activeIdentityKey = key;
       $('#insightStatus').textContent = activeName + ' · 正在更新陪伴记录…';
+      learningSessionReady?.then(() => {
+        if (selectedLearner) return;
+        learning?.identityChanged();
+        if (state.view === 'education') materials?.reset();
+      });
       refreshInsightsSoon();
       if (switched && state.view === 'cognition') refreshMemory().catch(err => setSpeech('记忆', err.message));
       reloadMemoryGraph?.();
@@ -958,6 +1026,17 @@ import {createUsbMedia, decodeUsbAudio, pcmRms, usbAmbientPcm, usbCameraPreview,
     $('#faceSelectAll').textContent = all ? '取消全选' : '全选';
     $('#faceSelectionCount').textContent = count ? `已选 ${count} 人` : '未选择';
     $('#faceActivate').disabled = faceMultiSelect || count !== 1;
+    const renameForm = $('#faceRenameForm');
+    const renameUser = !faceMultiSelect && count === 1 && state.faceUsers.find(item => selectedFaces.has(item.user_id));
+    renameForm.hidden = !renameUser;
+    if (renameUser) {
+      const field = $('#faceRenameName');
+      if (field.dataset.userId !== renameUser.user_id || field.dataset.savedName !== renameUser.name) {
+        field.value = renameUser.name;
+        field.dataset.userId = renameUser.user_id;
+        field.dataset.savedName = renameUser.name;
+      }
+    }
     for (const id of ['faceSetOwner', 'faceSetFamily', 'faceDeleteSelected']) $('#' + id).disabled = !count;
   }
 
@@ -1006,10 +1085,10 @@ import {createUsbMedia, decodeUsbAudio, pcmRms, usbAmbientPcm, usbCameraPreview,
     const width = robot ? video.naturalWidth : video.videoWidth;
     const height = robot ? video.naturalHeight : video.videoHeight;
     if (!state.cameraOn || !width || !height || (!robot && video.readyState < 2)) return;
-    // Match object-fit: contain. The laptop preview alone is mirrored.
+    // Match the mirrored preview with object-fit: contain.
     const fit = Math.min(rect.width / width, rect.height / height);
     const W = width * fit, H = height * fit;
-    const xAt = (x, w = 0) => (robot ? x : 1 - x - w) * W;
+    const xAt = (x, w = 0) => (1 - x - w) * W;
     visCtx.translate((rect.width - W) / 2, (rect.height - H) / 2);
 
     const ov = state.lastOverlay;
@@ -1107,9 +1186,15 @@ import {createUsbMedia, decodeUsbAudio, pcmRms, usbAmbientPcm, usbCameraPreview,
     }
   }
 
-  async function captureJpegBlob() {
+  async function captureJpegBlob(track) {
     const video = $('#camVideo');
     if (!state.cameraOn || video.readyState < 2) return null;
+    const scale = track === 'expression' && video.videoWidth && video.videoHeight
+      ? Math.min(1, 640 / Math.max(video.videoWidth, video.videoHeight)) : 0;
+    const width = scale ? Math.max(1, Math.round(video.videoWidth * scale)) : 480;
+    const height = scale ? Math.max(1, Math.round(video.videoHeight * scale)) : 270;
+    if (offscreen.width !== width) offscreen.width = width;
+    if (offscreen.height !== height) offscreen.height = height;
     offCtx.drawImage(video, 0, 0, offscreen.width, offscreen.height);
     return new Promise(resolve => offscreen.toBlob(resolve, 'image/jpeg', 0.78));
   }
@@ -1117,14 +1202,13 @@ import {createUsbMedia, decodeUsbAudio, pcmRms, usbAmbientPcm, usbCameraPreview,
   async function visionStep(robotBlob) {
     if (!state.cameraOn || state.busy) return;
     const request = cameraRequest;
+    const {scene, track} = state;
     state.busy = true;
     try {
-      const blob = robotBlob || await captureJpegBlob();
-      if (!blob || request !== cameraRequest) return;
-      const scene = state.scene;
-      const track = state.track;
+      const blob = robotBlob || await captureJpegBlob(track);
+      if (!blob || request !== cameraRequest || scene !== state.scene || track !== state.track) return;
       const qs = new URLSearchParams({
-        track: state.track,
+        track,
         aruco: state.aruco ? '1' : '0',
         posture: state.scene === 'study' ? '1' : '0',
         yaw: String(Math.round(state.angles[2])),
@@ -1190,7 +1274,13 @@ import {createUsbMedia, decodeUsbAudio, pcmRms, usbAmbientPcm, usbCameraPreview,
 
       renderVisionLegend();
     } catch (err) {
-      if (request === cameraRequest) $('#camLegend').textContent = err.message;
+      if (request === cameraRequest) {
+        $('#camLegend').textContent = err.message;
+        if (state.track === 'expression') {
+          state.lastOverlay = null;
+          renderExpressionObservation();
+        }
+      }
     } finally {
       state.busy = false;
       scheduleVision();
@@ -1205,10 +1295,30 @@ import {createUsbMedia, decodeUsbAudio, pcmRms, usbAmbientPcm, usbCameraPreview,
     const faceLegend = faces.length
       ? `FACE ${faces.length}人` + (names.size ? `(${[...names].join('、')})` : '')
       : 'FACE LBPH';
-    const mode = state.track === 'hand' ? 'HAND 21-PT' : state.track === 'face' ? faceLegend : 'IDLE';
+    const mode = {hand: 'HAND 21-PT', face: faceLegend, expression: '端侧表情观察', off: 'IDLE'}[state.track];
     const scene = state.scene === 'study' ? '学习护眼ON' : '自由陪伴';
     const source = visionUsbCamera ? '机器人摄像头 | ' : '';
     $('#camLegend').textContent = `${source}${scene} | ${mode} | ArUco:${state.aruco ? 'ON' : 'OFF'}`;
+    renderExpressionObservation();
+  }
+
+  function renderExpressionObservation() {
+    const line = $('#expressionObservation');
+    line.hidden = state.track !== 'expression';
+    if (line.hidden) return;
+    const expression = state.lastOverlay?.face_expression;
+    const descriptions = {angry: '皱眉样', disgust: '皱鼻样', fearful: '紧张样', happy: '微笑样',
+      neutral: '自然表情', sad: '嘴角下垂样', surprised: '惊讶样'};
+    const messages = {no_face: '请让一张脸正对镜头。', multiple_faces: '请保持画面里只有一张脸。',
+      poor_quality: '请靠近一点，保持光线均匀并正对镜头。', uncertain: '暂时看不清表情，可以换个角度。',
+      model_missing: '表情模型未安装。请运行模型安装脚本后重试。',
+      detector_missing: '人脸关键点模型未就绪，请安装模型后重启服务。',
+      detector_error: '本帧无法定位人脸，可以调整镜头后重试。',
+      model_error: '表情模型无法运行，请校验模型并重启服务。'};
+    const label = descriptions[expression?.label];
+    const text = expression?.status === 'observed' && label ? '当前外观 · ' + label :
+      messages[expression?.status] || (state.cameraOn ? '正在观察…' : '开启摄像头后，可在本机观察单人的表情外观。');
+    if (line.textContent !== text) line.textContent = text;
   }
 
   let faceEnrollment = null;
@@ -1256,6 +1366,10 @@ import {createUsbMedia, decodeUsbAudio, pcmRms, usbAmbientPcm, usbCameraPreview,
     const roleSelect = $('#faceRole');
     const name = nameInput.value.trim();
     const hint = $('#faceEnrollHint');
+    if (capture?.enroll && usbMedia.mode === 'robot') {
+      hint.textContent = '请等声纹录入完成后再录入人脸。';
+      return;
+    }
     if (!name) {
       hint.textContent = '请先填写称呼（例如：小禾）。';
       nameInput.focus();
@@ -1468,8 +1582,9 @@ import {createUsbMedia, decodeUsbAudio, pcmRms, usbAmbientPcm, usbCameraPreview,
     visCtx.clearRect(0, 0, visCanvas.width, visCanvas.height);
     const empty = $('#camEmpty');
     empty.hidden = false;
-    empty.textContent = message || (usbMedia.mode === 'robot' ? '开启机器人摄像头，查看实机画面。' : '开启摄像头，查看镜像预览。');
+    empty.textContent = message || (usbMedia.mode === 'robot' ? '开启机器人摄像头，查看镜像预览。' : '开启摄像头，查看镜像预览。');
     $('#camLegend').textContent = message || '摄像头未开启';
+    renderExpressionObservation();
     const btn = $('#btnCamera');
     btn.disabled = false;
     btn.textContent = usbMedia.mode === 'robot' ? '开启机器人摄像头' : '开启摄像头';
@@ -1680,12 +1795,28 @@ import {createUsbMedia, decodeUsbAudio, pcmRms, usbAmbientPcm, usbCameraPreview,
       notice.textContent = data.action_notice;
       row.append(notice);
     }
+    const check = data.fact_check;
+    if (check && !data.blocked && !row.querySelector('.fact-source')) {
+      const source = document.createElement('small');
+      source.className = 'fact-source';
+      source.textContent = check.label;
+      if (check.title && typeof check.url === 'string' && check.url.startsWith('https://')) {
+        const link = document.createElement('a');
+        link.href = check.url;
+        link.rel = 'noreferrer';
+        link.textContent = check.title;
+        source.append(' · ', link);
+      }
+      row.append(source);
+    }
   }
 
   function showReply(data, announce = true) {
     applyCompanionUpdate(data, {scoped: true});
+    if (data.blocked) learning?.refreshParent();
     const gate = data.allowed === false;
-    const engine = {agno: 'Agno / ' + data.model, local_fallback: '本地伴侣', proactive_intro: '初次相识', safety_guard: '隐私守护'};
+    const engine = {agno: 'Agno / ' + data.model, local_fallback: '本地伴侣', proactive_intro: '初次相识',
+      safety_guard: '隐私守护', fact_check: '本机核验'};
     const identity = speakerLabel(data.speaker);
     const meta = gate ? '声纹拦停 · ' + identity : engine[data.engine] || data.persona?.name || state.persona.name;
     if (data.speaker && data.transcript) {
@@ -1693,7 +1824,23 @@ import {createUsbMedia, decodeUsbAudio, pcmRms, usbAmbientPcm, usbCameraPreview,
     }
     const row = appendChat('bot', data.reply, meta, data.blocked);
     addChatDetails(row, data);
-    if (data.tool_calls?.includes('robot.move_joint')) applyAngles(data.angles);
+    if (Array.isArray(data.angle_sequence) && data.angle_sequence.length >= 2) {
+      const from = cat?.angles() || state.angles;
+      const seq = data.angle_sequence.map(frame => frame.slice());
+      state.angles = seq.shift();
+      liveAngleQueue = seq;
+      liveAngleTransition = {from, target: state.angles, start: performance.now()};
+      manualServoHoldUntil = Date.now() + 3500;
+      updateAngleHud();
+    } else if (data.tool_calls?.includes('robot.move_joint') && Array.isArray(data.angles) && data.angles.length === 4) {
+      const from = cat?.angles() || state.angles;
+      liveAngleQueue = [];
+      state.angles = data.angles.slice();
+      liveAngleTransition = {from, target: state.angles, start: performance.now()};
+      manualServoHoldUntil = Date.now() + 3500;
+      if (!animFrame) cat?.previewAll(state.angles);
+      updateAngleHud();
+    }
     if (data.engine === 'proactive_intro') $('#introBanner').hidden = true;
     renderBio(data.bio);
     if (announce) {
@@ -1720,10 +1867,14 @@ import {createUsbMedia, decodeUsbAudio, pcmRms, usbAmbientPcm, usbCameraPreview,
     $('#chatInput').value = '';
     stopVoice();
     displayFace(governor.fromDialogue('thinking'));
-    appendChat('user', clean, labelIdentity(activeIdentity()));
+    const userRow = appendChat('user', clean, labelIdentity(activeIdentity()));
     try {
       const version = activityVersion;
       const data = await post('/api/embodied/chat', {text: clean, scene: state.scene});
+      if (data.active_user && userRow) {
+        const meta = userRow.querySelector('.msg-meta');
+        if (meta) setChatLabel(meta, labelIdentity(data.active_user));
+      }
       showReply(data, version === activityVersion);
       videoChat.refreshContext();
     } catch (err) {
@@ -1788,7 +1939,7 @@ import {createUsbMedia, decodeUsbAudio, pcmRms, usbAmbientPcm, usbCameraPreview,
       const chip = document.createElement('span');
       chip.className = 'identity-chip' + (speaker.is_owner ? ' owner' : '');
       const label = document.createElement('span');
-      label.textContent = `${roleLabel(speaker)} · ${identityName(speaker)}`;
+      label.textContent = `${roleLabel(speaker)} · ${identityName(speaker)}${speaker.neural_ready === false ? '（重录可升级）' : ''}`;
       chip.append(label);
       const del = document.createElement('button');
       del.type = 'button';
@@ -1822,15 +1973,29 @@ import {createUsbMedia, decodeUsbAudio, pcmRms, usbAmbientPcm, usbCameraPreview,
 
   function paintVoiceprint(seconds, live, label) {
     $('#voiceprintTime').value = seconds.toFixed(1) + 's';
-    $('#voiceprintProgress').value = 5 - seconds;
-    $('#voiceprintVizStatus').textContent = label;
+    $('#voiceprintProgress').value = VOICEPRINT_SECONDS - seconds;
+    if (label) $('#voiceprintVizStatus').textContent = label;
     paintVoiceBars($('#voiceprintViz'), voiceLevels, live);
+  }
+
+  function updateVoiceprintCapture(session, level) {
+    let label;
+    if (!session.started) {
+      session.started = true;
+      session.hint.textContent = session.source + `请大声朗读：「${currentVoiceprintPrompt()}」`;
+      $('#enrollVoice').textContent = '正在录制…';
+      $('#voiceprintPrompt')?.classList.add('recording');
+      label = '请朗读提示词';
+    }
+    voiceLevels.shift();
+    voiceLevels.push(level);
+    paintVoiceprint((VOICEPRINT_SAMPLES - booth.samples) / USB_AUDIO_RATE, true, label);
   }
 
   function resetVoiceprintViz() {
     voiceLevels.fill(0);
     $('#cancelVoiceprint').hidden = true;
-    paintVoiceprint(5, false, '准备录制 5 秒声纹');
+    paintVoiceprint(VOICEPRINT_SECONDS, false, '准备录制 5 秒声纹');
   }
 
   function resetCaptureControls() {
@@ -1838,7 +2003,6 @@ import {createUsbMedia, decodeUsbAudio, pcmRms, usbAmbientPcm, usbCameraPreview,
     $('#btnVoiceChat').setAttribute('aria-pressed', 'false');
     $('#btnVoiceChat').disabled = !isIdentityReady() || state.callPhase !== 'idle';
     $('#enrollVoice').disabled = false;
-    $('#enrollVoice').classList.remove('recording');
     $('#enrollVoice').textContent = '录制 5 秒声纹';
     $('#voiceprintPrompt')?.classList.remove('recording');
     $('#chatForm button').disabled = !isIdentityReady() || chatBusy;
@@ -1855,17 +2019,10 @@ import {createUsbMedia, decodeUsbAudio, pcmRms, usbAmbientPcm, usbCameraPreview,
 
   function cancelCapture() {
     if (!capture) return;
-    const {timer, controller, hint, resumeMic, vizFrame, usbMic} = capture;
-    cancelAnimationFrame(vizFrame);
-    capture = null;
-    clearTimeout(timer);
+    const {controller, hint, release} = capture;
     controller.abort();
-    usbMic?.abort();
-    booth.abandonMic();
-    resumeMic?.();
+    release();
     hint.textContent = '录音已取消';
-    resetCaptureControls();
-    setSpeaking(false);
   }
 
   async function startCapture(enroll) {
@@ -1881,6 +2038,10 @@ import {createUsbMedia, decodeUsbAudio, pcmRms, usbAmbientPcm, usbCameraPreview,
     }
     const name = $('#speakerName').value.trim();
     const hint = $(enroll ? '#speakerHint' : '#voiceHint');
+    if (enroll && faceEnrollment && usbMedia.mode === 'robot') {
+      hint.textContent = '请等人脸录入完成后再录制声纹。';
+      return;
+    }
     if (usbMedia.mode === 'unavailable') {
       hint.textContent = '机器人 USB 已被其他页面占用。';
       return;
@@ -1888,12 +2049,18 @@ import {createUsbMedia, decodeUsbAudio, pcmRms, usbAmbientPcm, usbCameraPreview,
     if (enroll && !name) { hint.textContent = '请先填写称呼'; $('#speakerName').focus(); return; }
     stopVoice();
     releaseHardwareMeter();
-    const session = {enroll, hint, phase: 'pending', controller: new AbortController()};
     const robot = usbMedia.mode === 'robot';
+    const source = robot ? '机器人麦克风 · ' : '';
+    const session = {enroll, hint, source, phase: 'pending', controller: new AbortController(), release};
     if (enroll) session.resumeMic = videoChat.pauseMicrophone();
+    if (enroll && robot) session.resumeCamera = usbMedia.pauseCamera();
     capture = session;
+    videoChat.syncControls();
     const role = $('#speakerRole').value;
-    if (enroll) $('#cancelVoiceprint').hidden = false;
+    if (enroll) {
+      $('#cancelVoiceprint').hidden = false;
+      $('#voiceprintVizStatus').textContent = '正在打开麦克风…';
+    }
     const scene = state.scene;
     const button = $(enroll ? '#enrollVoice' : '#btnVoiceChat');
     button.disabled = true;
@@ -1902,11 +2069,13 @@ import {createUsbMedia, decodeUsbAudio, pcmRms, usbAmbientPcm, usbCameraPreview,
     updateDucking();
     function release() {
       if (capture !== session) return;
+      capture = null;
+      clearTimeout(session.timer);
       session.usbMic?.abort();
       booth.abandonMic();
-      cancelAnimationFrame(session.vizFrame);
-      capture = null;
+      session.resumeCamera?.();
       session.resumeMic?.();
+      videoChat.syncControls();
       resetCaptureControls();
       setSpeaking(false);
     }
@@ -1915,13 +2084,9 @@ import {createUsbMedia, decodeUsbAudio, pcmRms, usbAmbientPcm, usbCameraPreview,
       clearTimeout(session.timer);
       session.phase = 'sending';
       session.usbMic?.abort();
-      if (enroll) {
-        cancelAnimationFrame(session.vizFrame);
-        paintVoiceprint(0, false, '正在提取声纹…');
-      }
+      if (enroll) paintVoiceprint(0, false, '正在提取声纹…');
       button.disabled = true;
       $('#btnVoiceChat').setAttribute('aria-pressed', 'false');
-      $('#enrollVoice').classList.remove('recording');
       $('#voiceprintPrompt')?.classList.remove('recording');
       hint.textContent = enroll ? '正在提取声纹…' : '正在核验声纹并识别语音…';
       try {
@@ -1965,49 +2130,35 @@ import {createUsbMedia, decodeUsbAudio, pcmRms, usbAmbientPcm, usbCameraPreview,
       } finally { release(); flushCue(); }
     };
     try {
+      const sampleLimit = enroll ? VOICEPRINT_SAMPLES : undefined;
       if (robot) {
         const mic = session.usbMic = new AbortController();
-        booth.startPcm();
+        booth.startPcm(sampleLimit);
         usbMedia.microphone(mic.signal, bytes => {
-          const remaining = enroll ? VOICEPRINT_MS * USB_AUDIO_RATE / 1000 - booth.samples : Infinity;
           const pcm = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-          const samples = Int16Array.from({length: Math.min(remaining, bytes.length / 2)}, (_, i) => pcm.getInt16(i * 2, true));
+          const samples = new Int16Array(bytes.length / 2);
+          for (let i = 0; i < samples.length; i++) samples[i] = pcm.getInt16(i * 2, true);
           booth.pushMicPcm(samples, session.finish);
-          if (enroll && samples.length >= remaining) session.finish(booth.finishMic());
         }).catch(err => {
           if (capture !== session || mic.signal.aborted) return;
           hint.textContent = '机器人麦克风不可用 · ' + err.message;
-          clearTimeout(session.timer);
           release();
           flushCue();
         });
       } else {
-        await booth.startMic(session.finish);
+        await booth.startMic(session.finish, null, sampleLimit);
       }
       if (capture !== session) return;
       session.phase = 'recording';
-      const source = robot ? '机器人麦克风 · ' : '';
-      hint.textContent = source + (enroll ? `请大声朗读：「${currentVoiceprintPrompt()}」` : '正在聆听，再点一次结束。');
       displayFace(governor.fromDialogue('listening'));
       if (enroll) {
-        button.classList.add('recording');
-        $('#voiceprintPrompt')?.classList.add('recording');
-        button.textContent = '正在录制…';
-        const deadline = performance.now() + VOICEPRINT_MS;
-        const tick = now => {
-          if (capture !== session || session.phase !== 'recording') return;
-          const remaining = robot ? VOICEPRINT_MS / 1000 - booth.samples / USB_AUDIO_RATE
-            : Math.max(0, deadline - now) / 1000;
-          paintVoiceprint(remaining, true, '请朗读提示词');
-          session.vizFrame = requestAnimationFrame(tick);
-        };
-        tick(performance.now());
-        session.timer = robot ? setTimeout(() => {
-          hint.textContent = '机器人麦克风未能录满 5 秒，请重试。';
+        session.timer = setTimeout(() => {
+          hint.textContent = source + '未能录满 5 秒，请检查麦克风后重试。';
           release();
           flushCue();
-        }, 2 * VOICEPRINT_MS) : setTimeout(() => session.finish(booth.finishMic()), VOICEPRINT_MS);
+        }, 2 * VOICEPRINT_SECONDS * 1000);
       } else {
+        hint.textContent = source + '正在聆听，再点一次结束。';
         button.disabled = false;
         button.setAttribute('aria-pressed', 'true');
         button.lastElementChild.textContent = '结束录音并发送';
@@ -2021,32 +2172,47 @@ import {createUsbMedia, decodeUsbAudio, pcmRms, usbAmbientPcm, usbCameraPreview,
   }
 
   let insightTimer;
+  let learningSessionReady;
+  let learningSessionRequest = 0;
   const demoPreferences = new Map();
+  async function refreshLearningSession() {
+    const ticket = ++learningSessionRequest;
+    try {
+      const {learner} = await api('/api/embodied/learning/session');
+      if (ticket !== learningSessionRequest || JSON.stringify(learner) === JSON.stringify(selectedLearner)) return;
+      selectedLearner = learner;
+      ++insightRequest;
+      for (const id of ['heatmap', 'growthRadar', 'hourlyFocus', 'parentTimeline']) $('#' + id).replaceChildren();
+      for (const id of ['ownerQuote', 'parentHeadline']) $('#' + id).textContent = '';
+      for (const id of ['daysTogether', 'streakDays', 'bondLevel', 'postureRate']) $('#' + id).textContent = '—';
+      $('#bondProgress').value = 0;
+      learning.identityChanged();
+      if (state.view === 'education') materials.reset();
+      refreshInsightsSoon();
+    } catch (err) {
+      if (ticket === learningSessionRequest && state.view === 'growth') $('#insightStatus').textContent = err.message;
+    }
+  }
   function refreshInsightsSoon() {
     clearTimeout(insightTimer);
     insightTimer = setTimeout(refreshInsights, 200);
   }
   async function refreshInsights() {
     const ticket = ++insightRequest;
-    const user = state.activeUser;
+    await learningSessionReady;
+    if (ticket !== insightRequest) return;
+    const user = learningIdentity();
+    const learner = Boolean(selectedLearner);
     const toggle = $('#demoHistory');
-    const key = activeIdentityKey;
-    const current = () => ticket === insightRequest && key === activeIdentityKey;
-    const load = demo => api('/api/embodied/insights?' + new URLSearchParams({
-      user_id: user.user_id, demo: demo ? '1' : '0',
-    }));
+    const current = () => ticket === insightRequest && user.user_id === learningIdentity().user_id;
+    const preview = !learner && demoPreferences.get(user.user_id) === true;
     try {
-      const data = await load(false);
+      const data = await api('/api/embodied/insights?' + new URLSearchParams({
+        user_id: user.user_id, demo: preview ? '1' : '0',
+      }));
       if (!current()) return;
-      const hasHistory = data.days_together > 1;
-      const includeDemo = demoPreferences.get(user.user_id) ?? !hasHistory;
-      const overview = includeDemo ? await load(true) : data;
-      if (!current()) return;
-      const demo = overview.is_demo_baseline;
-      const demoDays = Math.max(0, overview.days_together - Math.max(1, data.days_together));
-      toggle.textContent = demo ? `含${demoDays}天演示基线` : hasHistory ? '仅看真实记录' : '仅看今日实时';
-      toggle.setAttribute('aria-pressed', String(demo));
-      toggle.disabled = data.days_together >= 14;
+      toggle.setAttribute('aria-pressed', String(data.is_demo_baseline));
+      toggle.hidden = learner || data.days_together >= 14;
       bond = focus.computeBondLevel({daysTogether: data.days_together, interactions: data.total_interactions,
         memories: memoryCount, postureRate: (data.posture_good_rate || 0) / 100, affection: (data.emotion_stats.affection || 0) / 100});
       $('#bondBadge').textContent = `Lv.${bond.level} ${bond.title}`;
@@ -2056,11 +2222,13 @@ import {createUsbMedia, decodeUsbAudio, pcmRms, usbAmbientPcm, usbCameraPreview,
       $('#daysTogether').textContent = data.days_together;
       $('#streakDays').textContent = data.streak_days;
       $('#postureRate').textContent = data.posture_good_rate == null ? '—' : data.posture_good_rate + '%';
-      $('#insightStatus').textContent = activeIdentityName() + (demo ? ' · 演示基线 · 今日为实时记录' : ' · 本机陪伴记录');
+      $('#insightStatus').textContent = (learner ? user.name : activeIdentityName()) +
+        (data.is_demo_baseline ? ` · 图表含 ${data.demo_days} 天演示数据` : ' · 本机陪伴记录');
       $('#ownerQuote').textContent = data.how_robot_sees_owner.monologue;
       const charts = window.InsightsCharts;
-      charts.renderHeatmap($('#heatmap'), overview.heatmap);
-      charts.renderRadar6($('#growthRadar'), overview.radar6);
+      charts.renderHeatmap($('#heatmap'), data.heatmap);
+      charts.renderRadar6($('#growthRadar'), data.radar6);
+      learning?.renderHistory(data.education || [], data.recent_practice || [], data.material_completions || []);
       const report = data.parent_report;
       charts.renderHourlyFocus($('#hourlyFocus'), report.hourly_focus);
       $('#parentHeadline').textContent = report.headline;
@@ -2070,7 +2238,10 @@ import {createUsbMedia, decodeUsbAudio, pcmRms, usbAmbientPcm, usbCameraPreview,
         return item;
       }));
     } catch (err) {
-      if (ticket === insightRequest) $('#insightStatus').textContent = err.message;
+      if (ticket === insightRequest) {
+        $('#insightStatus').textContent = err.message;
+        if (err.status === 409) refreshLearningSession();
+      }
     }
   }
 
@@ -2199,25 +2370,35 @@ import {createUsbMedia, decodeUsbAudio, pcmRms, usbAmbientPcm, usbCameraPreview,
       $('#timerDisplay').textContent = [Math.floor(t.remainingSec / 60), t.remainingSec % 60].map(n => String(n).padStart(2, '0')).join(':');
       $('#timerStart').textContent = t.running ? '暂停' : timerStarted && t.remainingSec ? '继续' : '开始';
     }
-    const timer = focus.createFocusTimer({onTick: drawTimer, async onComplete({totalSec}) {
+    const timerStatus = $('#timerStatus');
+    const timer = focus.createFocusTimer({onTick: drawTimer, async onComplete({totalSec, demo}) {
       timerStarted = false;
+      if (demo) {
+        timerStatus.textContent = '演示完成，可切换到 25 分钟专注。';
+        return;
+      }
       const line = '这一段专注完成啦，伸个懒腰，看看远处吧！';
       setSpeech('番茄钟', line);
       speakOnline(line);
+      timerStatus.textContent = '正在保存专注记录…';
       try {
         await post('/api/embodied/focus/complete', {minutes: totalSec / 60, user_id: timerUserId});
+        timerStatus.textContent = `已记录 ${totalSec / 60} 分钟专注。`;
         await refreshInsights();
-      } catch (err) { setSpeech('专注记录未保存', err.message); }
+      } catch (err) { timerStatus.textContent = '专注记录未保存 · ' + err.message; }
     }});
-    $('#timerStart').onclick = () => {
+    $('#timerStart').onclick = async () => {
+      await learningSessionReady;
       if (timer.snapshot().running) return drawTimer(timer.pause());
-      if (!timerStarted) timerUserId = state.activeUser.user_id;
+      timerStatus.textContent = '';
+      if (!timerStarted) timerUserId = learningIdentity().user_id;
       const next = timerStarted ? timer.resume() : timer.start(Number($('#timerMinutes').value));
       timerStarted = true;
       drawTimer(next);
     };
     $('#timerReset').onclick = $('#timerMinutes').onchange = () => {
       timerStarted = false;
+      timerStatus.textContent = '';
       timer.reset();
       drawTimer({remainingSec: Number($('#timerMinutes').value) * 60, running: false});
     };
@@ -2248,14 +2429,15 @@ import {createUsbMedia, decodeUsbAudio, pcmRms, usbAmbientPcm, usbCameraPreview,
       btn.dataset.battery === 'feed' ? {feed: true, amount: 85} : {level: 12, charging: false}));
     async function localWeather(manual = true) {
       const mode = $('#weatherMode');
-      if (mode) mode.value = 'live';
+      if (manual) mode.value = 'live';
+      if (lifeBusy || mode.value !== 'live') return;
       const coords = await new Promise(resolve => {
         if (!navigator.geolocation) return resolve({});
         navigator.geolocation.getCurrentPosition(pos => resolve({lat: pos.coords.latitude, lon: pos.coords.longitude, city: '当地'}),
           () => resolve({}), {timeout: 4000, maximumAge: 600000});
       });
-      if (!mode || mode.value === 'live') {
-        await care('weather', coords, manual);
+      if (mode.value === 'live') {
+        await care('weather', {...coords, force: manual, background: !manual}, manual);
         videoChat?.refreshContext();
       }
     }
@@ -2267,6 +2449,8 @@ import {createUsbMedia, decodeUsbAudio, pcmRms, usbAmbientPcm, usbCameraPreview,
       else localWeather(true);
     };
     localWeather(false);
+    setInterval(() => { if (!document.hidden) return localWeather(false); }, 10 * 60 * 1000);
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) localWeather(false); });
     $('#clearLocal').onclick = async () => {
       if (!confirm('清除所有伙伴的本地记忆、成长记录、人脸、声纹和审计记录？此操作无法撤销。')) return;
       const button = $('#clearLocal');
@@ -2331,14 +2515,18 @@ import {createUsbMedia, decodeUsbAudio, pcmRms, usbAmbientPcm, usbCameraPreview,
       renderTraces(s.traces);
       renderBio(s.bio);
       $('#introBanner').hidden = !s.awaiting_intro;
+      $('#localStorageStatus').textContent = ({encrypted:'当前数据库已加密', plaintext:'当前数据库未加密',
+        memory:'当前会话仅在内存中运行'})[s.storage_mode] || '当前数据库状态暂不可用';
       refreshInsightsSoon();
       showFaceBackend(s.face_backend);
       $('#mcpToolCount').textContent = (s.mcp_tools || []).length;
       if (state.persona.greeting) appendChat('bot', state.persona.greeting, state.persona.name);
-      if ((!isIdentityReady() || !state.profile.configured) && !$('#settingsDialog')?.open && !hasDismissedOnboarding()) {
+      if (state.view === 'chat' && !selectedLearner &&
+          (!isIdentityReady() || !state.profile.configured) && !$('#settingsDialog')?.open && !hasDismissedOnboarding()) {
         openSettingsModal('identity', {onboarding: true});
       }
     } catch (err) {
+      $('#localStorageStatus').textContent = '当前数据库状态暂不可用';
       setSpeech('初始化提示', err.message);
     }
   }
@@ -2381,13 +2569,226 @@ import {createUsbMedia, decodeUsbAudio, pcmRms, usbAmbientPcm, usbCameraPreview,
       idle: ['通话已结束', 1], connecting: ['正在接通', 2], muted: ['麦克风已静音', 3],
       listening: ['正在聆听', 1], thinking: ['正在思考', 2], speaking: ['伙伴正在说话', 5],
     };
+    const callVideoEl = $('#callPreview');
+    const callRobotEl = $('#callRobotPreview');
+    const callFaceCanvas = $('#callFaceCanvas');
+    const callFaceCtx = callFaceCanvas?.getContext('2d');
+    const callFaceBadge = $('#callFaceBadge');
+    const callFaceOffscreen = document.createElement('canvas');
+    const callFaceOffCtx = callFaceOffscreen.getContext('2d');
+    let callPreviewActive = false, callPreviewRobot = false;
+    let callVisionBusy = false, callVisionTimer = null, callVisionRequest = 0, lastCallRobotVision = 0;
+    let lastCallFaceOverlay = null, lastCallFaceConfirmedUid = '';
+
+    function clearCallFaceOverlay() {
+      lastCallFaceOverlay = null;
+      if (callFaceCtx && callFaceCanvas) {
+        callFaceCtx.setTransform(1, 0, 0, 1, 0, 0);
+        callFaceCtx.clearRect(0, 0, callFaceCanvas.width, callFaceCanvas.height);
+      }
+      if (callFaceBadge) callFaceBadge.hidden = true;
+    }
+
+    function drawCallFaceOverlay() {
+      if (!callFaceCtx || !callFaceCanvas || !callPreviewActive) return;
+      const rect = callFaceCanvas.getBoundingClientRect();
+      if (!rect.width || !rect.height) return;
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const cw = Math.round(rect.width * dpr);
+      const ch = Math.round(rect.height * dpr);
+      if (callFaceCanvas.width !== cw || callFaceCanvas.height !== ch) {
+        callFaceCanvas.width = cw;
+        callFaceCanvas.height = ch;
+      }
+      callFaceCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      callFaceCtx.clearRect(0, 0, rect.width, rect.height);
+
+      const faceData = lastCallFaceOverlay?.face;
+      const faceList = faceData?.detected
+        ? (faceData.faces?.length ? faceData.faces : (faceData.box ? [faceData] : []))
+        : [];
+      if (!faceList.length) {
+        if (callFaceBadge) {
+          callFaceBadge.hidden = false;
+          callFaceBadge.dataset.state = 'detecting';
+          callFaceBadge.textContent = '人脸检测中';
+        }
+        return;
+      }
+      const srcW = callPreviewRobot ? (callRobotEl.naturalWidth || 640) : (callVideoEl.videoWidth || 640);
+      const srcH = callPreviewRobot ? (callRobotEl.naturalHeight || 480) : (callVideoEl.videoHeight || 480);
+      const scale = Math.max(rect.width / srcW, rect.height / srcH);
+      const drawnW = srcW * scale;
+      const drawnH = srcH * scale;
+      const ox = (rect.width - drawnW) / 2;
+      const oy = (rect.height - drawnH) / 2;
+      const xAt = (x, w = 0) => ox + (1 - x - w) * drawnW;
+      const yAt = y => oy + y * drawnH;
+      const palette = ['#4ade80', '#38bdf8', '#a78bfa', '#fb923c'];
+
+      faceList.forEach((f, idx) => {
+        if (!f.box) return;
+        const [bx, by, bw, bh] = f.box;
+        const x = xAt(bx, bw), y = yAt(by), w = bw * drawnW, h = bh * drawnH;
+        const color = f.user_id ? (f.confirmed ? palette[idx % palette.length] : '#facc15') : '#f87171';
+        callFaceCtx.strokeStyle = color;
+        callFaceCtx.lineWidth = 2;
+        callFaceCtx.strokeRect(x, y, w, h);
+        // Draw crisp corner accents so the bounding box stays visible at PiP scale.
+        const corner = Math.max(6, Math.min(12, Math.min(w, h) * 0.24));
+        callFaceCtx.lineWidth = 3;
+        callFaceCtx.beginPath();
+        callFaceCtx.moveTo(x, y + corner); callFaceCtx.lineTo(x, y); callFaceCtx.lineTo(x + corner, y);
+        callFaceCtx.moveTo(x + w - corner, y); callFaceCtx.lineTo(x + w, y); callFaceCtx.lineTo(x + w, y + corner);
+        callFaceCtx.moveTo(x, y + h - corner); callFaceCtx.lineTo(x, y + h); callFaceCtx.lineTo(x + corner, y + h);
+        callFaceCtx.moveTo(x + w - corner, y + h); callFaceCtx.lineTo(x + w, y + h); callFaceCtx.lineTo(x + w, y + h - corner);
+        callFaceCtx.stroke();
+
+        if (faceList.length > 1) {
+          const identity = state.faceUsers.find(item => item.user_id === f.user_id) || f;
+          const tag = f.user_id ? identityName(identity) : '陌生人';
+          callFaceCtx.font = 'bold 10px sans-serif';
+          const tw = callFaceCtx.measureText(tag).width + 8;
+          const lx = Math.max(2, Math.min(rect.width - tw - 2, x));
+          const ly = Math.max(2, y - 16);
+          callFaceCtx.fillStyle = 'rgba(15, 25, 22, 0.8)';
+          callFaceCtx.fillRect(lx, ly, tw, 15);
+          callFaceCtx.fillStyle = '#fff';
+          callFaceCtx.fillText(tag, lx + 4, ly + 11);
+        }
+      });
+
+      if (callFaceBadge) {
+        const primary = faceList[0];
+        const identity = state.faceUsers.find(item => item.user_id === primary.user_id) || primary;
+        const pct = primary.match_metric === 'cosine' && typeof primary.confidence === 'number'
+          ? ` ${Math.round(primary.confidence * 100)}%` : '';
+        callFaceBadge.hidden = false;
+        if (primary.user_id && primary.confirmed) {
+          callFaceBadge.dataset.state = 'matched';
+          callFaceBadge.textContent = `${identityName(identity)}${pct}`;
+        } else if (primary.user_id) {
+          callFaceBadge.dataset.state = 'confirming';
+          callFaceBadge.textContent = `${identityName(identity)} · 确认中`;
+        } else {
+          callFaceBadge.dataset.state = 'stranger';
+          callFaceBadge.textContent = '陌生人';
+        }
+      }
+    }
+
+    async function captureCallFaceBlob() {
+      if (!callPreviewActive || callPreviewRobot || callVideoEl.readyState < 2 || !callVideoEl.videoWidth) return null;
+      const w = Math.min(480, callVideoEl.videoWidth);
+      const h = Math.max(120, Math.round(w * (callVideoEl.videoHeight / callVideoEl.videoWidth)));
+      if (callFaceOffscreen.width !== w || callFaceOffscreen.height !== h) {
+        callFaceOffscreen.width = w;
+        callFaceOffscreen.height = h;
+      }
+      callFaceOffCtx.drawImage(callVideoEl, 0, 0, w, h);
+      return new Promise(resolve => callFaceOffscreen.toBlob(resolve, 'image/jpeg', 0.72));
+    }
+
+    function scheduleCallFaceVision() {
+      clearTimeout(callVisionTimer);
+      if (!callPreviewActive || callPreviewRobot || state.cameraOn) return;
+      callVisionTimer = setTimeout(() => { runCallFaceVision(); }, 650);
+    }
+
+    async function runCallFaceVision(robotBlob = null) {
+      if (!callPreviewActive || state.cameraOn || callVisionBusy) return;
+      const req = callVisionRequest;
+      callVisionBusy = true;
+      try {
+        const blob = robotBlob || await captureCallFaceBlob();
+        if (!blob || req !== callVisionRequest || !callPreviewActive || state.cameraOn) return;
+        const qs = new URLSearchParams({
+          track: 'face',
+          aruco: '0',
+          posture: state.scene === 'study' ? '1' : '0',
+          yaw: String(Math.round(state.angles[2])),
+          pitch: String(Math.round(state.angles[3])),
+        });
+        const resp = await fetch(`/api/embodied/vision?${qs}`, {
+          method: 'POST',
+          headers: {'Content-Type': 'image/jpeg'},
+          body: blob,
+        });
+        if (!resp.ok) return;
+        const data = await resp.json();
+        if (req !== callVisionRequest || !callPreviewActive || state.cameraOn) return;
+        lastCallFaceOverlay = data;
+        state.lastOverlay = data;
+        const previousUserId = state.activeUser.user_id;
+        if (data.active_user || data.profile) applyCompanionUpdate(data);
+        const primaryFace = data.face?.faces?.[0] || data.face;
+        const confirmedUid = primaryFace?.confirmed && primaryFace?.user_id ? primaryFace.user_id : '';
+        const newlyConfirmed = Boolean(confirmedUid && confirmedUid !== lastCallFaceConfirmedUid);
+        if (newlyConfirmed) lastCallFaceConfirmedUid = confirmedUid;
+        if (previousUserId !== state.activeUser.user_id || newlyConfirmed) {
+          refreshMemory().catch(err => setSpeech('记忆', err.message));
+          videoChat?.refreshContext();
+        }
+        if (data.active_user?.user_id && data.active_user.user_id !== 'guest') $('#introBanner').hidden = true;
+        if (data.emotion) renderRadar(data.emotion);
+        if (data.traces) renderTraces(data.traces);
+        drawCallFaceOverlay();
+      } catch {
+        // Ignore transient recognition failures during live preview.
+      } finally {
+        callVisionBusy = false;
+        scheduleCallFaceVision();
+      }
+    }
+
+    function stopCallFaceVision() {
+      callPreviewActive = false;
+      callPreviewRobot = false;
+      callVisionRequest += 1;
+      lastCallFaceConfirmedUid = '';
+      clearTimeout(callVisionTimer);
+      callVisionTimer = null;
+      clearCallFaceOverlay();
+    }
+
+    window.addEventListener('resize', () => { if (callPreviewActive) drawCallFaceOverlay(); });
+
     videoChat = createVideoChat($('#dialogue'), {
-      video: $('#callPreview'), autoMic: true, startWithCamera: false,
-      robotPreview: $('#callRobotPreview'), usbMedia, usbVolume: robotVolume,
-      ownerOnly: state.ownerOnlyVoice, volume: state.volume / 100,
+      video: callVideoEl, autoMic: true, startWithCamera: false,
+      robotPreview: callRobotEl, usbMedia, usbVolume: robotVolume,
+      ownerOnly: state.ownerOnlyVoice, ownerMeter: true, volume: state.volume / 100,
       canStart: isIdentityReady,
+      canWake: () => isIdentityReady() && state.view === 'chat' && !capture &&
+        !$('#settingsDialog').open && !wakePolicyBlocked,
+      onWakePending(heard) {
+        setCallHudLevel(heard ? 0 : -1);
+      },
+      idleTimeoutMs: 20000,
       beforeCamera: () => { stopCamera(); stopEnrollCamera(); },
       beforeStart: () => { cancelCapture(); resetHardwareAudio(); },
+      onPreviewState({active, robot}) {
+        if (!active) {
+          stopCallFaceVision();
+          return;
+        }
+        callPreviewActive = true;
+        callPreviewRobot = Boolean(robot);
+        callVisionRequest += 1;
+        lastCallRobotVision = 0;
+        lastCallFaceOverlay = null;
+        drawCallFaceOverlay();
+        if (!robot) {
+          clearTimeout(callVisionTimer);
+          callVisionTimer = setTimeout(() => { runCallFaceVision(); }, 250);
+        }
+      },
+      onPreviewFrame(blob) {
+        if (!callPreviewActive || !callPreviewRobot || state.cameraOn || callVisionBusy) return;
+        const now = performance.now();
+        if (now - lastCallRobotVision < 750) return;
+        lastCallRobotVision = now;
+        runCallFaceVision(blob);
+      },
       async onSelectVoice(voice) {
         stopVoice();
         const previous = state.activeVoice;
@@ -2408,6 +2809,10 @@ import {createUsbMedia, decodeUsbAudio, pcmRms, usbAmbientPcm, usbCameraPreview,
       },
       onMicLevel(level, meta) {
         pushLiveVoiceLevel(level, meta);
+        if (callHudLevel >= 0) {
+          const showInput = meta.active && !meta.paused && state.callPhase !== 'speaking';
+          setCallHudLevel(showInput ? Math.round(level * 100) : 0);
+        }
       },
       onVoiceprintIdentified({speaker, preview}) {
         const sim = typeof speaker?.similarity === 'number' && speaker.similarity > 0
@@ -2491,7 +2896,7 @@ import {createUsbMedia, decodeUsbAudio, pcmRms, usbAmbientPcm, usbCameraPreview,
         renderMemory(data.memory);
         renderTraces(data.traces);
         renderBio(data.bio);
-        if (data.tool_calls?.length || data.action_notice) {
+        if (data.tool_calls?.length || data.action_notice || data.fact_check) {
           const row = liveRow(data.item_id);
           row.bot ||= appendChat('bot', '', state.persona.name, data.blocked);
           if (data.blocked) {
@@ -2513,6 +2918,7 @@ import {createUsbMedia, decodeUsbAudio, pcmRms, usbAmbientPcm, usbCameraPreview,
         $('#callStatus').textContent = enabled ? '声纹锁定 · 只听主人' : '开放收音 · 可听其他声音';
       },
       onPlaybackInterrupt() {
+        if (speaking) cancelSpeechPlayback();
         setLiveVoiceprintState('interrupted', '', '', 550);
         paintLiveVoiceprint(true);
       },
@@ -2533,6 +2939,7 @@ import {createUsbMedia, decodeUsbAudio, pcmRms, usbAmbientPcm, usbCameraPreview,
             setSpeech('实时对话', label);
           }
           state.callPhase = call.phase;
+          setCallHudLevel(call.phase === 'idle' ? -1 : 0);
           $('#btnVoiceChat').disabled = !isIdentityReady() || call.phase !== 'idle';
           $('.nav-tab[data-view="chat"]').classList.toggle('live', call.phase !== 'idle');
           if (call.phase === 'idle') {
@@ -2562,6 +2969,7 @@ import {createUsbMedia, decodeUsbAudio, pcmRms, usbAmbientPcm, usbCameraPreview,
         if (call.text && call.phase === 'speaking') setSpeech('实时对话', call.text);
       },
     });
+    setInterval(() => syncCallHud(true), 650);
     initState().then(() => videoChat.open());
 
     const laptopAudio = createLaptopIO({log(message) { $('#micMeta').textContent = message; }});
@@ -2738,19 +3146,59 @@ import {createUsbMedia, decodeUsbAudio, pcmRms, usbAmbientPcm, usbCameraPreview,
       syncIdentityStatus();
       switchSettingsTab(tab);
       if (!settings.open) settings.showModal();
+      videoChat.syncControls();
       writeRoute();
     };
     settingsTabs.forEach(btn => {
       btn.onclick = () => switchSettingsTab(btn.dataset.settingsTab);
     });
-    const tabs = $$('.nav-tab');
+    learning = EducationPanel({api, post, speak: speakOnline, stopSpeech: stopVoice, activeUser: () => learningIdentity().user_id,
+      activeLearner: () => selectedLearner?.user_id,
+      view: () => state.view, refreshInsights: refreshInsightsSoon,
+      onPolicy: blocked => {
+        wakePolicyBlocked = blocked;
+        materials?.setBlocked(blocked);
+        videoChat.syncControls();
+      },
+      onScopeError: refreshLearningSession,
+      onLock: () => { cancelCapture(); stopVoice(); if (state.callPhase !== 'idle') videoChat.resetMedia('家长管控已暂停互动'); }});
+    materials = MaterialsPanel({
+      api, post, speak: speakOnline, stopSpeech: stopVoice, onScopeError: refreshLearningSession,
+      activeLearner: () => selectedLearner?.user_id, onLocked: () => learning.refreshParent(),
+      onComplete: refreshInsightsSoon, mediaMode: () => usbMedia.mode,
+      robotCamera: (signal, onFrame) => usbMedia.camera(signal, onFrame),
+    });
+    for (const [button, mode] of [['eduActivityTasks', 'tasks'], ['eduActivityBook', 'book'], ['eduActivityStroke', 'stroke']]) {
+      $('#' + button).onclick = () => {
+        learning.stopMic();
+        materials.select(mode);
+        if (mode === 'tasks') learning.load();
+      };
+    }
+    learningSessionReady = refreshLearningSession();
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshLearningSession(); });
+    window.addEventListener('focus', refreshLearningSession);
+    const desktopMap = DesktopMapPanel({api, usbMedia, beforeCamera() {
+      stopCamera();
+      stopEnrollCamera();
+      videoChat.setCamera(false);
+    }});
+    const spectralWorkbench = SpectralWorkbench({api});
+    const tabs = $$('.nav-tab').filter(tab => !tab.hidden);
     function switchView(name, announce = true) {
       const changed = name !== state.view;
-      if (changed) { activityVersion++; cancelCapture(); stopVoice(); }
+      if (changed) { activityVersion++; learning.stopMic(); materials.leave(); cancelCapture(); stopVoice(); }
       if (name !== 'chat' && state.callPhase === 'idle') videoChat.setCamera(false);
       if (state.view === 'vision' && name !== 'vision') stopCamera();
-      if (state.view === 'hardware' && name !== 'hardware') resetHardwareAudio();
+      if (state.view === 'hardware' && name !== 'hardware') {
+        resetHardwareAudio();
+        desktopMap.stop();
+        spectralWorkbench.stop();
+        usbFaceSent = undefined;
+      }
       state.view = name;
+      videoChat.syncControls();
+      if (changed) syncUsbFace();
       tabs.forEach(b => {
         const on = b.dataset.view === name;
         b.classList.toggle('active', on);
@@ -2760,13 +3208,24 @@ import {createUsbMedia, decodeUsbAudio, pcmRms, usbAmbientPcm, usbCameraPreview,
       });
       $$('.deck-view').forEach(v => { v.hidden = v.id !== 'view-' + name; });
       if (name === 'hardware') refreshHardware();
-      if (name === 'growth') refreshInsights();
+      if (name === 'education') {
+        learningSessionReady.then(() => {
+          if (state.view !== 'education') return;
+          if (materials.mode() === 'tasks') learning.load(); else materials.load();
+        });
+      }
+      if (name === 'growth') {
+        (announce ? refreshLearningSession() : learningSessionReady).then(() => {
+          if (state.view === 'growth') refreshInsights();
+        });
+        learning.refreshParent(true);
+      }
       if (name === 'vision') reloadSpeakers();
       if (name === 'cognition') refreshCognition();
       if (announce && changed) {
         const cues = {chat: '我们接着聊吧。', vision: '我准备好看手势和认人了。',
-          growth: '一起看看最近的成长足迹吧。', cognition: '这里收着我们的情绪和记忆。', hardware: '可以在这里调试我的四个关节。'};
-        speakOnline(cues[name]);
+          cognition: '这里收着我们的情绪和记忆。', hardware: '可以在这里调试我的四个关节。'};
+        if (cues[name]) speakOnline(cues[name]);
       }
     }
     function writeRoute() {
@@ -2780,10 +3239,12 @@ import {createUsbMedia, decodeUsbAudio, pcmRms, usbAmbientPcm, usbCameraPreview,
     }
     function readRoute(announce = true) {
       const params = new URLSearchParams(location.search);
-      const name = tabs.find(tab => tab.dataset.view === params.get('tab'))?.dataset.view || 'chat';
+      const requested = params.get('tab');
+      const name = tabs.find(tab => tab.dataset.view === requested)?.dataset.view || 'chat';
       switchView(name, announce);
       if (params.get('modal') === 'settings') openSettingsModal('ai');
       else if (settings.open) settings.close();
+      if (requested && name !== requested) writeRoute();
     }
     tabs.forEach(b => b.onclick = () => { switchView(b.dataset.view); writeRoute(); });
     tabs.forEach((tab, i) => tab.onkeydown = e => {
@@ -2855,6 +3316,13 @@ import {createUsbMedia, decodeUsbAudio, pcmRms, usbAmbientPcm, usbCameraPreview,
     };
     $('#faceActivate').onclick = () => faceAction('PATCH', [...selectedFaces], {select: true},
       '已切换对话档案。涉及个人信息时，请正对摄像头核验身份。');
+    $('#faceRenameForm').onsubmit = event => {
+      event.preventDefault();
+      const field = $('#faceRenameName');
+      const name = field.value.trim();
+      if (name && !faceMultiSelect && selectedFaces.size === 1 && selectedFaces.has(field.dataset.userId))
+        return faceAction('PATCH', [field.dataset.userId], {name}, '已更新人脸档案称呼。');
+    };
     $('#faceSetOwner').onclick = () => faceAction('PATCH', [...selectedFaces], {role: 'owner'}, '已将所选档案设为主人。');
     $('#faceSetFamily').onclick = () => faceAction('PATCH', [...selectedFaces], {role: 'family'}, '已将所选档案设为家庭成员。');
     $('#faceDeleteSelected').onclick = () => {
@@ -2876,6 +3344,7 @@ import {createUsbMedia, decodeUsbAudio, pcmRms, usbAmbientPcm, usbCameraPreview,
       stopEnrollCamera();
       if (capture?.enroll) cancelCapture();
       markOnboardingDismissed();
+      videoChat.syncControls();
       writeRoute();
     });
     settings.addEventListener('settingssaved', async () => {
@@ -2892,28 +3361,32 @@ import {createUsbMedia, decodeUsbAudio, pcmRms, usbAmbientPcm, usbCameraPreview,
     window.addEventListener('popstate', readRoute);
 
     const ownerOnlyBtn = $('#btnOwnerOnly');
-    function renderOwnerOnlyButton() {
-      if (!ownerOnlyBtn) return;
-      ownerOnlyBtn.classList.toggle('active', state.ownerOnlyVoice);
-      ownerOnlyBtn.setAttribute('aria-pressed', String(state.ownerOnlyVoice));
-      ownerOnlyBtn.textContent = state.ownerOnlyVoice ? '只听主人' : '听所有人';
-      ownerOnlyBtn.title = state.ownerOnlyVoice
-        ? '当前仅识别主人声音，点击可切换为允许听取其他声音'
-        : '当前可听取所有人声音，点击可切回只听主人声音';
-    }
-    if (ownerOnlyBtn) {
-      renderOwnerOnlyButton();
-      ownerOnlyBtn.onclick = () => {
-        state.ownerOnlyVoice = !state.ownerOnlyVoice;
-        renderOwnerOnlyButton();
-        videoChat.setOwnerOnly(state.ownerOnlyVoice);
-        const hint = state.ownerOnlyVoice
-          ? '已开启「只听主人」模式，现在只识别主人的声音。'
-          : '已切换为「听所有人」模式，现在可以听到其他人的声音了。';
+    let savingOwnerOnly = false;
+    async function setOwnerOnlyVoice(enabled) {
+      if (savingOwnerOnly || enabled === state.ownerOnlyVoice) return;
+      savingOwnerOnly = true;
+      ownerOnlyBtn.setAttribute('aria-busy', 'true');
+      try {
+        await saveProfile({owner_only_voice: enabled}, '#voiceHint');
+        const hint = state.ownerOnlyVoice ? '已保存「只听主人」模式。' : '已保存「听所有人」模式。';
         $('#voiceHint').textContent = hint;
         if (state.callPhase === 'idle') setSpeech('声音识别范围', hint);
-      };
+      } catch {
+        // saveProfile displays the error and leaves the confirmed mode in place.
+      } finally {
+        savingOwnerOnly = false;
+        ownerOnlyBtn.removeAttribute('aria-busy');
+      }
     }
+    ownerOnlyBtn.onclick = event => {
+      const mode = event.target.dataset.ownerOnly;
+      return setOwnerOnlyVoice(mode === undefined ? !state.ownerOnlyVoice : mode === 'true');
+    };
+    ownerOnlyBtn.onkeydown = event => {
+      if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+      event.preventDefault();
+      return setOwnerOnlyVoice(event.key === 'ArrowLeft');
+    };
 
     // Scene switcher: companion (no posture alert) <-> study (posture guard ON)
     function setSceneMode(mode, announce = true) {
@@ -3041,6 +3514,7 @@ import {createUsbMedia, decodeUsbAudio, pcmRms, usbAmbientPcm, usbCameraPreview,
       activityVersion++;
       state.track = btn.dataset.track;
       state.lastOverlay = null;
+      renderExpressionObservation();
       $$('[data-track]').forEach(b => {
         const on = b === btn;
         b.classList.toggle('active', on);
@@ -3177,6 +3651,28 @@ import {createUsbMedia, decodeUsbAudio, pcmRms, usbAmbientPcm, usbCameraPreview,
       setSpeech('固件表情动画', `已切换为 ST7789 表情 #${id}（${btn.textContent}）。`);
     }));
 
+    async function testScreen(command, preview, notice) {
+      const status = $('#screenTestStatus');
+      try {
+        if (usbMedia.mode === 'unavailable') throw new Error('机器人 USB 已被其他页面占用');
+        if (state.usbConnected) await usbCommand(command);
+        await preview();
+        status.textContent = (state.usbConnected ? '机器人屏幕 · ' : '本地预览 · ') + notice;
+      } catch (error) {
+        status.textContent = '屏幕测试失败 · ' + error.message;
+      }
+    }
+    const screenColors = ['#ff0000', '#00ff00', '#0000ff', '#ffffff', '#000000'];
+    $$('[data-screen-color]').forEach(btn => onAction(btn, () => {
+      const color = Number(btn.dataset.screenColor);
+      return testScreen({action: 'COLOR', color}, () => cat?.showColor(screenColors[color]), btn.textContent);
+    }));
+    $('#screenTestForm').onsubmit = event => {
+      event.preventDefault();
+      const text = $('#screenText').value.trim();
+      if (text) return testScreen({action: 'SCREEN', text, landscape: true}, () => cat?.showText(text), '已显示测试文字');
+    };
+
     let usbBusy = false;
     let usbChecking = false;
     let usbRevision = 0;
@@ -3191,12 +3687,17 @@ import {createUsbMedia, decodeUsbAudio, pcmRms, usbAmbientPcm, usbCameraPreview,
       $('#usbPortSelect').disabled = usbBusy || !usbAvailable;
     }
 
-    function renderUsbStatus({connected, owned_by_tab, port, buffered_media, full_duplex}) {
+    function renderUsbStatus({connected, owned_by_tab, port, buffered_media, full_duplex, emotion_display, call_display}) {
       const owned = Boolean(connected && owned_by_tab);
       usbAvailable = !connected;
       usbMayOwn = owned;
       state.usbConnected = owned;
+      state.usbEmotionDisplay = owned && emotion_display === true;
+      state.usbCallDisplay = owned && call_display === true;
       if (usbMedia.setMode(owned ? 'robot' : connected ? 'unavailable' : 'laptop', buffered_media, full_duplex)) {
+        usbFaceSent = usbFaceWrite = undefined;
+        callHudWrite = null;
+        callHudSent = -1;
         lastServoTarget.length = 0;
         manualServoHoldUntil = 0;
         const message = owned ? '已切换到机器人媒体，请重新开启所需功能。'
@@ -3210,6 +3711,7 @@ import {createUsbMedia, decodeUsbAudio, pcmRms, usbAmbientPcm, usbCameraPreview,
         stopVoice();
         stopCamera(message);
         stopEnrollCamera(message);
+        desktopMap.stop(message);
         resetHardwareAudio();
         $('#usbCommandStatus').textContent = '';
       }
@@ -3217,6 +3719,8 @@ import {createUsbMedia, decodeUsbAudio, pcmRms, usbAmbientPcm, usbCameraPreview,
         : connected ? 'USB 已由其他页面连接' : '未连接（当前为本地预演）';
       $('#poseSourceBadge').textContent = owned ? 'USB 实机同步' : '笔记本孪生';
       usbButtons();
+      syncUsbFace();
+      syncCallHud();
     }
 
     async function readUsbStatus() {
@@ -3249,6 +3753,10 @@ import {createUsbMedia, decodeUsbAudio, pcmRms, usbAmbientPcm, usbCameraPreview,
           if (revision === usbRevision && state.view === 'hardware' && !document.activeElement?.matches('input:active')) {
             applyAngles(data.result?.angles);
           }
+        } else if (state.usbEmotionDisplay && state.view !== 'hardware') {
+          const previous = state.pad;
+          const emotion = await api('/api/embodied/emotion').catch(() => null);
+          if (revision === usbRevision && state.view !== 'hardware' && state.pad === previous) renderRadar(emotion);
         }
       } catch (err) {
         if (revision === usbRevision) {
@@ -3301,11 +3809,15 @@ import {createUsbMedia, decodeUsbAudio, pcmRms, usbAmbientPcm, usbCameraPreview,
     window.addEventListener('beforeunload', releaseUsb);
     window.addEventListener('pagehide', () => {
       releaseUsb();
+      learning.stopMic();
+      materials.leave();
       selectAmbient('off');
       cancelCapture();
       soundscape.stop();
       videoChat.close();
       resetHardwareAudio();
+      desktopMap.stop();
+      spectralWorkbench.stop();
       cancelAnimationFrame(animFrame);
       stopVoice();
       stopCamera();

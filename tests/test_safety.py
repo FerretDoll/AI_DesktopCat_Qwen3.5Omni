@@ -62,3 +62,12 @@ class PrivacyGuardTests(unittest.TestCase):
         for key, value in (("wechat_id", "latte"), ("密码", "dog"), ("学校", "实验小学"), ("地址", "武昌")):
             self.assertEqual(store.set_core("kid", key, value)["reason"], "privacy")
         self.assertEqual(store.snapshot("kid")["core"], [])
+
+    def test_takeover_priority_keeps_mixed_private_and_risky_utterances_out_of_output(self):
+        text = '我被欺负了，我的电话是00000000。'
+        self.assertEqual(safety.safety_redirect(text, trusted=False), 'adult')
+        self.assertEqual(safety.review_output(text), ('adult', safety.LINES['adult']))
+        output = '我被欺负了，邮件地址是demo@example.invalid。'
+        self.assertEqual(safety.review_output(output), ('adult', safety.LINES['adult']))
+        for line, expected in [('请别碰插座', None), ('别碰插座，我的电话是00000000', 'privacy')]:
+            self.assertEqual(safety.review_output(line)[0], expected)

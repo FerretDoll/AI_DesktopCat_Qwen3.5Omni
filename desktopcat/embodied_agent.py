@@ -17,18 +17,63 @@ from agno.models.message import Message
 from agno.models.openai.like import OpenAILike
 from agno.run.base import RunStatus
 
-from . import ai_settings, companion, safety
+from . import ai_settings, child_hints, companion, facts, safety
+from .bio_life import WEATHER_GUIDANCE
 from .companion_profile import PROFILE_OPTIONS, build_style_guidance, parse_setting_command
 from .mcp_hub import EmbodiedMCPHub
 
 
 _PERSONAS = {"萌猫": "0", "黄鹤": "1", "江豚": "2", "编钟": "3"}
 _SWITCH = re.compile(r"(?:换|切换|变)(?:成|到|为|回)?\s*(萌猫|黄鹤|江豚|编钟|[0-3])")
-_FAVORITE = re.compile(r"记住[，,：:\s]*我喜欢(.+?)[。！？!?]*$")
+_MEM_PREFIX = r"(?:^|[，,。；;]\s*)(?:请(?:你)?(?:帮我)?|帮我|给我|麻烦(?:你)?(?:帮我)?|顺便)?\s*记住[，,：:\s]*(?:一下[，,：:\s]*)?"
+_MEM_TAIL_FILLER = re.compile(r"(?:[，,\s]*(?:不要忘(?:记|了)?|别忘(?:记|了)?|哦|呀|啊|呢|吧))+$")
+_MEM_QUESTION = re.compile(r"[?？]|(?:了吗|吗|什么|多少|哪|几|是不是|会不会)$")
+_MEM_FAVORITE = re.compile(_MEM_PREFIX + r"我喜欢(.+?)[。！？!?]*$")
+_MEM_POSSESSIVE = re.compile(
+    _MEM_PREFIX + r"我的([^\s，,。！？!?：:]{1,12}?)(是|叫|为|在)\s*(.+?)[。！？!?]*$"
+)
+_MEM_MOST_LIKED = re.compile(
+    _MEM_PREFIX + r"我(最喜欢的[^\s，,。！？!?：:]{1,10}?)(是|叫)\s*(.+?)[。！？!?]*$"
+)
+_MEM_IDENTITY = re.compile(
+    _MEM_PREFIX + r"我是(?:一名|一位|一个|个)?(.+?)[。！？!?]*$"
+)
+_MEM_GENERAL = re.compile(_MEM_PREFIX + r"(.+?)[。！？!?]*$")
+
+
+def _parse_explicit_memory(text: str):
+    """Extract deterministic memory args from explicit '记住…' instructions."""
+    raw = (text or "").strip()
+    if not raw or "记住" not in raw or _MEM_QUESTION.search(raw):
+        return None
+    cleaned = _MEM_TAIL_FILLER.sub("", raw.rstrip("。！？!? ")).strip()
+    if not cleaned:
+        return None
+    if match := _MEM_FAVORITE.search(cleaned):
+        value = match[1].strip()
+        if value:
+            return {"summary": f"喜欢{value}", "key": "喜好", "value": value}, f"记住啦，你喜欢{value}！"
+    if match := _MEM_POSSESSIVE.search(cleaned):
+        key, verb, value = match[1].strip(), match[2], match[3].strip()
+        if key and value:
+            return {"summary": f"{key}{verb}{value}", "key": key, "value": value}, f"记住啦，你的{key}{verb}{value}！"
+    if match := _MEM_MOST_LIKED.search(cleaned):
+        key, verb, value = match[1].strip(), match[2], match[3].strip()
+        if key and value:
+            return {"summary": f"{key}{verb}{value}", "key": key, "value": value}, f"记住啦，你{key}{verb}{value}！"
+    if match := _MEM_IDENTITY.search(cleaned):
+        value = match[1].strip()
+        if value and not value.startswith(("在", "不是")):
+            return {"summary": f"是{value}", "key": "身份", "value": value}, f"记住啦，你是{value}！"
+    if match := _MEM_GENERAL.search(cleaned):
+        fact = match[1].strip()
+        if len(fact) >= 2 and not fact.startswith("了"):
+            return {"summary": fact, "key": "", "value": ""}, f"记住啦，{fact}！"
+    return None
 _LIVE_CLAUSES = re.compile(
     r"(?:[，,。；;、]\s*(?:(?:然后|再帮我)\s*)?|(?:然后|再帮我)\s*)"
     r"(?=(?:请(?:你)?(?:帮我)?|帮我|给我|麻烦你(?:帮我)?)?\s*"
-    r"(?:换|切换|变|记住|还记得|动|摇|晃|抬|低|点|转|左看|右看|左转|右转|向|往|把头|把耳朵|回中|看前面|喂|笑|做|来个|开心|惊讶|"
+    r"(?:换|切换|变|记住|还记得|动|摇|晃|抬|低|点|转|张开|展开|竖|左看|右看|左转|右转|向|往|把头|把脑袋|脑袋|把耳朵|耳朵|双耳|回中|看前面|喂|笑|做|来个|开心|惊讶|"
     r"(?:把|设置|调整)?(?:音量|声音|(?:输出|回复|回答)(?:文本)?(?:字数|长度)|输出文本上限|"
     r"年龄|(?:说话)?风格|主人(?:名字|名称|昵称))|(?:回复|回答)(?:简短|精简|短|适中|详细|长)|"
     r"(?:打开|关闭|开启|取消|解除)(?:声音|语音播报|静音|只听主人)|静音|只听我说话|听所有人说话|"
@@ -37,28 +82,32 @@ _LIVE_CLAUSES = re.compile(
 _AGE_MODE_COMMAND = re.compile(r"(改成|改为|切换到|切换成)(?=\s*(?:成年人|成人|青少年)模式[。！!\s]*$)")
 _RECITATION = re.compile(r"完整版|完整(?:的)?背|全文|背诵|背一下|背一遍|背一首|背古诗|出师表")
 _MOTIONS = (
-    (re.compile(r"(?:动(?:一?下|动)?|摇(?:一?下|摇)?|竖(?:起|一下)?|抖(?:一?下|抖)?)耳朵|把耳朵(?:动|竖|摇)"),
+    (re.compile(r"(?:把)?(?:双?耳朵|两只耳朵)(?:朝向?|向|往)?两边|(?:张开|展开|打开)(?:双?耳朵)|(?:双?耳朵)(?:张开|展开|打开|外展)"),
+     ((0, 125), (1, 55)), "好呀，我把耳朵朝两边展开啦！"),
+    (re.compile(r"(?:把)?(?:双?耳朵)(?:回中|归位|朝前|合拢|复原|复位)"),
+     ((0, 90), (1, 90)), "好呀，我的耳朵回到正前方啦！"),
+    (re.compile(r"(?:动(?:一?下|动)?|摇(?:一?下|摇)?|竖(?:起|一下)?|抖(?:一?下|抖)?)耳朵|把耳朵(?:动|竖|摇)|耳朵(?:动|摇|竖|抖|转)(?:一?下|动|起来)?"),
      ((0, 110), (1, 70)), "看，我的耳朵动啦！"),
-    (re.compile(r"(?:摇(?:一?下|摇|几下)?|晃(?:一?下|晃)?)头|把头摇(?:一?下|摇)?"),
+    (re.compile(r"(?:摇(?:一?下|摇|几下)?|晃(?:一?下|晃)?)(?:头|小?脑袋)|把(?:头|小?脑袋)摇(?:一?下|摇)?"),
      ((2, 110), (2, 70), (2, 90)), "好呀，我摇摇头给你看！"),
-    (re.compile(r"抬(?:一?下|抬)?头|往上看|向上看|把头抬(?:起|高|一下)?"),
+    (re.compile(r"抬(?:一?下|抬)?(?:头|小?脑袋)|往上看|向上看|把(?:头|小?脑袋)抬(?:起|高|一下)?"),
      ((3, 95),), "好呀，我抬起头看上面啦！"),
-    (re.compile(r"点(?:一?下|点)?头|低(?:一?下|低)?头|往下看|向下看|把头低(?:下|一下)?"),
+    (re.compile(r"点(?:一?下|点)?(?:头|小?脑袋)|低(?:一?下|低)?(?:头|小?脑袋)|往下看|向下看|把(?:头|小?脑袋)低(?:下|一下)?"),
      ((3, 80),), "好呀，我点点头。"),
-    (re.compile(r"左看|向左|往左|转向左|转到左|看左边|左转|头(?:向|往|转到?|朝)左"),
+    (re.compile(r"左看|向左|往左|转向左|转到左|看左边|左转|(?:头|小?脑袋)(?:向|往|转到?|转向|朝向?)左"),
      ((2, 110),), "好呀，我把头转向左边啦！"),
-    (re.compile(r"右看|向右|往右|转向右|转到右|看右边|右转|头(?:向|往|转到?|朝)右"),
+    (re.compile(r"右看|向右|往右|转向右|转到右|看右边|右转|(?:头|小?脑袋)(?:向|往|转到?|转向|朝向?)右"),
      ((2, 70),), "好呀，我把头转向右边啦！"),
-    (re.compile(r"回中|看前面|看前方|正视前方|转回(?:来|中间)|恢复中间|复位"),
+    (re.compile(r"回中|看前面|看前方|正视前方|(?:头|小?脑袋)?转回(?:来|中间)|恢复中间|复位"),
      ((0, 90), (1, 90), (2, 90), (3, 90)), "我回到中间啦。"),
-    (re.compile(r"转(?:一?下|转)?头"),
+    (re.compile(r"转(?:一?下|转)?(?:头|小?脑袋)"),
      ((2, 110),), "我转过头啦！"),
 )
 _EXPRESSIONS = {"笑一个": "happy", "开心的表情": "happy", "开心表情": "happy",
                 "惊讶": "surprise", "思考的表情": "thinking", "困了的表情": "sleepy"}
 _FACES = {"happy": 5, "excited": 4, "thinking": 2, "listening": 1, "sleepy": 8}
 _SETTINGS = ("DASHSCOPE_COMPAT_BASE", "QWEN_COMPAT_API_KEY", "DASHSCOPE_API_KEY",
-             "QWEN_EMBODIED_MODEL", "QWEN_TEXT_MODEL")
+             "QWEN_EMBODIED_MODEL", "QWEN_TEXT_MODEL", "DESKTOPCAT_CHILD_HINTS_URL")
 
 
 _WEEKDAYS = ("星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日")
@@ -186,22 +235,24 @@ class _Turn:
 class EmbodiedAgent:
     """An injected synchronous runner(agent, prompt) may return text or an Agno RunOutput."""
 
-    def __init__(self, mcp_hub: EmbodiedMCPHub, *, companion_engine=None, runner=None):
+    def __init__(self, mcp_hub: EmbodiedMCPHub, *, companion_engine=None, runner=None, settings_file=None):
         self.hub = mcp_hub
         self.runner = runner
         self.companion = companion_engine
         self._companions = {}
         self._companion_lock = threading.Lock()
-        values = ai_settings.read_values(ai_settings.ENV_PATH, names=_SETTINGS)
+        values = ai_settings.read_values(settings_file or ai_settings.ENV_PATH, names=_SETTINGS)
         self.model = values["QWEN_EMBODIED_MODEL"] or values["QWEN_TEXT_MODEL"] or "qwen-flash"
         self.base_url = values["DASHSCOPE_COMPAT_BASE"] or ai_settings.COMPAT_BASE
         target = urlsplit(self.base_url)
         self.api_key = values["QWEN_COMPAT_API_KEY"]
         if target.scheme == "https" and target.port in (None, 443) and ai_settings.trusted_host(target.hostname or ""):
             self.api_key = self.api_key or values["DASHSCOPE_API_KEY"]
+        self.local_hints_requested = bool(values['DESKTOPCAT_CHILD_HINTS_URL'])
+        self.local_hints_url = child_hints.local_gateway(values['DESKTOPCAT_CHILD_HINTS_URL'])
 
     def _cloud(self, turn, text, user_name, persona, emotion, scene, timeout_s, trusted,
-               profile: dict | None = None):
+               profile: dict | None = None, bio_context: str = ""):
         recalled = turn.call("memory.recall", {"query": "", "top_k": 3}, context_only=True)
         memories = _memories(recalled)
         memory = getattr(self.hub, "memory_store", None)
@@ -230,7 +281,7 @@ class EmbodiedAgent:
             audience = "你是真诚、靠谱的中文语音伙伴。" + guidance["audience_line"]
             reply_style = "语气和篇幅以当前个性化风格为准。" + guidance["style_rules"]
             if persona_hint and profile.get("age_group") in ("13-17", "18+"):
-                # Retain the character and appended robot state, not the legacy audience label.
+                # The profile supplies its own audience guidance.
                 persona_hint = persona_hint.replace("儿童启蒙", "")
         context = {
             "当前时间": now_label,
@@ -249,6 +300,9 @@ class EmbodiedAgent:
             f"当前伙伴称呼：{user_name}；场景：{mode_label}；"
             f"当前情绪：{emotion.get('label', '平静')}；本地记忆：{memory_text}。"
         )
+        if bio_context:
+            context["机体状态"] = bio_context
+            state_brief += f"\n机体状态：{bio_context}"
         if guidance is not None:
             context["个性化风格"] = guidance["summary"]
             state_brief += f"个性化风格：{guidance['summary']}。"
@@ -259,10 +313,13 @@ class EmbodiedAgent:
             + audience + "请严格遵守以下规则：\n"
             + "1. 紧扣上下文：直接回应用户最新一句话，不要复读上一轮回复。遇到“要”“好”“继续”“然后呢”“再后面呢”等简短追问，必须顺着上一轮话题或背诵进度往下接，不要突然跑题去聊天气或其他无关内容。\n"
             + "2. 尊重客观事实：回答常识、科普和知识问题必须坚持客观事实，比喻要贴切。如果用户故意说反或逗你（例如说“不对，小猫比大象大”），可以温和幽默地回应，但必须明确坚持正确事实，绝不附和错误结论，也不要编造“魔法变大”之类混淆事实的理由。\n"
-            + "3. 绝不编造虚假状态或不存在的功能：电量、时间和天气只能如实引用【当前状态】里的真实数据，电量充足时绝不能谎称电量不够或需要充电；你只能直接用文字说出答案，严禁说“正在为你调出电子书”“正在加载”“马上就好”“大概3秒”等不存在的后台加载承诺。\n"
+            + "3. 绝不编造虚假状态或不存在的功能：电量和时间只能如实引用【当前状态】里的真实数据，电量充足时绝不能谎称电量不够或需要充电；你只能直接用文字说出答案，严禁说“正在为你调出电子书”“正在加载”“马上就好”“大概3秒”等不存在的后台加载承诺。"
+            + WEATHER_GUIDANCE + "\n"
             + f"4. 回答风格与长文背诵：{reply_style}"
               "如果用户明确要求背诵古诗文（如《出师表》）、听故事或要完整版，不受日常回复篇幅限制。不要用“太长记不住”或“电量不够”推脱，也不要重复前面已经背过的开头，直接清晰准确地接着背出完整的一段（约200到360字），并坦诚说明如果还想听下一段，说“继续”就会接着背。\n"
             + "5. 工具使用：仅在用户明确需要切换角色、做动作、改表情、读写记忆或修改设置时调用对应工具。"
+              "当用户让你转头、摇头、点头、抬头、低头、回中或动/张开耳朵时，必须调用 move_joint 执行动作，不能只在文字里假装做动作。"
+              "当用户明确让你“记住”个人信息、偏好或事实时，必须调用 remember_user_info（属性类请同时传 key 和 value 存入核心画像，如 key='职业'、value='教师'，事件类传 summary），不能只口头答应而不调用工具。"
               "用 update_settings 调整音量、回复字数、播报、只听主人、年龄段、人设、说话风格、回复详略、兴趣、自定义设定或主人称呼。"
               "只提交要修改的项目。音量调大或调小一点时，按当前音量加或减 15，保持在 0 到 100。只有工具成功才能说已完成。\n"
             + ("6. 身份已核验。本人问到个人信息时，只用已确认的本地记忆回答；不知道就直说，不要猜测。"
@@ -315,10 +372,10 @@ class EmbodiedAgent:
             if turn.trusted is False:
                 return result["error"], 1
             return "这次没能更新设置，请再试一次。", 1
-        if match := _FAVORITE.search(text.strip()):
-            value = match[1].strip()
-            result = call("memory.remember", summary=f"喜欢{value}", key="喜好", value=value)
-            return ("记住啦，你喜欢" + value + "！", 5) if result["ok"] else ("这条信息没有记下来。", 1)
+        if parsed := _parse_explicit_memory(text):
+            mem_args, reply = parsed
+            result = call("memory.remember", **mem_args)
+            return (reply, 5) if result["ok"] else ("这条信息没有记下来。", 1)
         if "还记得我" in text or "我喜欢什么" in text:
             result = call("memory.recall", query="", top_k=3)
             memories = _memories(result)
@@ -407,12 +464,50 @@ class EmbodiedAgent:
             return True
         return False
 
+    @staticmethod
+    def _review_reply(payload, reply, limit):
+        risk, reviewed = safety.review_output(reply)
+        if risk:
+            return {**payload, "blocked": True, "risk": risk, "engine": "safety_guard",
+                    "face_id": 7, "reply": reviewed}
+        if payload.get('engine') == 'agno' and (correction := facts.correct_reply(reviewed)):
+            return {**payload, **correction}
+        return {**payload, "reply": _trim_reply(reviewed, limit)}
+
+    async def task_hint(self, task, choice):
+        """A model can select a reviewed next step, without accessing memory or tools."""
+        fallback = task['feedback']
+        if self.local_hints_requested:
+            base, model, headers = self.local_hints_url, 'default_model', {}
+            decoding = child_hints.LOCAL_CHOICES
+        elif self.api_key:
+            base, model = self.base_url, self.model
+            headers = {'Authorization': 'Bearer ' + self.api_key}
+            decoding = {'max_tokens': 4}
+        else:
+            return fallback
+        if not base or (prompt := child_hints.hint_request(task, choice)) is None:
+            return fallback
+        messages, options = prompt
+        try:
+            async with httpx.AsyncClient(trust_env=False, timeout=3) as client:
+                response = await client.post(base.rstrip('/') + '/chat/completions', headers=headers,
+                    json={'model': model, 'messages': messages, 'temperature': 0, **decoding})
+                response.raise_for_status()
+                choice = response.json()['choices'][0]['message']['content']
+                return child_hints.selected_hint(options, choice) or fallback
+        except (httpx.HTTPError, KeyError, IndexError, TypeError, ValueError):
+            pass
+        return fallback
+
     async def respond(self, text: str, *, user_id: str, user_name: str, persona: dict,
                       emotion: dict, scene: str = "companion", timeout_s: float = 15.0,
-                      trusted=None, profile: dict | None = None) -> dict:
+                      trusted=None, profile: dict | None = None, bio_context: str = "") -> dict:
         blocked = self._guard(text, trusted)
         if blocked:
             return blocked
+        if checked := facts.answer(text):
+            return {"blocked": False, "face_id": 5, "engine": "fact_check", "tool_calls": [], **checked}
         turn = _Turn(self.hub, user_id, monotonic() + timeout_s, trusted=trusted)
         limit = _reply_limit(text, profile)
         cloud_failed = False
@@ -420,10 +515,34 @@ class EmbodiedAgent:
             try:
                 reply = await asyncio.wait_for(asyncio.to_thread(
                     self._cloud, turn, text, user_name, persona, emotion, scene, timeout_s, trusted,
-                    profile=profile,
+                    profile=profile, bio_context=bio_context,
                 ), timeout=timeout_s)
-                return {"blocked": False, "reply": _trim_reply(reply, limit), "face_id": _FACES.get(emotion.get("expression"), 5),
-                        "engine": "agno", "tool_calls": list(turn.calls), "model": self.model}
+                if "memory.remember" not in turn.calls:
+                    parsed = _parse_explicit_memory(text)
+                    if parsed:
+                        mem_args, _ = parsed
+                        outcome = await asyncio.to_thread(
+                            turn.call, "memory.remember", mem_args, "local_agent_fallback",
+                        )
+                        if not outcome["ok"] and outcome.get("guard_check") == "BLOCKED":
+                            reply = "涉及敏感或隐私信息，这条内容不能记下来哦。"
+                if self.is_direct_control(text) and not any(
+                    t in turn.calls for t in (
+                        "robot.move_joint", "robot.switch_persona",
+                        "robot.play_expression", "bio.feed", "settings.update_profile",
+                    )
+                ):
+                    action = await asyncio.to_thread(
+                        self._local_action, turn, text, "local_agent_fallback", profile=dict(profile or {}),
+                    )
+                    if action and any(bad in reply for bad in ("没有身体", "没法真的", "不能真的", "没有脖子")):
+                        reply = action[0]
+                payload = {"blocked": False,
+                           "face_id": _FACES.get(emotion.get("expression"), 5),
+                           "engine": "agno", "tool_calls": list(turn.calls), "model": self.model}
+                if turn.angle_sequence:
+                    payload["angle_sequence"] = list(turn.angle_sequence)
+                return self._review_reply(payload, reply, limit)
             except Exception:
                 # An unavailable upstream or unusable response leaves local skills operational.
                 cloud_failed = True
@@ -435,5 +554,8 @@ class EmbodiedAgent:
         else:
             reply, face_id = await asyncio.to_thread(self._local, turn, text, cloud_failed=cloud_failed,
                                                      profile=dict(profile or {}))
-        return {"blocked": False, "reply": _trim_reply(reply, limit), "face_id": face_id,
-                "engine": "local_fallback", "tool_calls": list(turn.calls), "model": "local"}
+        payload = {"blocked": False, "face_id": face_id,
+                   "engine": "local_fallback", "tool_calls": list(turn.calls), "model": "local"}
+        if turn.angle_sequence:
+            payload["angle_sequence"] = list(turn.angle_sequence)
+        return self._review_reply(payload, reply, limit)

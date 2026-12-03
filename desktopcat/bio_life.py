@@ -15,6 +15,7 @@ import aiohttp
 
 
 WUHAN = (30.5928, 114.3055)
+LIVE_WEATHER_MAX_AGE_S = 15 * 60
 CONDITIONS = {
     0: "晴", 1: "大部晴朗", 2: "多云", 3: "阴", 45: "雾", 48: "冻雾",
     51: "小毛毛雨", 53: "毛毛雨", 55: "浓毛毛雨", 56: "小冻雨", 57: "冻雨",
@@ -24,6 +25,13 @@ CONDITIONS = {
     95: "雷雨", 96: "雷雨伴冰雹", 99: "强雷雨伴冰雹",
 }
 HUNGER_LABELS = {"full": "饱足", "normal": "正常", "hungry": "饥饿", "starving": "非常饥饿"}
+WEATHER_GUIDANCE = (
+    "闲聊和问候里提到当前天气时，必须符合机体状态中对应地点的实况。"
+    "阴天不要说阳光明媚或阳光暖和，也不要把明天的预报或旧对话当成当前实况。"
+    "不知道用户所在地区时，不要把默认城市的天气说成用户窗外的天气。"
+    "用户明确描述窗外天气时，可以按用户的观察回应。演示天气仅用于模拟场景。"
+    "天气未知时用不涉及天气的问候；如果用户问天气，就说明暂时没有实况或对应日期的预报。"
+)
 
 
 def read_system_battery() -> tuple[int, bool] | None:
@@ -264,19 +272,29 @@ class BioLifeEngine:
         return event
 
     def snapshot(self, *, now=None) -> dict:
-        phase, label = _rhythm(_local_time(now).hour)
+        local = _local_time(now)
+        phase, label = _rhythm(local.hour)
         weather = self.weather.copy()
         power = "充电中" if self.charging else "未充电"
         origin = {"simulated": "演示", "offline_default": "离线默认", "open_meteo": "实况"}
-        forecast_parts = [
-            f"{item['day']}{item['condition']}，{item['temp_min']:g}~{item['temp_max']:g}°C"
-            for item in (weather.get("forecast") or [])[1:]
-        ]
-        forecast_text = ("未来预报：" + "；".join(forecast_parts) + "。") if forecast_parts else ""
+        age = local.timestamp() - datetime.fromisoformat(weather["updated_at"]).timestamp()
+        source = weather["source"]
+        weather_brief = f"{weather['city']}天气"
+        live = source == "open_meteo" and 0 <= age < LIVE_WEATHER_MAX_AGE_S and weather["condition"] != "未知"
+        if live or source == "simulated":
+            weather_brief += f"（{origin[source]}）{weather['condition']}，{weather['temp_c']:g}°C。{weather['advice']}"
+            forecast_parts = [
+                f"{item['day']}{item['condition']}，{item['temp_min']:g}~{item['temp_max']:g}°C"
+                for item in weather["forecast"] if item["day"] != "今天" and item["condition"] != "未知"
+            ]
+            if forecast_parts:
+                weather_brief += "未来预报：" + "；".join(forecast_parts) + "。"
+        else:
+            if source == "offline_default":
+                weather_brief += f"（{origin[source]}）"
+            weather_brief += "暂无可用实况。"
         summary = (f"{label}。电量 {self.battery}%（{power}），饱食状态{HUNGER_LABELS[self.hunger_level]}，"
-                   f"精力 {self.vitality}，亲密度 {self.affection}。"
-                   f"{weather['city']}天气（{origin[weather['source']]}）{weather['condition']}，"
-                   f"{weather['temp_c']:g}°C。{weather['advice']}{forecast_text}")
+                   f"精力 {self.vitality}，亲密度 {self.affection}。{weather_brief}")
         return dict(battery=self.battery, charging=self.charging, hunger_level=self.hunger_level,
                     vitality=self.vitality, affection=self.affection, circadian=phase,
                     circadian_label=label, weather=weather, context_summary=summary)
