@@ -16,6 +16,7 @@ env/
 *.secret.*
 *.pem
 *.key
+/miniprogram/project.private.config.json
 
 # macOS and editor files
 .DS_Store

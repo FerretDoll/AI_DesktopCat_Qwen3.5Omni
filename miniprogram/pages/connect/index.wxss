@@ -1,0 +1,2 @@
+.connection-help { padding: 32rpx; line-height: 1.6; }
+.connection-help button { margin-top: 24rpx; }

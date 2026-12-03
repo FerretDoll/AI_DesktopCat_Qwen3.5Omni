@@ -14,5 +14,8 @@ textarea { width: 100%; min-height: 148rpx; }
 .actions, .filters { display: flex; flex-wrap: wrap; gap: 14rpx; }
 .actions { margin-top: 10rpx; }
 .filters { margin: 16rpx 0; font-size: 26rpx; }
+.field { flex: 1 1 220rpx; min-width: 0; }
+.field picker view { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+button.quiet.caution { color: #744020; background: #f6eee2; }
 .count, .section-title { display: block; font-weight: 600; margin-top: 22rpx; }
 .row { padding: 14rpx 0; border-bottom: 1rpx solid #d6ded6; overflow-wrap: anywhere; }

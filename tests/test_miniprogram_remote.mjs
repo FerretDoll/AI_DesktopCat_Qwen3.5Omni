@@ -1,24 +1,33 @@
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import test from 'node:test';
-import {createContext, runInContext} from 'node:vm';
+import {createContext, runInContext, runInNewContext} from 'node:vm';
 
 const source = path => readFileSync(new URL(path, import.meta.url), 'utf8');
 const origin = 'https://relay.example';
 const device = {label: '远程伙伴', online: true, day: '2026-12-03', seconds: 20, locked: false};
 const report = {groups: ['1'.repeat(20)], participated: 1, completed: 1, learners: [{label: '2'.repeat(20)}], skills: []};
 
-function app(respond) {
+test('each declared mini program page has a JSON configuration for registration', () => {
+  const {pages} = JSON.parse(source('../miniprogram/app.json'));
+  for (const path of pages) {
+    const config = JSON.parse(source(`../miniprogram/${path}.json`));
+    assert.ok(config && typeof config === 'object' && !Array.isArray(config), path);
+  }
+});
+
+function app(respond, confirm = () => true, platform = 'ios') {
   let page;
   const requests = [];
   const downloads = [];
   const documents = [];
+  const navigations = [];
   const timers = new Set();
   const vm = createContext({
     Page(definition) { page = definition; },
     setInterval(fn) { timers.add(fn); return fn; },
     clearInterval(fn) { timers.delete(fn); },
-    wx: {request(options) {
+    wx: {getDeviceInfo: () => ({platform}), navigateTo: ({url}) => navigations.push(url), request(options) {
       requests.push(options);
       queueMicrotask(async () => options.success(await respond(options)));
     }, downloadFile(options) {
@@ -28,7 +37,7 @@ function app(respond) {
       documents.push(options);
       options.success();
     }, showModal(options) {
-      options.success({confirm: true});
+      options.success({confirm: confirm(options)});
     }},
   });
   const service = {exports: {}};
@@ -38,8 +47,31 @@ function app(respond) {
     return service.exports;
   });
   page.setData = changes => Object.assign(page.data, changes);
-  return {page, requests, timers, downloads, documents};
+  return {page, requests, timers, downloads, documents, navigations};
 }
+
+test('only the developer simulator can open the fixed local USB workbench', () => {
+  for (const platform of ['devtools', 'ios']) {
+    const {page, navigations} = app(null, undefined, platform);
+    page.onLoad();
+    page.openLocalDebug();
+    const inSimulator = platform === 'devtools';
+    assert.deepEqual(navigations, inSimulator ? ['/pages/connect/index'] : []);
+    let workbench;
+    runInNewContext(source('../miniprogram/pages/connect/index.js'), {
+      Page: definition => { workbench = definition; },
+      wx: {getDeviceInfo: () => ({platform})},
+    });
+    workbench.setData = patch => Object.assign(workbench.data, patch);
+    workbench.onLoad({url: 'https://unrelated.example'});
+    const expected = inSimulator ? 'http://127.0.0.1:8081/?tab=hardware#usbPortSelect' : '';
+    assert.equal(workbench.data.url, expected);
+    workbench.handleLoadError();
+    assert.equal(workbench.data.url, '');
+    workbench.openWorkbench();
+    assert.equal(workbench.data.url, expected);
+  }
+});
 
 test('mini program guardian loads live status, saves policy and reads the selected report', async () => {
   const {page, requests} = app(options => {
@@ -266,6 +298,7 @@ test('mini program household scopes reports, linking and policy saves to the sel
   await page.updateChild({detail: {value: '1'}});
   assert.equal(page.data.minutes, '20');
   assert.equal(new URL(requests.at(-1).url).searchParams.get('child'), child);
+  page.updateManagedChild({detail: {value: '1'}});
   page.updateProfileIndex({detail: {value: '1'}});
   await page.linkProfile();
   assert.equal(page.data.linked, true);
@@ -283,6 +316,66 @@ test('mini program household scopes reports, linking and policy saves to the sel
   page.disconnect();
   assert.equal(page.data.family, false);
   assert.equal(page.data.householdChildren.length, 0);
+});
+
+test('household edits keep management and report selections separate and confirm removals', async () => {
+  const deviceId = 'a'.repeat(32), first = 'b'.repeat(32), second = 'c'.repeat(32);
+  let devices = [{id: deviceId, label: '家庭设备', online: true, synced: true, links: {}, profiles: []}];
+  let children = [{id: first, label: 'A'}, {id: second, label: 'B'}];
+  let confirmed = false;
+  const writes = [];
+  const {page, requests, downloads} = app(options => {
+    const path = new URL(options.url);
+    if (options.method === 'POST') {
+      const data = {...options.data};
+      writes.push(data);
+      if (data.action === 'rename_child') {
+        children = children.map(child => child.id === data.child ? {...child, label: data.label} : child)
+          .sort((a, b) => a.label.localeCompare(b.label));
+      }
+      if (data.action === 'remove_child') children = children.filter(child => child.id !== data.child);
+      if (data.action === 'detach_device') devices = devices.filter(item => item.id !== data.device);
+      return {statusCode: 200, data: {ok: true}};
+    }
+    return {statusCode: 200, data: {role: 'household_guardian', label: '家庭', day: device.day,
+      safety: devices, devices, children, device: path.searchParams.has('device') ? {...device, revision: 0,
+        policy: {daily_minutes: 10, words: []}} : null, report: {...report, start: '2026-11-30', groups: []}}};
+  }, () => confirmed);
+  const selector = index => ({detail: {value: String(index)}});
+  page.setData({origin, token: 'F'.repeat(43)});
+  await page.signIn();
+  await page.updateDevice(selector(1));
+  await page.updateChild(selector(2));
+  const requestCount = requests.length;
+  page.updateManagedChild(selector(1));
+  assert.equal(requests.length, requestCount);
+  assert.equal(page.data.renameName, 'A');
+  page.updateRenameName({detail: {value: ' Z '}});
+  await page.renameChild();
+  assert.deepEqual(writes[0], {action: 'rename_child', child: first, label: 'Z'});
+  assert.equal(page.data.managedChildIndex, 2);
+  assert.equal(page.data.renameName, 'Z');
+  assert.equal(page.data.householdChildren[page.data.childIndex].id, second);
+  await page.openReport();
+  assert.equal(new URL(downloads.at(-1).url).searchParams.get('child'), second);
+
+  await page.removeChild();
+  await page.detachDevice();
+  assert.equal(writes.length, 1);
+  confirmed = true;
+  await page.removeChild();
+  assert.deepEqual(writes[1], {action: 'remove_child', child: first});
+  assert.equal(page.data.managedChildIndex, 0);
+  assert.equal(page.data.householdChildren[page.data.childIndex].id, second);
+  page.updateManagedChild(selector(1));
+  await page.removeChild();
+  assert.equal(page.data.childIndex, 0);
+  assert.equal(new URL(requests.at(-1).url).searchParams.has('child'), false);
+  await page.detachDevice();
+  assert.deepEqual(writes.at(-1), {action: 'detach_device', device: deviceId});
+  assert.equal(page.data.deviceIndex, 0);
+  assert.equal(page.data.guardian, false);
+  assert.equal(new URL(requests.at(-1).url).searchParams.has('device'), false);
 });
 
 test('mini program safety alerts update in the foreground and acknowledgment leaves the device paused', async () => {

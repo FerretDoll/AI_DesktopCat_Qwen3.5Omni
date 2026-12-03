@@ -1,5 +1,5 @@
 {
-  "pages": ["pages/index/index"],
+  "pages": ["pages/index/index", "pages/connect/index"],
   "window": {
     "navigationBarTitleText": "知途慧伴",
     "navigationBarBackgroundColor": "#f4f3eb",

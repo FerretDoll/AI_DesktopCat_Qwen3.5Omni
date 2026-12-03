@@ -18,12 +18,19 @@ function familyStatus(devices, children) {
 
 Page({
   data: {
+    localDebug: false,
     origin: '', token: '', busy: false, message: '', connected: false, guardian: false, cohort: false, family: false,
     label: '', status: '', policyStatus: '', policyConflict: '', minutes: '0', words: '',
-    period: 0, date: today(), groupIndex: 0, groups: ['全部班级'], report: null, reportPDFReady: false,
-    householdDevices: [], householdChildren: [], deviceIndex: 0, childIndex: 0, deviceLabel: '',
-    deviceKey: '', childName: '', profileIndex: 0, profileChoices: [], linkStatus: '', linked: false,
+    period: 0, date: today(), groupIndex: 0, groups: ['全部班级'], report: null, reportPDFReady: false, reportMessage: '',
+    householdDevices: [], householdChildren: [], manageChildren: [], deviceIndex: 0, childIndex: 0, managedChildIndex: 0,
+    deviceLabel: '', deviceKey: '', childName: '', renameName: '', profileIndex: 0, profileChoices: [], linkStatus: '', linked: false,
     safetyReady: false, safetySummary: '', safetyAlerts: [],
+  },
+  onLoad() {
+    this.setData({localDebug: wx.getDeviceInfo?.().platform === 'devtools'});
+  },
+  openLocalDebug() {
+    if (this.data.localDebug) wx.navigateTo({url: '/pages/connect/index'});
   },
   onShow() {
     this.pauseSafety();
@@ -42,9 +49,9 @@ Page({
   updateToken(event) { this.setData({token: event.detail.value}); },
   updateMinutes(event) { this.dirty = true; this.setData({minutes: event.detail.value}); },
   updateWords(event) { this.dirty = true; this.setData({words: event.detail.value}); },
-  clearReport(selection) {
+  clearReport(selection = {}) {
     this.reportQuery = '';
-    this.setData({...selection, report: null, reportPDFReady: false});
+    this.setData({...selection, report: null, reportPDFReady: false, reportMessage: '请选择「查看报告」读取当前筛选。'});
   },
   updatePeriod(event) {
     if (this.data.busy) return;
@@ -68,12 +75,19 @@ Page({
   },
   updateChild(event) {
     if (this.data.busy) return;
-    this.clearReport({childIndex: Number(event.detail.value), profileIndex: 0});
-    this.showLinks();
+    this.clearReport({childIndex: Number(event.detail.value)});
     return this.refresh();
+  },
+  updateManagedChild(event) {
+    if (this.data.busy) return;
+    const managedChildIndex = Number(event.detail.value);
+    this.setData({managedChildIndex, renameName: managedChildIndex ? this.data.manageChildren[managedChildIndex].label : '',
+      profileIndex: 0});
+    this.showLinks();
   },
   updateDeviceKey(event) { this.setData({deviceKey: event.detail.value}); },
   updateChildName(event) { this.setData({childName: event.detail.value}); },
+  updateRenameName(event) { this.setData({renameName: event.detail.value}); },
   updateProfileIndex(event) { this.setData({profileIndex: Number(event.detail.value)}); },
 
   clearConnection() {
@@ -87,9 +101,10 @@ Page({
     this.showSafety();
     this.setData({connected: false, guardian: false, cohort: false, family: false, label: '', status: '',
       policyStatus: '', policyConflict: '', token: '',
-      minutes: '0', words: '', groupIndex: 0, groups: ['全部班级'], report: null, reportPDFReady: false,
-      householdDevices: [], householdChildren: [],
-      deviceIndex: 0, childIndex: 0, deviceLabel: '', deviceKey: '', childName: '', profileIndex: 0, profileChoices: [], linkStatus: '', linked: false});
+      minutes: '0', words: '', groupIndex: 0, groups: ['全部班级'], report: null, reportPDFReady: false, reportMessage: '',
+      householdDevices: [], householdChildren: [], manageChildren: [],
+      deviceIndex: 0, childIndex: 0, managedChildIndex: 0, deviceLabel: '', deviceKey: '', childName: '', renameName: '',
+      profileIndex: 0, profileChoices: [], linkStatus: '', linked: false});
   },
   disconnect() {
     this.clearConnection();
@@ -221,14 +236,16 @@ Page({
   showLinks() {
     const data = this.data;
     const device = data.householdDevices[data.deviceIndex];
-    const child = data.householdChildren[data.childIndex];
+    const child = data.manageChildren[data.managedChildIndex];
     const matching = device?.id && child?.id ? Object.keys(device.links).find(code => device.links[code] === child.id) : '';
     const available = device?.id && child?.id && !matching ? device.profiles.filter(code => !device.links[code]) : [];
     const linkStatus = !device?.id || !child?.id ? ''
       : matching ? `已关联 ${matching}${device.profiles.includes(matching) ? '' : ' · 设备当前未同步此档案'}`
       : !device.synced ? '等待设备首次同步。'
       : available.length ? '请对照设备管理页显示的档案代号。' : '该设备暂无可关联的档案。';
-    this.setData({profileChoices: available.length ? ['选择设备档案', ...available] : [], profileIndex: 0,
+    const profileChoices = available.length ? ['选择设备档案', ...available] : [];
+    const profileIndex = Math.max(0, profileChoices.indexOf(data.profileChoices[data.profileIndex]));
+    this.setData({profileChoices, profileIndex,
       linkStatus, linked: Boolean(matching)});
   },
   async load(initial = false) {
@@ -263,8 +280,15 @@ Page({
     const groupIndex = Math.max(0, groups.indexOf(group));
     const devices = family ? [{id: '', label: '选择设备'}, ...state.devices] : [];
     const children = family ? [{id: '', label: '全部儿童'}, ...state.children] : [];
+    const manageChildren = family ? [{id: '', label: '选择要管理的儿童'}, ...state.children] : [];
+    const previousChild = data.manageChildren[data.managedChildIndex];
+    const managedChildIndex = previousChild?.id
+      ? Math.max(0, manageChildren.findIndex(item => item.id === previousChild.id)) : 0;
+    const managedChild = managedChildIndex ? manageChildren[managedChildIndex] : null;
+    const renameName = managedChild && data.renameName !== previousChild.label ? data.renameName : managedChild?.label || '';
     this.setData({connected: true, family, cohort, label: state.label, status, groups, groupIndex, report: state.report || null,
-      householdDevices: devices, householdChildren: children,
+      reportMessage: state.report ? '' : '设备完成首次同步后可查看。',
+      householdDevices: devices, householdChildren: children, manageChildren, managedChildIndex, renameName,
       deviceIndex: Math.max(0, devices.findIndex(item => item.id === device)),
       childIndex: Math.max(0, children.findIndex(item => item.id === child)),
       date: initial && state.day ? period === 'month' ? state.day.slice(0, 7) : state.day : data.date});
@@ -284,44 +308,75 @@ Page({
     if (!this.data.report || !this.reportQuery) return;
     return this.run(() => this.request.openReport(this.reportQuery));
   },
+  async changeFamily(action, fields, message, after) {
+    await this.request('/family', {action, ...fields});
+    this.clearReport();
+    if (after) after();
+    await this.load();
+    this.setData({message});
+  },
+  async confirmFamilyChange(title, content, action) {
+    const request = this.request;
+    const confirmed = await new Promise(resolve => wx.showModal({
+      title, content, success: ({confirm}) => resolve(confirm), fail: () => resolve(false),
+    }));
+    if (confirmed && request === this.request && this.data.family) return this.run(action);
+  },
   attachDevice() {
     return this.run(async () => {
       const key = this.data.deviceKey.trim();
       this.setData({deviceKey: ''});
-      await this.request('/family', {action: 'attach_device', key});
-      await this.load();
-      this.setData({message: '设备已加入家庭。'});
+      await this.changeFamily('attach_device', {key}, '设备已加入家庭。');
     });
   },
   addChild() {
-    return this.run(async () => {
-      await this.request('/family', {action: 'add_child', label: this.data.childName});
-      this.setData({childName: ''});
-      await this.load();
-      this.setData({message: '儿童档案已保存。'});
-    });
+    return this.run(() => this.changeFamily('add_child', {label: this.data.childName.trim()}, '儿童档案已保存。',
+      () => this.setData({childName: ''})));
+  },
+  detachDevice() {
+    const device = this.data.householdDevices[this.data.deviceIndex];
+    if (!device?.id) return;
+    return this.confirmFamilyChange('移出设备', `移出「${device.label}」会解除该设备在此家庭的档案关联。`, () =>
+      this.changeFamily('detach_device', {device: device.id}, '设备已移出家庭。', () => {
+        this.dirty = false;
+        this.showPolicy(null);
+        this.setData({deviceIndex: 0, profileIndex: 0});
+        this.showLinks();
+      }));
+  },
+  renameChild() {
+    const child = this.data.manageChildren[this.data.managedChildIndex];
+    const label = this.data.renameName.trim();
+    if (!child?.id || !label) return;
+    return this.run(() => this.changeFamily('rename_child', {child: child.id, label}, '称呼已保存。',
+      () => this.setData({renameName: child.label})));
+  },
+  removeChild() {
+    const child = this.data.manageChildren[this.data.managedChildIndex];
+    if (!child?.id) return;
+    return this.confirmFamilyChange('移除家庭档案', `移除「${child.label}」会解除跨设备关联，设备上的学习记录仍会保留。`, () =>
+      this.changeFamily('remove_child', {child: child.id}, '家庭档案已移除。', () => {
+        const {childIndex, householdChildren} = this.data;
+        this.setData({managedChildIndex: 0, renameName: '', profileIndex: 0,
+          childIndex: householdChildren[childIndex]?.id === child.id ? 0 : childIndex});
+        this.showLinks();
+      }));
   },
   linkProfile() {
-    return this.run(async () => {
-      const data = this.data;
-      await this.request('/family', {action: 'link_profile', child: data.householdChildren[data.childIndex].id,
-        device: data.householdDevices[data.deviceIndex].id, profile: data.profileChoices[data.profileIndex]});
-      await this.load();
-      this.setData({message: '儿童档案已关联。'});
-    });
+    const data = this.data;
+    const child = data.manageChildren[data.managedChildIndex]?.id;
+    const device = data.householdDevices[data.deviceIndex]?.id;
+    if (!child || !device || !data.profileIndex) return;
+    return this.run(() => this.changeFamily('link_profile', {child, device, profile: data.profileChoices[data.profileIndex]},
+      '儿童档案已关联。'));
   },
   unlinkProfile() {
     const data = this.data;
-    const child = data.householdChildren[data.childIndex]?.id;
+    const child = data.manageChildren[data.managedChildIndex]?.id;
     const device = data.householdDevices[data.deviceIndex]?.id;
-    wx.showModal({title: '解除档案关联', content: '该设备档案会退出此儿童的跨设备报告。', success: ({confirm}) => {
-      if (!confirm || !child || !device) return;
-      this.run(async () => {
-        await this.request('/family', {action: 'unlink_profile', child, device});
-        await this.load();
-        this.setData({message: '已解除档案关联。'});
-      });
-    }});
+    if (!child || !device || !data.linked) return;
+    return this.confirmFamilyChange('解除档案关联', '该设备档案会退出此儿童的跨设备报告。', () =>
+      this.changeFamily('unlink_profile', {child, device}, '已解除档案关联。'));
   },
   savePolicy() {
     if (this.policyConflict) return;

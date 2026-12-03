@@ -1,0 +1,6 @@
+<web-view wx:if="{{url}}" src="{{url}}" binderror="handleLoadError" />
+<view wx:elif="{{localDebug}}" class="connection-help">
+  <text>无法打开本机设备服务。请运行 start_usb_test.command，并检查开发者工具的本地调试设置。</text>
+  <button bindtap="openWorkbench">重新打开</button>
+</view>
+<view wx:else class="connection-help">请在 Mac 的微信开发者工具中打开本机 USB 调试。</view>

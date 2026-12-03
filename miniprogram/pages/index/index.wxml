@@ -3,6 +3,11 @@
     <text class="title">知途慧伴</text>
     <text class="muted">家长与教师远程端</text>
   </view>
+  <view wx:if="{{localDebug}}" class="card">
+    <text class="heading">本机 USB 调试</text>
+    <text class="muted">将机器人插到这台 Mac 上，并启动本机设备服务。</text>
+    <button class="quiet" bindtap="openLocalDebug">打开硬件调试台</button>
+  </view>
   <view wx:if="{{!connected}}" class="card">
     <text class="heading">连接远程端</text>
     <label>同步服务地址<input value="{{origin}}" bindinput="updateOrigin" placeholder="https://你的同步服务域名" /></label>
@@ -32,25 +37,38 @@
     </view>
     <view wx:if="{{family}}" class="card">
       <text class="heading">家庭设备与儿童档案</text>
-      <label>设备家长密钥<input value="{{deviceKey}}" bindinput="updateDeviceKey" password maxlength="43" /></label>
+      <label>设备家长密钥<input value="{{deviceKey}}" bindinput="updateDeviceKey" disabled="{{busy}}" password maxlength="43" /></label>
       <button class="quiet" size="mini" disabled="{{busy || deviceKey.length !== 43}}" bindtap="attachDevice">加入设备</button>
-      <label>新档案称呼<input value="{{childName}}" bindinput="updateChildName" placeholder="可使用代号" maxlength="24" /></label>
+      <label>新档案称呼<input value="{{childName}}" bindinput="updateChildName" disabled="{{busy}}" placeholder="可使用代号" maxlength="24" /></label>
       <button class="quiet" size="mini" disabled="{{busy || !childName}}" bindtap="addChild">创建儿童档案</button>
       <view class="filters">
-        <picker disabled="{{busy}}" range="{{householdDevices}}" range-key="label" value="{{deviceIndex}}" bindchange="updateDevice">
-          <view>{{householdDevices[deviceIndex].label}}</view>
-        </picker>
-        <picker disabled="{{busy}}" range="{{householdChildren}}" range-key="label" value="{{childIndex}}" bindchange="updateChild">
-          <view>{{householdChildren[childIndex].label}}</view>
-        </picker>
+        <view class="field">
+          <text class="muted">当前设备</text>
+          <picker disabled="{{busy}}" range="{{householdDevices}}" range-key="label" value="{{deviceIndex}}" bindchange="updateDevice">
+            <view>{{householdDevices[deviceIndex].label}}</view>
+          </picker>
+        </view>
+        <view class="field">
+          <text class="muted">管理儿童</text>
+          <picker disabled="{{busy}}" range="{{manageChildren}}" range-key="label" value="{{managedChildIndex}}" bindchange="updateManagedChild">
+            <view>{{manageChildren[managedChildIndex].label}}</view>
+          </picker>
+        </view>
       </view>
+      <button wx:if="{{deviceIndex}}" class="quiet caution" size="mini" disabled="{{busy}}" bindtap="detachDevice">移出当前设备</button>
+      <block wx:if="{{managedChildIndex}}">
+        <label>修改称呼<input value="{{renameName}}" bindinput="updateRenameName" disabled="{{busy}}" maxlength="24" /></label>
+        <view class="actions">
+          <button class="quiet" size="mini" disabled="{{busy || !renameName || renameName === manageChildren[managedChildIndex].label}}" bindtap="renameChild">保存称呼</button>
+          <button class="quiet caution" size="mini" disabled="{{busy}}" bindtap="removeChild">移除家庭档案</button>
+        </view>
+      </block>
       <text wx:if="{{linkStatus}}" class="muted">{{linkStatus}}</text>
       <block wx:if="{{profileChoices.length}}">
         <picker disabled="{{busy}}" range="{{profileChoices}}" value="{{profileIndex}}" bindchange="updateProfileIndex"><view>{{profileChoices[profileIndex]}}</view></picker>
         <button size="mini" disabled="{{busy || !profileIndex}}" bindtap="linkProfile">关联到当前儿童</button>
       </block>
       <button wx:if="{{linked}}" class="quiet" size="mini" disabled="{{busy}}" bindtap="unlinkProfile">解除档案关联</button>
-      <text class="muted">可在网页版修改称呼、移除档案或移出设备。</text>
     </view>
     <view wx:if="{{guardian}}" class="card">
       <text class="heading">家长管控{{deviceLabel ? ' · ' + deviceLabel : ''}}</text>
@@ -70,14 +88,27 @@
     <view class="card">
       <text class="heading">学习报告</text>
       <view class="filters">
-        <picker disabled="{{busy}}" range="{{['按周','按月']}}" value="{{period}}" bindchange="updatePeriod"><view>{{period ? '按月' : '按周'}}</view></picker>
-        <picker disabled="{{busy}}" mode="date" fields="{{period ? 'month' : 'day'}}" value="{{date}}" bindchange="updateDate"><view>{{date}}</view></picker>
-        <picker disabled="{{busy}}" wx:if="{{!cohort && !family}}" range="{{groups}}" value="{{groupIndex}}" bindchange="updateGroup"><view>{{groups[groupIndex]}}</view></picker>
+        <view class="field">
+          <text class="muted">周期</text>
+          <picker disabled="{{busy}}" range="{{['按周','按月']}}" value="{{period}}" bindchange="updatePeriod"><view>{{period ? '按月' : '按周'}}</view></picker>
+        </view>
+        <view class="field">
+          <text class="muted">{{period ? '月份' : '周内任一天'}}</text>
+          <picker disabled="{{busy}}" mode="date" fields="{{period ? 'month' : 'day'}}" value="{{date}}" bindchange="updateDate"><view>{{date}}</view></picker>
+        </view>
+        <view wx:if="{{!cohort && !family}}" class="field">
+          <text class="muted">班级</text>
+          <picker disabled="{{busy}}" range="{{groups}}" value="{{groupIndex}}" bindchange="updateGroup"><view>{{groups[groupIndex]}}</view></picker>
+        </view>
+        <view wx:if="{{family}}" class="field">
+          <text class="muted">报告儿童</text>
+          <picker disabled="{{busy}}" range="{{householdChildren}}" range-key="label" value="{{childIndex}}" bindchange="updateChild"><view>{{householdChildren[childIndex].label}}</view></picker>
+        </view>
       </view>
       <button class="quiet" size="mini" disabled="{{busy}}" bindtap="refresh">查看报告</button>
+      <text wx:if="{{reportMessage}}" class="muted">{{reportMessage}}</text>
       <block wx:if="{{report}}">
         <button class="quiet" size="mini" disabled="{{busy || !reportPDFReady}}" bindtap="openReport">打开 PDF</button>
-        <text wx:if="{{family}}" class="muted">{{householdChildren[childIndex].label}}</text>
         <text wx:if="{{report.coverage}}" class="muted">{{report.coverage.notice}}</text>
         <block wx:if="{{!report.coverage || report.coverage.available}}">
           <text class="count">{{report.materials ? '题卡与辨色 ' : ''}}{{report.participated}} / {{report.learners.length}} {{cohort ? '份档案' : '人'}}参与 · 完成 {{report.completed}} 次</text>
